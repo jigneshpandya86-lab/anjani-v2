@@ -1,15 +1,8 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react'
-import {
-  collection,
-  query,
-  where,
-  getDocs,
-  limit,
-  startAfter,
-} from 'firebase/firestore'
 import { db } from '../firebase-config'
 import { useClientStore } from '../store/clientStore'
-import { buildLedgerPdf, shareOrDownloadPdf, resolveTimestamp } from '../utils/pdf'
+import { buildLedgerPdf, shareOrDownloadPdf } from '../utils/pdf'
+import { resolveLedgerDateRange, fetchCustomerLedgerData } from '../utils/ledgerData'
 import toast from 'react-hot-toast'
 import {
   X,
@@ -22,10 +15,7 @@ import {
   IndianRupee,
   Loader2,
   AlertCircle,
-  CheckCircle2,
 } from 'lucide-react'
-
-const LEDGER_QUERY_PAGE_SIZE = 500
 
 export default function CustomerLedgerReportModal({
   isOpen,
@@ -66,6 +56,7 @@ export default function CustomerLedgerReportModal({
     entriesCount: 0,
   })
   const [filteredTxns, setFilteredTxns] = useState([])
+  const [previewError, setPreviewError] = useState('')
   const [isGenerating, setIsGenerating] = useState(false)
 
   // Sync initialClientId when prop changes or modal opens
@@ -105,245 +96,37 @@ export default function CustomerLedgerReportModal({
   }, [clients, clientSearch])
 
   // Compute start/end date from preset
-  const computeDateRange = useCallback(() => {
-    const now = new Date()
-    const end = new Date(now)
-    end.setHours(23, 59, 59, 999)
-
-    const start = new Date(now)
-    start.setHours(0, 0, 0, 0)
-
-    let label = 'Current Month'
-
-    if (dateRangePreset === 'today') {
-      label = `Today (${now.toLocaleDateString('en-IN')})`
-      return { startDate: start, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'current-month') {
-      start.setDate(1)
-      label = `Current Month (${start.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })})`
-      return { startDate: start, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'last-month') {
-      start.setMonth(start.getMonth() - 1, 1)
-      const lastMonthEnd = new Date(start.getFullYear(), start.getMonth() + 1, 0, 23, 59, 59, 999)
-      label = `Last Month (${start.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })})`
-      return { startDate: start, endDate: lastMonthEnd, label }
-    }
-
-    if (dateRangePreset === 'past-6-months') {
-      start.setMonth(start.getMonth() - 6)
-      label = `Past 6 Months (${start.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })} - Present)`
-      return { startDate: start, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'past-1-year') {
-      start.setFullYear(start.getFullYear() - 1)
-      label = `Past 1 Year (${start.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })} - Present)`
-      return { startDate: start, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'this-fy') {
-      // Indian Financial Year: April 1 to March 31
-      const curYear = now.getFullYear()
-      const curMonth = now.getMonth() // 0-indexed
-      const fyStartYear = curMonth >= 3 ? curYear : curYear - 1
-      const fyStartDate = new Date(fyStartYear, 3, 1, 0, 0, 0, 0)
-      label = `FY ${fyStartYear}-${String(fyStartYear + 1).slice(2)}`
-      return { startDate: fyStartDate, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'all-time') {
-      const allStart = new Date(2020, 0, 1, 0, 0, 0, 0)
-      label = 'All Time'
-      return { startDate: allStart, endDate: end, label }
-    }
-
-    if (dateRangePreset === 'custom' && customStartDate && customEndDate) {
-      const s = new Date(`${customStartDate}T00:00:00`)
-      const e = new Date(`${customEndDate}T23:59:59.999`)
-      label = `${s.toLocaleDateString('en-IN')} to ${e.toLocaleDateString('en-IN')}`
-      return { startDate: s, endDate: e, label }
-    }
-
-    start.setDate(1)
-    return { startDate: start, endDate: end, label }
-  }, [dateRangePreset, customStartDate, customEndDate])
+  const computeDateRange = useCallback(
+    () => resolveLedgerDateRange(dateRangePreset, customStartDate, customEndDate),
+    [dateRangePreset, customStartDate, customEndDate],
+  )
 
   // Fetch payments and delivered orders for selected client and period
   const fetchLedgerData = useCallback(async () => {
     if (!selectedClient) return
     setLoadingPreview(true)
+    setPreviewError('')
 
     try {
       const { startDate, endDate } = computeDateRange()
-
-      // 1. Fetch payments
-      let allPayments = []
-      let lastVisibleDoc = null
-
-      while (true) {
-        const constraints =
-          selectedClient.id === 'all'
-            ? [limit(LEDGER_QUERY_PAGE_SIZE)]
-            : [where('clientId', '==', selectedClient.id), limit(LEDGER_QUERY_PAGE_SIZE)]
-
-        if (lastVisibleDoc) constraints.push(startAfter(lastVisibleDoc))
-        const snap = await getDocs(query(collection(db, 'payments'), ...constraints))
-        if (snap.empty) break
-
-        allPayments.push(...snap.docs.map((d) => ({ id: d.id, ...d.data() })))
-        if (snap.docs.length < LEDGER_QUERY_PAGE_SIZE) break
-        lastVisibleDoc = snap.docs[snap.docs.length - 1]
-      }
-
-      // 2. Fetch delivered orders for client
-      let deliveredOrders = []
-      let lastOrderDoc = null
-      while (true) {
-        const orderConstraints =
-          selectedClient.id === 'all'
-            ? [where('status', '==', 'Delivered'), limit(LEDGER_QUERY_PAGE_SIZE)]
-            : [where('clientId', '==', selectedClient.id), where('status', '==', 'Delivered'), limit(LEDGER_QUERY_PAGE_SIZE)]
-
-        if (lastOrderDoc) orderConstraints.push(startAfter(lastOrderDoc))
-        const snap = await getDocs(query(collection(db, 'orders'), ...orderConstraints))
-        if (snap.empty) break
-
-        deliveredOrders.push(...snap.docs.map((d) => ({ id: d.id, ...d.data() })))
-        if (snap.docs.length < LEDGER_QUERY_PAGE_SIZE) break
-        lastOrderDoc = snap.docs[snap.docs.length - 1]
-      }
-
-      // Index all orders already represented as invoices in payments
-      const invoiceOrderIds = new Set()
-      allPayments.forEach((p) => {
-        if (p.orderId) invoiceOrderIds.add(String(p.orderId))
-        const match = (p.narration || p.note || '').match(/ORD-\d+/)
-        if (match) invoiceOrderIds.add(match[0])
+      const ledger = await fetchCustomerLedgerData({
+        db,
+        client: selectedClient,
+        startDate,
+        endDate,
       })
 
-      // Convert delivered orders that are not in payments into invoice entries
-      const syntheticInvoices = []
-      deliveredOrders.forEach((o) => {
-        const oId = String(o.orderId || o.id)
-        if (!invoiceOrderIds.has(oId)) {
-          const amt = Number(
-            o.totalAmount ||
-            o.amount ||
-            (Number(o.qty || o.boxes || 0) * Number(o.rate || 0))
-          ) || 0
-          if (amt > 0) {
-            const rawDate = o.deliveryDate || o.orderDate || o.date || o.createdAt
-            syntheticInvoices.push({
-              id: `ord_${o.id}`,
-              clientId: o.clientId,
-              clientName: o.clientName || o.customer || '',
-              amount: amt,
-              type: 'invoice',
-              method: 'SYSTEM',
-              narration: `Order Delivered: #${oId}${o.address ? ` • ${o.address}` : ''}`,
-              orderId: oId,
-              date: rawDate,
-              createdAt: rawDate,
-            })
-          }
-        }
-      })
-
-      // Combine and normalize payments and synthetic invoices
-      const combinedTxns = [...allPayments, ...syntheticInvoices].map((tx) => {
-        const rawAmt = Number(tx.amount || 0)
-        let resolvedType = tx.type
-        if (!resolvedType) {
-          if (tx.mode || tx.method) resolvedType = 'payment'
-          else if (rawAmt < 0) resolvedType = 'reversal'
-          else resolvedType = 'payment'
-        }
-        return {
-          ...tx,
-          type: resolvedType,
-          amount: Math.abs(rawAmt),
-          rawAmount: rawAmt,
-        }
-      })
-
-      // Chronological sort
-      combinedTxns.sort((a, b) => {
-        const ta = (resolveTimestamp(a.date) || resolveTimestamp(a.createdAt) || new Date(0)).getTime()
-        const tb = (resolveTimestamp(b.date) || resolveTimestamp(b.createdAt) || new Date(0)).getTime()
-        return ta - tb
-      })
-
-      // Baseline opening balance (B/F) if client has unrecorded prior balance
-      let baselineOpening = 0
-      if (selectedClient.id !== 'all') {
-        const canonicalOutstanding = Number(selectedClient.outstanding || 0)
-        const lifetimeDr = combinedTxns
-          .filter((t) => t.type === 'invoice')
-          .reduce((sum, t) => sum + t.amount, 0)
-        const lifetimeCr = combinedTxns
-          .filter((t) => t.type === 'payment')
-          .reduce((sum, t) => sum + t.amount, 0)
-        const lifetimeNet = lifetimeDr - lifetimeCr
-        const diff = canonicalOutstanding - lifetimeNet
-        if (Math.abs(diff) >= 1) {
-          baselineOpening = diff
-        }
-      }
-
-      // Calculate opening balance before startDate
-      let openingBalance = baselineOpening
-      if (selectedClient.id !== 'all') {
-        openingBalance = combinedTxns.reduce((acc, tx) => {
-          const d = resolveTimestamp(tx.date) || resolveTimestamp(tx.createdAt)
-          if (!d || d >= startDate) return acc
-          if (tx.type === 'invoice') return acc + tx.amount
-          if (tx.type === 'payment') return acc - tx.amount
-          return tx.rawAmount < 0 ? acc + tx.amount : acc - tx.amount
-        }, baselineOpening)
-      }
-
-      // Filter txns in range
-      const inRangeTxns = combinedTxns.filter((tx) => {
-        const d = resolveTimestamp(tx.date) || resolveTimestamp(tx.createdAt)
-        return d && d >= startDate && d <= endDate
-      })
-
-      let running = openingBalance
-      let totalBilled = 0
-      let totalPaid = 0
-
-      inRangeTxns.forEach((tx) => {
-        if (tx.type === 'invoice') {
-          running += tx.amount
-          totalBilled += tx.amount
-        } else if (tx.type === 'payment') {
-          running -= tx.amount
-          totalPaid += tx.amount
-        } else {
-          if (tx.rawAmount < 0) {
-            running += tx.amount
-            totalBilled += tx.amount
-          } else {
-            running -= tx.amount
-            totalPaid += tx.amount
-          }
-        }
-      })
-
-      setFilteredTxns(inRangeTxns)
+      setFilteredTxns(ledger.inRangeTxns)
       setPreviewStats({
-        openingBalance,
-        totalBilled,
-        totalPaid,
-        closingBalance: running,
-        entriesCount: inRangeTxns.length,
+        openingBalance: ledger.openingBalance,
+        totalBilled: ledger.totalBilled,
+        totalPaid: ledger.totalPaid,
+        closingBalance: ledger.closingBalance,
+        entriesCount: ledger.entriesCount,
       })
     } catch (err) {
       console.error('Failed to load customer ledger:', err)
+      setPreviewError(err?.message || 'Failed to load ledger preview.')
       toast.error('Failed to load ledger preview.')
     } finally {
       setLoadingPreview(false)
@@ -542,13 +325,14 @@ export default function CustomerLedgerReportModal({
             <label className="text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
               <Calendar size={13} className="text-[#ff9900]" /> Statement Period
             </label>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 mb-2.5">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 mb-2.5">
               {[
                 { id: 'today', label: 'Today' },
                 { id: 'current-month', label: 'This Month' },
                 { id: 'last-month', label: 'Last Month' },
                 { id: 'past-6-months', label: '6 Months' },
                 { id: 'this-fy', label: 'Financial Year' },
+                { id: 'all-time', label: 'All Time' },
                 { id: 'custom', label: 'Custom' },
               ].map((preset) => (
                 <button
@@ -671,14 +455,52 @@ export default function CustomerLedgerReportModal({
               </div>
             </div>
 
-            {/* Note on zero transactions */}
-            {!loadingPreview && previewStats.entriesCount === 0 && (
-              <div className="flex items-center gap-2 text-xs text-amber-700 bg-amber-50 px-3 py-2 rounded-xl border border-amber-200">
-                <AlertCircle size={14} className="shrink-0" />
-                <span>
-                  No movements in this date range. Opening balance (₹
-                  {previewStats.openingBalance.toLocaleString('en-IN')}) will be shown on the PDF statement.
-                </span>
+            {/* Error or zero-transactions hint */}
+            {!loadingPreview && previewError && (
+              <div className="flex items-center justify-between gap-2 text-xs text-red-700 bg-red-50 px-3 py-2 rounded-xl border border-red-200">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span className="truncate">{previewError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchLedgerData}
+                  className="shrink-0 font-extrabold underline hover:text-red-900"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {!loadingPreview && !previewError && previewStats.entriesCount === 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-700 bg-amber-50 px-3 py-2 rounded-xl border border-amber-200">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>
+                    No movements in this date range. Opening balance (₹
+                    {previewStats.openingBalance.toLocaleString('en-IN')}) will be shown on the PDF statement.
+                  </span>
+                </div>
+                {dateRangePreset !== 'all-time' && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {dateRangePreset === 'current-month' && (
+                      <button
+                        type="button"
+                        onClick={() => setDateRangePreset('last-month')}
+                        className="px-2 py-1 rounded-lg bg-white border border-amber-300 text-[11px] font-bold text-amber-800 hover:bg-amber-100"
+                      >
+                        Last Month
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDateRangePreset('all-time')}
+                      className="px-2 py-1 rounded-lg bg-amber-600 text-[11px] font-bold text-white hover:bg-amber-700"
+                    >
+                      All Time
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

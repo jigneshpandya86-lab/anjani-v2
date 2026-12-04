@@ -46,6 +46,25 @@ export function computeCandidateCoverage(targetTokens = [], candidateTokens = []
   return matched / candidateTokens.length
 }
 
+const BUSINESS_DESCRIPTOR_WORDS = [
+  'provision', 'provisions', 'store', 'stores', 'kirana', 'general',
+  'super', 'market', 'supermarket', 'mart', 'agency', 'agencies',
+  'enterprise', 'enterprises', 'trader', 'traders', 'trading',
+  'hotel', 'restaurant', 'dhaba', 'cafe', 'parlor', 'parlour',
+  'center', 'centre', 'dairy', 'farm', 'tea', 'stall', 'ice', 'cream',
+  'cold', 'drink', 'drinks', 'beverage', 'beverages', 'foods', 'food',
+  'bakery', 'sweets', 'farsan', 'point', 'corner',
+  'caterer', 'caterers', 'catering', 'decorators', 'decorator', 'mandap', 'party', 'plot',
+  'bhai', 'ben', 'kumar', 'sinh', 'singh', 'seth', 'sheth', 'babu', 'ji',
+  'shree', 'shri', 'sri', 'om',
+]
+
+function extractCoreTokens(str) {
+  const tokens = extractNameTokens(str)
+  const core = tokens.filter((w) => !BUSINESS_DESCRIPTOR_WORDS.includes(w))
+  return core.length > 0 ? core : tokens
+}
+
 /**
  * Normalizes an Indian personal or business name to its core phonetic signature.
  * Strips honorifics, common business descriptors, vowel variations (ee/i, oo/u),
@@ -67,20 +86,8 @@ export function getPhoneticKey(raw) {
   str = str.replace(/[^a-z0-9\s]/g, ' ')
 
   // 3. Remove common business suffixes, prefixes, and honorific words (as separate words)
-  const businessWords = [
-    'provision', 'provisions', 'store', 'stores', 'kirana', 'general',
-    'super', 'market', 'supermarket', 'mart', 'agency', 'agencies',
-    'enterprise', 'enterprises', 'trader', 'traders', 'trading',
-    'hotel', 'restaurant', 'dhaba', 'cafe', 'parlor', 'parlour',
-    'center', 'centre', 'dairy', 'farm', 'tea', 'stall', 'ice', 'cream',
-    'cold', 'drink', 'drinks', 'beverage', 'beverages', 'foods', 'food',
-    'bakery', 'sweets', 'farsan', 'point', 'corner',
-    'caterer', 'caterers', 'catering', 'decorators', 'decorator', 'mandap', 'party', 'plot',
-    'bhai', 'ben', 'kumar', 'sinh', 'singh', 'seth', 'sheth', 'babu', 'ji',
-    'shree', 'shri', 'sri', 'om', 'jay', 'jai'
-  ]
   const words = str.split(/\s+/).filter(Boolean)
-  const filteredWords = words.filter((w) => !businessWords.includes(w))
+  const filteredWords = words.filter((w) => !BUSINESS_DESCRIPTOR_WORDS.includes(w))
   str = (filteredWords.length > 0 ? filteredWords : words).join(' ')
 
   // 4. Remove Indian honorific suffixes attached to words (e.g., "sandipbhai" -> "sandip")
@@ -189,11 +196,13 @@ export function findMatchingClient(rawName, clients = [], options = {}) {
   const targetLower = targetName.toLowerCase()
   const targetMobile = options.mobile ? String(options.mobile).replace(/\D/g, '').slice(-10) : ''
 
-  // Tier 1: Mobile Match (Highest fidelity if provided)
+  // Tier 1: Mobile Match (Highest fidelity if provided — checks primary, phone, and alternateMobile)
   if (targetMobile && targetMobile.length === 10) {
     const mobileMatch = clients.find((c) => {
-      const cMob = String(c.mobile || c.phone || '').replace(/\D/g, '').slice(-10)
-      return cMob === targetMobile
+      const candidates = [c.mobile, c.phone, c.alternateMobile]
+        .filter(Boolean)
+        .map((m) => String(m).replace(/\D/g, '').slice(-10))
+      return candidates.some((cMob) => cMob.length === 10 && cMob === targetMobile)
     })
     if (mobileMatch) {
       return {
@@ -234,8 +243,8 @@ export function findMatchingClient(rawName, clients = [], options = {}) {
     return null
   }
 
-  // Tier 2: Exact Name Match (Checks official name, Zoho-style displayName, and base business alias)
-  const exactMatch = clients.find((c) => {
+  // Tier 2: Exact Name Match (Prioritize official name / displayName / alias before contactPerson)
+  const exactNameOrAliasMatch = clients.find((c) => {
     const cName = c?.name ? c.name.toLowerCase().trim() : ''
     const cDisplay = c?.displayName ? c.displayName.toLowerCase().trim() : ''
     const cBase = c?.displayName
@@ -251,6 +260,12 @@ export function findMatchingClient(rawName, clients = [], options = {}) {
       (cName && cName === targetLower)
     )
   })
+  const exactMatch =
+    exactNameOrAliasMatch ||
+    clients.find((c) => {
+      const cContact = c?.contactPerson ? c.contactPerson.toLowerCase().trim() : ''
+      return Boolean(cContact && cContact === targetLower)
+    })
   if (exactMatch) {
     return {
       matched: true,
@@ -261,34 +276,46 @@ export function findMatchingClient(rawName, clients = [], options = {}) {
     }
   }
 
-  // Tier 3: Phonetic Key Match (Sandeep <-> Sandip, Pradeep <-> Pradip, Nilesh <-> Neelesh)
+  const isCompatiblePartialMatch = (tName, candidate) => {
+    const tTokens = extractCoreTokens(tName)
+    if (tTokens.length < 2) return true
+    const cTokens = extractCoreTokens(
+      `${candidate?.displayName || ''} ${candidate?.name || ''} ${candidate?.contactPerson || ''}`
+    )
+    if (cTokens.length === 0) return false
+    const candCov = computeCandidateCoverage(tTokens, cTokens)
+    if (candCov >= 0.75) return true
+    const targetCov = computeCandidateCoverage(cTokens, tTokens)
+    return tTokens.length >= 2 && targetCov >= 0.99
+  }
+
+  // Tier 3: Phonetic Key Match (Sandeep <-> Sandip, Pradeep <-> Pradip, Nilesh <-> Neelesh, plus contactPerson & parenthetical aliases)
   const targetPhonetic = getPhoneticKey(targetName)
   if (targetPhonetic && targetPhonetic.length >= 3) {
-    let phoneticMatch = clients.find((c) => {
-      const nameKey = c?.name ? getPhoneticKey(c.name) : null
-      const displayKey = c?.displayName ? getPhoneticKey(c.displayName) : null
+    const getClientPhoneticKeys = (c) => {
       const cBase = c?.displayName ? c.displayName.replace(/\s*\([^)]*\)/g, '').trim() : ''
-      const baseKey = cBase ? getPhoneticKey(cBase) : null
-      return nameKey === targetPhonetic || displayKey === targetPhonetic || baseKey === targetPhonetic
-    })
+      const cParen = c?.displayName ? (c.displayName.match(/\(([^)]+)\)/)?.[1] || '').trim() : ''
+      const nameParen = c?.name ? (c.name.match(/\(([^)]+)\)/)?.[1] || '').trim() : ''
+      return [c?.name, c?.displayName, c?.contactPerson, cBase, cParen, nameParen]
+        .filter(Boolean)
+        .map((val) => getPhoneticKey(val))
+        .filter(Boolean)
+    }
+    let phoneticMatch = clients.find((c) => getClientPhoneticKeys(c).includes(targetPhonetic))
     if (!phoneticMatch && targetPhonetic.length >= 4) {
-      const candidates = clients.filter((c) => {
-        const nameKey = c?.name ? getPhoneticKey(c.name) : ''
-        const displayKey = c?.displayName ? getPhoneticKey(c.displayName) : ''
-        const cBase = c?.displayName ? c.displayName.replace(/\s*\([^)]*\)/g, '').trim() : ''
-        const baseKey = cBase ? getPhoneticKey(cBase) : ''
-        return (
-          (nameKey && (nameKey.includes(targetPhonetic) || (nameKey.length >= 4 && targetPhonetic.includes(nameKey)))) ||
-          (displayKey && (displayKey.includes(targetPhonetic) || (displayKey.length >= 4 && targetPhonetic.includes(displayKey)))) ||
-          (baseKey && (baseKey.includes(targetPhonetic) || (baseKey.length >= 4 && targetPhonetic.includes(baseKey))))
-        )
-      })
+      const candidates = clients.filter(
+        (c) =>
+          isCompatiblePartialMatch(targetName, c) &&
+          getClientPhoneticKeys(c).some(
+            (k) => k.includes(targetPhonetic) || (k.length >= 4 && targetPhonetic.includes(k))
+          )
+      )
       if (candidates.length > 0) {
         // Rank candidates by candidate name coverage in target, then key specificity
         const targetTokens = extractNameTokens(targetName)
         candidates.sort((a, b) => {
-          const tokensA = extractNameTokens(a.displayName || a.name || '')
-          const tokensB = extractNameTokens(b.displayName || b.name || '')
+          const tokensA = extractNameTokens(`${a.displayName || a.name || ''} ${a.contactPerson || ''}`)
+          const tokensB = extractNameTokens(`${b.displayName || b.name || ''} ${b.contactPerson || ''}`)
           const covA = computeCandidateCoverage(targetTokens, tokensA)
           const covB = computeCandidateCoverage(targetTokens, tokensB)
           if (covB !== covA) return covB - covA
@@ -315,14 +342,14 @@ export function findMatchingClient(rawName, clients = [], options = {}) {
   const cleanTarget = targetLower.replace(/[^a-z0-9]/g, '')
   if (cleanTarget.length >= 4) {
     const substringCandidates = clients.filter((c) => {
-      const cleanName = c?.name ? c.name.toLowerCase().replace(/[^a-z0-9]/g, '') : ''
-      const cleanDisplay = c?.displayName ? c.displayName.toLowerCase().replace(/[^a-z0-9]/g, '') : ''
+      if (!isCompatiblePartialMatch(targetName, c)) return false
       const cBase = c?.displayName ? c.displayName.replace(/\s*\([^)]*\)/g, '').trim() : ''
-      const cleanBase = cBase ? cBase.toLowerCase().replace(/[^a-z0-9]/g, '') : ''
-      const matchName = cleanName.length >= 4 && (cleanTarget.includes(cleanName) || cleanName.includes(cleanTarget))
-      const matchDisplay = cleanDisplay.length >= 4 && (cleanTarget.includes(cleanDisplay) || cleanDisplay.includes(cleanTarget))
-      const matchBase = cleanBase.length >= 4 && (cleanTarget.includes(cleanBase) || cleanBase.includes(cleanTarget))
-      return matchName || matchDisplay || matchBase
+      const cParen = c?.displayName ? (c.displayName.match(/\(([^)]+)\)/)?.[1] || '').trim() : ''
+      const cleanValues = [c?.name, c?.displayName, c?.contactPerson, cBase, cParen]
+        .filter(Boolean)
+        .map((v) => v.toLowerCase().replace(/[^a-z0-9]/g, ''))
+        .filter((v) => v.length >= 4)
+      return cleanValues.some((cv) => cleanTarget.includes(cv) || cv.includes(cleanTarget))
     })
     if (substringCandidates.length > 0) {
       const targetTokens = extractNameTokens(targetName)
@@ -508,5 +535,84 @@ export function findBestExistingClientMatch(rawName, clients = [], options = {})
   }
 
   return null
+}
+
+/**
+ * Detects when an LLM mistakenly substituted an existing multi-word customer whose shared
+ * trailing surname matches the user query while its distinguishing given name is absent and
+ * preceded by a conflicting given name token in the user's text (e.g. query "Jay patel ..."
+ * wrongly resolved to "Himanshu Patel"). Returns the user-stated Title Case name or null.
+ * Strictly zero hardwiring / zero regex.
+ *
+ * @param {string} userQuery
+ * @param {string} candidateClientName
+ * @returns {string|null}
+ */
+export function detectSurnameOnlySubstitution(userQuery, candidateClientName) {
+  const qStr = String(userQuery || '').trim()
+  const cStr = String(candidateClientName || '').trim()
+  if (!qStr || !cStr) return null
+
+  const cTokens = extractNameTokens(cStr)
+  const qTokens = extractNameTokens(qStr)
+  if (cTokens.length < 2 || qTokens.length < 2) return null
+
+  const candGivenTokens = cTokens.slice(0, -1)
+  const candSurname = cTokens[cTokens.length - 1]
+  const surnameIdx = qTokens.indexOf(candSurname)
+  if (surnameIdx <= 0) return null
+
+  const hasGivenOverlap = candGivenTokens.some((gt) => {
+    const gtPhon = getPhoneticKey(gt)
+    return qTokens.some((qt) => qt === gt || (gtPhon && getPhoneticKey(qt) === gtPhon))
+  })
+  if (hasGivenOverlap) return null
+
+  const queryGiven = qTokens[surnameIdx - 1]
+  if (!queryGiven || queryGiven.length < 2) return null
+
+  const toTitleCase = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase()
+  return `${toTitleCase(queryGiven)} ${toTitleCase(candSurname)}`
+}
+
+/**
+ * Returns all distinct matching client records for a given name/phrase, ordered by relevance
+ * (primary match from findMatchingClient first, then additional token/substring/contact matches).
+ */
+export function findMatchingClients(rawName, clients = [], options = {}) {
+  if (!rawName || !Array.isArray(clients) || clients.length === 0) return []
+  const primary = findMatchingClient(rawName, clients, options)?.client || null
+  const qTokens = extractCoreTokens(String(rawName || ''))
+  const cleanTarget = String(rawName || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+
+  const seen = new Set()
+  const ordered = []
+  if (primary?.id) {
+    seen.add(primary.id)
+    ordered.push(primary)
+  }
+
+  for (const c of clients) {
+    if (!c || (c.id && seen.has(c.id))) continue
+    const hayText = `${c.name || ''} ${c.displayName || ''} ${c.contactPerson || ''}`
+    const hayLower = hayText.toLowerCase()
+    const hayClean = hayLower.replace(/[^a-z0-9]/g, '')
+    const cTokens = extractCoreTokens(hayText)
+
+    const tokenMatch =
+      qTokens.length > 0 &&
+      qTokens.every((qt) => {
+        const qtPhon = getPhoneticKey(qt)
+        return cTokens.some((ct) => ct === qt || (qtPhon && getPhoneticKey(ct) === qtPhon))
+      })
+    const substrMatch = cleanTarget.length >= 4 && hayClean.includes(cleanTarget)
+
+    if (tokenMatch || substrMatch) {
+      if (c.id) seen.add(c.id)
+      ordered.push(c)
+    }
+  }
+
+  return ordered
 }
 

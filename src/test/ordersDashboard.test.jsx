@@ -397,4 +397,133 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
 
     windowOpenSpy.mockRestore()
   })
+
+  it('opens direct Google Maps link on Go button when order address or location contains a pasted gmaps URL', () => {
+    const pastedUrl = 'https://maps.app.goo.gl/siwMf2vgrdWZHWom9?g_st=iw'
+    mockOrders = [
+      {
+        id: 'ord-jaybhai',
+        clientName: 'Jaybhai',
+        mobile: '9825012345',
+        status: 'Pending',
+        date: '2026-11-26',
+        time: '11:00',
+        qty: 20,
+        rate: 130,
+        totalAmount: 2600,
+        sku: 'Anjani 200ml',
+        address: pastedUrl,
+        location: pastedUrl,
+        mapLink: '',
+      },
+    ]
+
+    render(<OrdersDashboard />)
+    const goLink = screen.getByTitle('Get Directions')
+    expect(goLink).toHaveAttribute('href', pastedUrl)
+    expect(goLink.getAttribute('href').includes('api=1&query=https')).toBe(false)
+  })
+
+  it('renders single PDF button and replaces duplicate action button with Call Delivery Contact when deliveryContactPerson exists', () => {
+    const windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => {})
+    mockOrders = [
+      {
+        id: 'ord-no-contact',
+        clientName: 'TwinkleCaterers',
+        mobile: '9879014832',
+        status: 'Confirmed',
+        date: '2026-11-28',
+        time: '09:00',
+        qty: 50,
+        rate: 127,
+        totalAmount: 6350,
+        sku: 'Anjani 200ml',
+        address: 'Ashapuri farm manjalpur',
+      },
+      {
+        id: 'ord-with-contact',
+        clientName: 'Hashmukhbhai',
+        mobile: '9825011111',
+        deliveryContactPerson: 'MUKESHBHAI 7778073222',
+        status: 'Confirmed',
+        date: '2026-11-28',
+        time: '09:56',
+        qty: 250,
+        rate: 130,
+        totalAmount: 32500,
+        sku: 'Anjani 200ml',
+        address: 'Nandini Catering Kalol',
+      },
+    ]
+
+    render(<OrdersDashboard />)
+
+    // Exactly 1 Invoice PDF button per order card (total 2 across 2 orders)
+    const pdfButtons = screen.getAllByRole('button', { name: (content) => content.includes('Invoice PDF') })
+    expect(pdfButtons.length).toBe(2)
+
+    // Only 1 Call Delivery Contact button (for Hashmukhbhai, who has deliveryContactPerson)
+    const contactCallButtons = screen.getAllByRole('button', { name: (content) => content.includes('Call delivery contact') })
+    expect(contactCallButtons.length).toBe(1)
+
+    fireEvent.click(contactCallButtons[0])
+    expect(windowOpenSpy).toHaveBeenCalledWith('tel:7778073222', '_self')
+
+    windowOpenSpy.mockRestore()
+  })
+
+  it('orders the top toolbar controls with Open / Confirm 1st, Delivered 2nd, and Roster 3rd', () => {
+    render(<OrdersDashboard />)
+
+    const toolbarButtons = Array.from(document.querySelectorAll('div.scrollbar-hide > button')).map((btn) =>
+      btn.textContent.replace(/\d+$/, '').trim(),
+    )
+
+    expect(toolbarButtons.slice(0, 6)).toEqual([
+      'Open / Confirm',
+      'Delivered',
+      'Roster',
+      'Open',
+      'Confirmed',
+      'All',
+    ])
+  })
+
+  it('omits the SKU filter bar and places Pay and PDF in the bottom card action bar', () => {
+    mockUserRole = 'admin'
+    const onRecordPayment = vi.fn()
+    const onShareInvoice = vi.fn()
+    mockOrders = [
+      {
+        id: 'ord-ui-1',
+        clientName: 'Customer',
+        mobile: '8460293212',
+        status: 'Confirmed',
+        date: '2026-12-03',
+        time: '11:00',
+        qty: 230,
+        rate: 120,
+        totalAmount: 27600,
+        sku: 'Anjani 200ml',
+        address: 'Jilani Dairy, Jambusar',
+      },
+    ]
+
+    render(<OrdersDashboard onRecordPayment={onRecordPayment} onShareInvoice={onShareInvoice} />)
+
+    expect(screen.queryByText(/All SKUs/i)).not.toBeInTheDocument()
+
+    const payBtn = screen.getByRole('button', { name: /Pay/i })
+    const pdfBtn = screen.getByRole('button', { name: /Invoice PDF/i })
+    const deleteBtn = screen.getByRole('button', { name: /Delete order/i })
+
+    expect(payBtn.parentElement).toBe(deleteBtn.parentElement)
+    expect(pdfBtn.parentElement).toBe(deleteBtn.parentElement)
+    expect(deleteBtn.parentElement.className).toContain('flex-nowrap')
+
+    fireEvent.click(payBtn)
+    expect(onRecordPayment).toHaveBeenCalledTimes(1)
+    fireEvent.click(pdfBtn)
+    expect(onShareInvoice).toHaveBeenCalledTimes(1)
+  })
 })

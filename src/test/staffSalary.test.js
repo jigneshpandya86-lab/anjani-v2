@@ -3,8 +3,10 @@ import {
   calculateSalaryBreakdown,
   formatSalaryMonth,
   recordStaffAdvance,
+  updateStaffTransaction,
   deleteStaffTransaction,
   settleStaffSalary,
+  updateSalarySettlement,
   deleteSalarySettlement,
   restoreExcessAdvance,
   DEFAULT_STAFF,
@@ -130,6 +132,28 @@ describe('Staff Salary & Advance Management', () => {
         expect.objectContaining({
           balances: { nilesh: 'INCREMENT(-1500)' },
         }),
+        { merge: true },
+      )
+    })
+
+    it('records linked advance with skipAccountDebit=true without double-debiting account balance', async () => {
+      const res = await recordStaffAdvance({
+        employeeId: 'nilesh',
+        employeeName: 'Nilesh',
+        amount: 6000,
+        sourceAccountId: 'counter',
+        date: new Date('2026-12-01'),
+        note: 'Advance given to Nilesh',
+        linkedExpenseId: 'exp-6000',
+        skipAccountDebit: true,
+      })
+
+      expect(res.linkedExpenseId).toBe('exp-6000')
+      expect(mockAddDoc).toHaveBeenCalledTimes(1)
+      expect(mockSetDoc).toHaveBeenCalledTimes(1)
+      expect(mockSetDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'nilesh' }),
+        expect.objectContaining({ advanceBalance: 'INCREMENT(6000)' }),
         { merge: true },
       )
     })
@@ -553,6 +577,95 @@ describe('Staff Salary & Advance Management', () => {
 
       expect(mockDeleteDoc).toHaveBeenCalledWith(
         expect.objectContaining({ id: 'ramesh_patel' }),
+      )
+    })
+  })
+
+  describe('updateStaffTransaction & updateSalarySettlement', () => {
+    it('edits an active staff advance and atomically adjusts advanceBalance and payout account', async () => {
+      mockGetDoc.mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({
+          employeeId: 'nilesh',
+          type: 'advance',
+          status: 'active',
+          amount: 1500,
+          sourceAccountId: 'counter',
+        }),
+      })
+
+      const res = await updateStaffTransaction('tx-adv-1', {
+        amount: 2000,
+        sourceAccountId: 'bank',
+        note: 'Updated GPay advance',
+      })
+
+      expect(res.amount).toBe(2000)
+      expect(mockSetDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'nilesh' }),
+        expect.objectContaining({ advanceBalance: 'INCREMENT(500)' }),
+        { merge: true },
+      )
+      expect(mockSetDoc).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          balances: {
+            counter: 'INCREMENT(1500)',
+            bank: 'INCREMENT(-2000)',
+          },
+        }),
+        { merge: true },
+      )
+      expect(mockUpdateDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'tx-adv-1' }),
+        expect.objectContaining({
+          amount: 2000,
+          sourceAccountId: 'bank',
+          note: 'Updated GPay advance',
+        }),
+      )
+    })
+
+    it('edits a salary settlement and reconciles netPaid, expense, and advanceBalance', async () => {
+      mockGetDoc.mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({
+          employeeId: 'nilesh',
+          employeeName: 'Nilesh',
+          month: '2026-11',
+          baseSalary: 15000,
+          incentives: 0,
+          overtime: 0,
+          advancesDeducted: 2000,
+          otherDeductions: 0,
+          grossEarnings: 15000,
+          netPaid: 13000,
+          payoutAccountId: 'counter',
+          expenseId: 'exp-sal-1',
+        }),
+      })
+
+      const res = await updateSalarySettlement('settle-1', {
+        incentives: 1000,
+        note: 'Festival bonus added',
+      })
+
+      expect(res.grossEarnings).toBe(16000)
+      expect(res.netPaid).toBe(14000)
+      expect(mockSetDoc).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          balances: { counter: 'INCREMENT(-1000)' },
+        }),
+        { merge: true },
+      )
+      expect(mockUpdateDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'exp-sal-1' }),
+        expect.objectContaining({ amount: 16000 }),
+      )
+      expect(mockUpdateDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'settle-1' }),
+        expect.objectContaining({ incentives: 1000, netPaid: 14000 }),
       )
     })
   })

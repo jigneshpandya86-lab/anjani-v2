@@ -12,29 +12,25 @@ description: >-
 ## 1. Absolute Rule: Never Use Regex for Natural Language
 - **Zero Regex Interceptors:** Never add client-side regular expressions or regex keyword matchers to intercept natural language user prompts in `AiAssistantDrawer.jsx` or client utilities.
 - **Why:** Regex rules cause endless keyword collision, hijack intent (e.g. matching "Nilesh" in *"Ask Nilesh to call Bhavesh"* as a cash custody balance check), and cannot handle natural Gujarati/Hindi variations.
-- **Sanctioned Architecture:** ALL conversational text typed or dictated by the user MUST flow directly to the backend Cloud Function `askAnjaniAi` (Gemini 2.5 Tool Calling Agent).
+- **Sanctioned Architecture:** ALL conversational text typed or dictated by the user MUST flow directly to the backend Cloud Function `askAnjaniAi` (Gemini Tool Calling Agent).
 
 ---
 
 ## 2. Gemini Tool Calling Agent (`functions/index.js` -> `askAnjaniAi`)
 - **Location & Region:** Firebase 2nd Gen Cloud Function in `asia-south1`.
-- **Model:** Primary `gemini-2.5-flash-lite`, fallback `gemini-2.5-flash`.
+- **Model:** Primary `gemini-3.5-flash-lite`, fallback `gemini-2.5-flash` (hot-swappable via `config/aiSettings`).
 - **Budget & Guardrails:**
-  - Hard limit of 300 requests/day per user (caps daily costs to < ₹4/day).
-  - Strict `maxOutputTokens: 500` for operational responses.
-  - Real-time IST timestamps injected dynamically.
-- **Intent Schemas Supported:**
-  - `orders_query`: Filter orders by date ("today", "tomorrow", "all") or customer.
-  - `order_create`: Draft new water dispatches with canonical SKUs and rates.
-  - `staff_reminder`: Create staff task drafts for Nilesh or Hiteshbhai with 1-tap WhatsApp and assignment buttons.
-  - `accounts_query`: Inquire cash custody balances (Nilesh, Hiteshbhai, Counter, Bank).
-  - `stock_query`: Warehouse inventory status across all 5 SKUs.
-  - `dues_query`: Pending customer balances and outstanding reports.
-  - `tasks_query`: List active pending staff jobs.
-  - `location_update`: Extract Google Maps links and link to order/client.
-  - `update_date` & `update_time`: Reschedule delivery dates or set dispatch times.
-  - `update_price` & `update_qty`: Adjust order pricing or line-item counts.
-  - `chat_reply`: General questions and business inquiries under 40 words.
+  - Daily per-user rate/voice caps enforced in IST (defaults: 300 requests/day, dynamic voice cap).
+  - Output token budgets: `maxOutputTokens: 1200` for operational agent tool calls (500 chat cap) and `3500` for structured JSON extraction.
+  - Real-time IST timestamps (`istToday`, `istTomorrow`, `istDayAfter`) injected dynamically.
+- **Function Declarations (`ANJANI_FUNCTION_DECLARATIONS`):**
+  - **Orders & Dispatch:** `query_orders`, `create_order` (normalized to `order_create`), `edit_order` (reschedules date/time and updates qty, rate, location, `deliveryContactPerson`, SKU, paymentMode, notes, or status in place), `mark_orders_delivered` (`sequential: true` supported), `location_update`, `send_roster`.
+  - **Clients & Pricing:** `create_client`, `edit_client`, `query_clients`, `update_price`, `create_client_and_order`.
+  - **Payments, Dues & Documents:** `receive_payment`, `edit_payment`, `cancel_payment`, `query_dues`, `generate_invoice`, `generate_statement`.
+  - **Expenses & Cash Custody:** `record_expense`, `edit_expense`, `cancel_expense`, `query_expenses`, `query_accounts`, `record_transfer`, `cancel_transfer` (internal accounts `counter`, `bank`, plus active staff custody from `staffList`).
+  - **Stock Inventory:** `query_stock`, `add_stock`, `record_stock_damage` across all 9 canonical SKUs (`Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, `Bailey 2 Liter`, `Bisleri 200ml`, `Bisleri 1 Liter`, `Rushi 500ml`, `Rushi 1 Liter`).
+  - **Staff, Leads, Celebrations & Prior Images:** `staff_reminder`, `query_tasks`, `query_staff_balance`, `create_lead`, `query_leads`, `discover_leads`, `convert_lead`, `send_client_message`, `add_celebration`, `update_celebration`, `query_celebrations`, `send_celebration_wish`, `inspect_prior_image`.
+  - **Plain-Text Replies (`chat_reply`):** General questions and business inquiries under 40 words, with optional `---NEXT---` follow-up prompts.
 
 ---
 
@@ -88,14 +84,14 @@ When adding or improving AI behavior:
 ## 8. Universal Expense Lifecycle Engine A to Z (`record_expense`, `edit_expense`, `cancel_expense`, `query_expenses`)
 - **Complete End-to-End Coverage:** Supports direct expense recording (`record_expense`), draft and recorded expense editing (`edit_expense`), expense cancellation and account balance refunding (`cancel_expense`), 1-tap/typed confirmation (`confirm_latest_expense`), and expense telemetry / summary reporting (`query_expenses`).
 - **Anti-Confusion Order Guard:** When the user specifies an expense, petty cash, or labor note (e.g. *"Record Expense of 500 Rs for Loader"*, *"Petrol kharch 300"*, *"Chai pani 120"*), the AI strictly prevents invoking `create_order` and never creates an order draft for words like "Loader", "Petrol", or "Labor".
-- **Dynamic Account Balance Synchronization:** Adding an expense debits the selected account (`counter`, `bank`, `nilesh`, `hiteshbhai`) in `accounts_summary`. Editing an expense recalculates the deltas and adjusts account balances accordingly. Deleting or cancelling an expense automatically credits back the debited amount to restore the account balance.
+- **Dynamic Account Balance Synchronization:** Adding an expense debits the selected account (`counter`, `bank`, or active staff custody account from `staffList`) in `accounts_summary`. Editing an expense recalculates the deltas and adjusts account balances accordingly. Deleting or cancelling an expense automatically credits back the debited amount to restore the account balance.
 - **Reporting & Telemetry (`query_expenses`):** Calculates real-time totals, category breakdowns, and individual expense logs for today, yesterday, this week, or this month.
 
 ---
 
 ## 9. Universal Cash Handover & Account Transfers A to Z (`record_transfer`, `query_accounts`)
-- **Direct Handover Logging:** Supports natural language commands for staff driver cash handovers and internal account deposits (e.g. *"Nilesh handed over 5000 cash to counter"*, *"Transfer 10000 from counter to bank"*).
-- **Balance Synchronization:** Invokes `recordAccountTransfer`, debiting the source account (e.g. `nilesh` custody) and crediting the target account (e.g. `counter` cash drawer) in real time.
+- **Direct Handover Logging:** Supports natural language commands for staff driver cash handovers and internal account deposits (e.g. *"<Driver> handed over 5000 cash to counter"*, *"Transfer 10000 from counter to bank"*).
+- **Balance Synchronization:** Invokes `recordAccountTransfer`, debiting the source account (e.g. driver custody) and crediting the target account (e.g. `counter` cash drawer) in real time.
 - **Custody Telemetry:** `query_accounts` inspects current cash in transit with drivers.
 
 ---
@@ -103,13 +99,13 @@ When adding or improving AI behavior:
 ## 10. Universal Stock Inventory Engine A to Z (`add_stock`, `query_stock`)
 - **Inward Stock Receiving:** Supports recording inward stock batches from plant or factory (e.g. *"Add stock 200 boxes Anjani 200ml from factory"*, *"Inward 100 boxes Bailey 500ml"*).
 - **Warehouse Synchronization:** Invokes `addStockBatch`, incrementing live SKU balances and total warehouse units in `meta/stockSummary`.
-- **Live Inventory Telemetry:** `query_stock` reports current stock on hand across all 5 canonical SKUs.
+- **Live Inventory Telemetry:** `query_stock` reports current stock on hand across all 9 canonical SKUs.
 
 ---
 
 ## 11. Prospective B2B Leads Engine A to Z (`query_leads`, `discover_leads`)
 - **Lead Exploration (`query_leads`):** Allows users to search and list commercial leads discovered by AI radar (*"Show leads"*, *"Prospective clients in Manjalpur"*).
-- **AI Radar Discovery (`discover_leads`):** Triggers Vertex AI Gemini 2.5 radar on Google Cloud (`triggerBaileyLeadDiscovery`) directly from chat to scan corridors in Vadodara and onboard verified leads with deduplication against existing clients.
+- **AI Radar Discovery (`discover_leads`):** Triggers Vertex AI Gemini radar on Google Cloud (`triggerBaileyLeadDiscovery`) directly from chat to scan corridors in Vadodara and onboard verified leads with deduplication against existing clients.
 
 ---
 
@@ -158,3 +154,24 @@ When adding or improving AI behavior:
 - **Dynamic Staff Reminders & Tasks (`staff_reminder`):**
   - Assigns route tasks, collection errands, or reminders to any staff member in `staffList`.
   - Zero hardwiring: staff phone numbers resolved dynamically; interactive cards offer 1-tap WhatsApp and 1-tap SMS with daytime boundary protection.
+
+---
+
+## 15. Store-First Caching, Data-Driven UI & Single-Surface Navigation
+- **Centralized Ref-Counted Store Subscriptions (`src/store/clientStore.js`):**
+  - Dashboard tabs (`OrdersDashboard`, `ClientList`, `ExpensesDashboard`, etc.) MUST consume centralized, ref-counted `onSnapshot` subscriptions pre-warmed at auth/role level in `App.jsx` rather than mounting/unmounting local Firestore listeners per tab.
+  - Retain `loaded` flags (`expensesLoaded`, `recurringExpensesLoaded`, `expenseCategoriesLoaded`, `expenseFinanceLoaded`) so switching tabs renders cached data in **0ms** without recurring `"Loading..."` spinners or redundant full-collection Firestore reads.
+- **Data-Driven Configuration & Zero Hardwiring:**
+  - Filter strips, quick actions, categories (`DEFAULT_EXPENSE_CATEGORIES`), accounts, staff rosters, and SKUs must be driven from shared constants, Firestore config, or declarative arrays rather than scattered inline conditionals or duplicated JSX blocks.
+- **Mobile-First Action Priority & Single-Surface Navigation:**
+  - High-frequency mobile controls (e.g., `Open / Confirm`, `Delivered`, `Roster` on Orders) belong in the leading visible slots (`1st`, `2nd`, `3rd`) so they fit within ~390px viewports without horizontal scrolling.
+  - Once a feature is promoted to a dedicated bottom-navigation page (like `#ai`), remove redundant floating action buttons that overlap cards.
+
+---
+
+## 16. Idempotent Confirm Actions & Self-Contained Card Harmony
+- **Synchronous Double-Tap Mutation Locks (`runIdempotentAction`):**
+  - React `setState` is asynchronous—checking only `recordedPayments[id]` or `placedOrders[id]` inside `disabled` allows rapid double-taps on slow networks to fire duplicate Firestore writes before re-render.
+  - ALL async confirm buttons (`receive_payment`, `order_draft`, `create_client`, `compound_action`, `vendor_bill`, `retail_sales`, `accounts_cash`, `record_expense`, and chatbot `save` flows) MUST execute through a synchronous `useRef` mutex + completion latch (`inFlightActionsRef` + `completedActionsRef`) AND expose an immediate `inFlightActions[key]` UI disabled/busy state so each card can commit at most once.
+- **Unconditional Duplicate Chip Suppression on Self-Contained Cards:**
+  - Any message in `SELF_CONTAINED_ACTION_CARDS` (`order_draft`, `receive_payment`, `create_client`, `invoice_ready`, `statement_ready`, `dispatch_roster`) renders its own interactive buttons directly inside the card and MUST always return `[]` from `getVisibleMessageChips`, regardless of whether `msg.flowState` is present. Never attach orphaned chips (e.g., `Confirm & Book Order` / `Edit Draft`) without a working handler above a card that already has `Confirm Order Now` / `Open Form`.

@@ -3,6 +3,7 @@ import { getRecentSkuPrice } from './orderUtils'
 import { findMatchingClient } from './clientMatchingUtils'
 import { findMatchingSku, normalizeUnit } from './skuAliasUtils'
 import { normalizeDigits, transliterateIndicToEnglish, ensureEnglishText } from './textUtils'
+import { parseGoogleMapsLocation } from './locationUtils'
 
 /**
  * Normalizes various date string representations (DD/MM/YY, DD/MM/YYYY, DD-MM-YY, YYYY-MM-DD)
@@ -66,19 +67,37 @@ export function normalizeDateString(dateStr) {
   return null
 }
 
+export function formatCurrentIstTime(now = new Date()) {
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  })
+    .format(now)
+    .toUpperCase()
+}
+
+const IMMEDIATE_TIME_REGEX =
+  /(?:\b(?:now|immediately|immediate|urgent|asap|right\s*now|abhi(?:\s*bhejna)?|turant|hamna)\b|અત્યારે|હમણાં)/i
+
 /**
- * Normalizes delivery time strings according to Anjani business rules:
- * - "sanje" / "evening" -> "4 PM"
- * - "savare" / "morning" -> "9 AM"
- * - "bapore" / "afternoon" -> "1 PM"
+ * Normalizes order delivery time formats cleanly:
+ * - "now" / "abhi" / "immediately" / "urgent" / "અત્યારે" -> current IST time
+ * - "savare" / "morning" / "સવારે" -> "9 AM"
+ * - "bapore" / "afternoon" / "બપોરે" -> "1 PM"
+ * - "sanje" / "evening" / "સાંજે" -> "4 PM"
  * - "5 Pm" / "5pm" / "5:00 PM" -> "5 PM" / "5:00 PM"
  * - When no time is defined or empty -> "11 AM"
  */
-export function normalizeDeliveryTime(rawTime) {
+export function normalizeDeliveryTime(rawTime, now = new Date()) {
   if (!rawTime || typeof rawTime !== 'string' || !rawTime.trim() || rawTime.trim() === 'N/A') {
     return '11 AM'
   }
   const t = rawTime.trim()
+  if (IMMEDIATE_TIME_REGEX.test(t)) {
+    return formatCurrentIstTime(now)
+  }
   if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(t)) {
     return '4 PM'
   }
@@ -97,10 +116,11 @@ export function normalizeDeliveryTime(rawTime) {
 /**
  * Extracts delivery time or shift from freeform text if present.
  */
-export function extractDeliveryTimeFromText(text) {
+export function extractDeliveryTimeFromText(text, now = new Date()) {
   if (!text || typeof text !== 'string') return ''
   const m12 = text.match(/\b(\d{1,2}(?::\d{2})?)\s*(am|pm)\b/i)
   if (m12) return `${m12[1].trim()} ${m12[2].toUpperCase()}`
+  if (IMMEDIATE_TIME_REGEX.test(text)) return formatCurrentIstTime(now)
   if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(text)) return '4 PM'
   if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(text)) return '9 AM'
   if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(text)) return '1 PM'
@@ -131,14 +151,26 @@ export function isRetailCustomer(rawName) {
  * @param {Array} activeMemories - Array of active AI memories/rules
  * @returns {Array} Enriched and consolidated sales array
  */
-export function consolidateRetailSales(rawSales = [], clients = [], orders = [], activeMemories = []) {
+export function consolidateRetailSales(rawSales = [], clients = [], orders = [], activeMemories = [], batchSummary = null) {
   if (!Array.isArray(rawSales) || rawSales.length === 0) return []
+
+  const senderName = String(
+    batchSummary?.senderName || batchSummary?.chatContactName || batchSummary?.customerName || ''
+  ).trim()
+  const rawSenderMobile = normalizeDigits(
+    String(batchSummary?.senderMobile || batchSummary?.chatContactMobile || '').replace(/\D/g, '')
+  ).slice(-10)
+  const senderMobile = /^[6-9]\d{9}$/.test(rawSenderMobile) ? rawSenderMobile : ''
+  const senderMatch =
+    senderName || senderMobile
+      ? findMatchingClient(senderName, clients, { mobile: senderMobile })
+      : null
 
   const namedSales = []
   const retailSales = []
 
   for (let i = 0; i < rawSales.length; i++) {
-    const sale = rawSales[i]
+    const sale = { ...rawSales[i] }
     let rawName = String(sale.clientName || '').trim()
 
     // 0. Extract mobile number from sale.mobile, or find 10-digit number in notes/rawName
@@ -149,6 +181,38 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       else {
         const fromName = normalizeDigits(rawName).match(/\b([6-9]\d{9})\b/)
         if (fromName) cleanMobile = fromName[1]
+      }
+    }
+
+    // 0b. Chat/WhatsApp screenshot header reconciliation (Zero hardwiring):
+    // When a line lists a delivery venue/locality that does not match an existing customer
+    // and the batch carries a WhatsApp/chat header sender without a conflicting mobile,
+    // preserve the venue strictly as delivery address and attribute the order to the sender.
+    if (!cleanMobile && (senderMatch?.client || senderName || senderMobile)) {
+      const directMatch = rawName && !isRetailCustomer(rawName)
+        ? findMatchingClient(rawName, clients, {})
+        : null
+      if (!directMatch?.client && (rawName || sale.isVenueOnly)) {
+        const existingAddress = String(sale.address || sale.location || '').trim()
+        const venueParts = [rawName, existingAddress].filter(
+          (v, idx, arr) =>
+            v &&
+            !isRetailCustomer(v) &&
+            arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === idx
+        )
+        const combinedVenue = venueParts.join(', ')
+        if (combinedVenue) {
+          sale.address = combinedVenue
+          sale.location = sale.location || combinedVenue
+        }
+        const resolvedSender = senderMatch?.client?.name || senderName
+        if (resolvedSender) {
+          rawName = resolvedSender
+          sale.clientName = resolvedSender
+        }
+        if (senderMobile) {
+          cleanMobile = senderMobile
+        }
       }
     }
 
@@ -206,12 +270,15 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       // Deterministically resolve SKU including slang (petli, aadho liter, chhota, etc.)
       const skuMatch = findMatchingSku(it.sku || DEFAULT_SKU)
       const meta = skuMatch?.sku || getSkuMeta(DEFAULT_SKU)
-      let rate = Number(it.rate) || 0
+      // When AI flagged rate as inferred (isExplicitRate === false), ignore non-explicit fallback
+      // rates so client master pricing always takes precedence.
+      let rate = it.isExplicitRate === false ? 0 : (Number(it.rate) || 0)
       let ruleApplied = null
 
       // Check client profile rate
       if (rate <= 0 && matched) {
-        rate = Number(matched.skuRates?.[meta.label] ?? matched.rate ?? 0)
+        const masterRate = Number(matched.skuRates?.[meta.label] ?? matched.rate ?? 0)
+        if (masterRate > 0) rate = masterRate
       }
 
       // Check learned AI Memory Rules (Pre-Save Guardrail)
@@ -274,10 +341,26 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
     })
 
     const calcTotal = items.reduce((s, it) => s + it.qty * it.rate, 0)
-    const totalAmount = Number(sale.totalAmount) > 0 ? Number(sale.totalAmount) : calcTotal
+    const hasOverriddenClientRate = items.some((it, i) => Number(rawItems[i]?.rate || 0) !== it.rate)
+    const totalAmount =
+      !hasOverriddenClientRate && Number(sale.totalAmount) > 0 ? Number(sale.totalAmount) : calcTotal
 
     const effectiveAddress = sale.address || matched?.address || sale.location || matched?.location || ''
     const effectiveLocation = sale.location || matched?.location || sale.address || matched?.address || ''
+    const parsedMapInfo =
+      parseGoogleMapsLocation(sale.mapLink || '') ||
+      parseGoogleMapsLocation(sale.location || '') ||
+      parseGoogleMapsLocation(sale.address || '') ||
+      parseGoogleMapsLocation(sale.notes || '')
+    const effectiveMapLink = parsedMapInfo?.mapLink || sale.mapLink || matched?.mapLink || ''
+    const effectiveLat =
+      typeof sale.locationLat === 'number' && !Number.isNaN(sale.locationLat)
+        ? sale.locationLat
+        : (parsedMapInfo?.lat ?? matched?.locationLat ?? null)
+    const effectiveLng =
+      typeof sale.locationLng === 'number' && !Number.isNaN(sale.locationLng)
+        ? sale.locationLng
+        : (parsedMapInfo?.lng ?? matched?.locationLng ?? null)
 
     enrichedSales.push({
       id: sale.id || `sale-named-${Date.now()}-${idx}`,
@@ -297,6 +380,10 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       time: sale.time || normalizeDeliveryTime(sale.deliveryTime || sale.time),
       address: effectiveAddress,
       location: effectiveLocation,
+      mapLink: effectiveMapLink,
+      locationLat: effectiveLat,
+      locationLng: effectiveLng,
+      deliveryContactPerson: sale.deliveryContactPerson || matched?.contactPerson || '',
       paymentMode: ['cash', 'online', 'credit'].includes(sale.paymentMode)
         ? sale.paymentMode
         : 'credit',
@@ -333,9 +420,10 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
         const skuMatch = findMatchingSku(it.sku || DEFAULT_SKU)
         const meta = skuMatch?.sku || getSkuMeta(DEFAULT_SKU)
         let qty = Math.max(0.01, Number(it.qty) || 1)
-        let rate = Number(it.rate) || 0
+        let rate = it.isExplicitRate === false ? 0 : (Number(it.rate) || 0)
         if (rate <= 0 && matchedRetail) {
-          rate = Number(matchedRetail.skuRates?.[meta.label] ?? matchedRetail.rate ?? 0)
+          const masterRate = Number(matchedRetail.skuRates?.[meta.label] ?? matchedRetail.rate ?? 0)
+          if (masterRate > 0) rate = masterRate
         }
         if (rate <= 0 && Array.isArray(orders) && orders.length > 0) {
           rate = getRecentSkuPrice(meta.label, orders, matchedRetail?.id)

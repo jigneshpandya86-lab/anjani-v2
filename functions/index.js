@@ -6,15 +6,58 @@ const logger = require('firebase-functions/logger')
 const admin = require('firebase-admin')
 const fs = require('fs')
 const path = require('path')
-const { VertexAI } = require('@google-cloud/vertexai')
+const { GoogleGenAI } = require('@google/genai')
+const {
+  SERVER_READ_TOOLS,
+  READ_AGENT_TOOL_DECLARATIONS,
+  executeServerReadTool,
+} = require('./aiReadTools')
+const {
+  compactToolDeclarations,
+  selectScopedDeclarations,
+  filterRelevantClientNames,
+  extractUsageStats,
+  mergeUsageStats,
+  classifyIntentMicroRouter,
+  executeFastReadDomain,
+} = require('./aiRouter')
+const {
+  buildHistoricalPayeeMap,
+  reconcileVisionClassification,
+} = require('./visionReconcile')
+const {
+  buildClientSearchIndexFields,
+  formatCompactDirectoryTuple,
+  sameStringArray,
+  searchCompactDirectory,
+  loadFullCustomerDirectory,
+  upsertCustomerInShard,
+} = require('./clientSearchIndex')
 
 admin.initializeApp()
 
-const project = process.env.GCLOUD_PROJECT || 'anjaniappnew';
-const vertexAI = new VertexAI({ project: project, location: 'asia-south1' });
-const generativeModel = vertexAI.getGenerativeModel({
-  model: 'gemini-3.5-flash-lite',
-});
+const project = process.env.GCLOUD_PROJECT || 'anjaniappnew'
+const genAI = new GoogleGenAI({ vertexai: true, project, location: 'asia-south1' })
+
+/**
+ * Invokes Vertex AI Gemini via the unified @google/genai SDK.
+ */
+async function generateWithGemini({
+  model = 'gemini-3.5-flash-lite',
+  contents,
+  systemInstruction,
+  tools,
+  generationConfig = {},
+}) {
+  const config = { ...generationConfig }
+  if (systemInstruction) config.systemInstruction = systemInstruction
+  if (tools) config.tools = tools
+  return genAI.models.generateContent({
+    model,
+    contents,
+    config,
+  })
+}
 
 const MACRODROID_URL = "https://trigger.macrodroid.com/25efcbac-eb13-4461-ae90-3158ba6c5b90/anjani_sms";
 const INDIA_COUNTRY_CODE = "91";
@@ -40,6 +83,54 @@ setGlobalOptions({
 
 // Global Constants
 const STAFF_MOBILE = '917990943652'
+
+let cachedSkillInstructions = null
+function getCachedSkillInstructions() {
+  if (cachedSkillInstructions !== null) return cachedSkillInstructions
+  try {
+    const skillPath = path.join(__dirname, 'skills/anjani-operations/SKILL.md')
+    cachedSkillInstructions = fs.readFileSync(skillPath, 'utf8')
+    return cachedSkillInstructions
+  } catch (skillErr) {
+    logger.warn('Failed to load SKILL.md from disk:', skillErr.message)
+    cachedSkillInstructions = ''
+    return ''
+  }
+}
+
+function stripSkillFrontmatter(text) {
+  if (!text) return ''
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('---')) return trimmed
+  const closeIdx = trimmed.indexOf('\n---', 3)
+  if (closeIdx === -1) return trimmed
+  return trimmed.slice(closeIdx + 4).trim()
+}
+
+function getCoreSkillRules() {
+  const full = stripSkillFrontmatter(getCachedSkillInstructions())
+  if (!full) return ''
+  const idx = full.indexOf('\n## 3.')
+  return (idx > 0 ? full.slice(0, idx) : full).trim()
+}
+
+function getTextAgentSkillRules() {
+  const full = stripSkillFrontmatter(getCachedSkillInstructions())
+  if (!full) return ''
+  const idxVision = full.indexOf('\n## 4.')
+  return (idxVision > 0 ? full.slice(0, idxVision) : full).trim()
+}
+
+function getVisionSkillRules() {
+  const full = stripSkillFrontmatter(getCachedSkillInstructions())
+  if (!full) return ''
+  const idxTools = full.indexOf('\n## 3.')
+  const idxVision = full.indexOf('\n## 4.')
+  if (idxTools > 0 && idxVision > idxTools) {
+    return `${full.slice(0, idxTools).trim()}\n\n${full.slice(idxVision + 1).trim()}`
+  }
+  return full.trim()
+}
 
 // --- EXISTING FUNCTIONS ---
 
@@ -218,6 +309,12 @@ async function resolveOrderContext(orderDataOrId, clientIdOverride = null) {
     orderId: orderId || 'N/A',
     name: orderData.clientName || orderData.name || orderData.customer || clientData?.name || 'N/A',
     mobile: orderData.mobile || orderData.phone || clientData?.mobile || clientData?.phone || 'N/A',
+    deliveryContactPerson:
+      orderData.deliveryContactPerson ||
+      orderData.deliveryContact ||
+      orderData.contactPerson ||
+      clientData?.contactPerson ||
+      '',
     sku: orderData.sku || orderData.product || 'Anjani 200ml',
     qty: orderData.qty || orderData.quantity || orderData.boxes || 'N/A',
     date: orderData.date || orderData.deliveryDate || orderData.orderDate || 'N/A',
@@ -272,6 +369,7 @@ exports.sendOrderSmsToStaff = onDocumentWritten('orders/{docId}', async (event) 
     'googleMapsLink',
     'mobile',
     'phone',
+    'deliveryContactPerson',
     'status',
     'rate',
     'price',
@@ -349,6 +447,9 @@ exports.sendOrderSmsToStaff = onDocumentWritten('orders/{docId}', async (event) 
   // Sanitize all resolved fields for safe SMS construction
   const sName = sanitizeSmsField(resolved.name)
   const sMobile = sanitizeSmsField(resolved.mobile)
+  const sContactPerson = resolved.deliveryContactPerson
+    ? sanitizeSmsField(resolved.deliveryContactPerson)
+    : ''
   const sSku = sanitizeSmsField(resolved.sku || 'Anjani 200ml')
   const sQty = sanitizeSmsField(resolved.qty)
   const sDate = sanitizeSmsField(resolved.date)
@@ -357,9 +458,11 @@ exports.sendOrderSmsToStaff = onDocumentWritten('orders/{docId}', async (event) 
   const sLocation = sanitizeSmsField(resolved.location)
   const sMapLink = sanitizeSmsField(resolved.mapLink)
 
+  const contactLine =
+    sContactPerson && sContactPerson !== 'N/A' ? `\nContact Person: ${sContactPerson}` : ''
   const message = `${statusHeader} Details:
 Client: ${sName}
-Mobile: ${sMobile}
+Mobile: ${sMobile}${contactLine}
 SKU: ${sSku}
 Qty: ${sQty}
 Date: ${sDate}
@@ -368,7 +471,7 @@ Address: ${sAddress}
 Location: ${sLocation}
 MapLink: ${sMapLink}`
 
-  const pushMessage = `${statusHeader}: ${sQty} ${sSku} for ${sName} at ${sTime} (${sDate}).`
+  const pushMessage = `${statusHeader}: ${sQty} ${sSku} for ${sName}${sContactPerson && sContactPerson !== 'N/A' ? ` (Contact: ${sContactPerson})` : ''} at ${sTime} (${sDate}).`
 
   logger.info(`Constructed Staff message for ${event.params.docId}: ${message}`)
 
@@ -432,9 +535,14 @@ exports.sendOrderReminder = async function sendOrderReminder(doc, type, skipPush
   }
 
   const sSku = sanitizeSmsField(resolved.sku || 'Anjani 200ml')
+  const sContactPerson = resolved.deliveryContactPerson
+    ? sanitizeSmsField(resolved.deliveryContactPerson)
+    : ''
+  const contactLine =
+    sContactPerson && sContactPerson !== 'N/A' ? `\nContact Person: ${sContactPerson}` : ''
   const message = `DELIVERY REMINDER (${type}):
 Client: ${resolved.name}
-Mobile: ${resolved.mobile}
+Mobile: ${resolved.mobile}${contactLine}
 SKU: ${sSku}
 Qty: ${resolved.qty}
 Date: ${resolved.date}
@@ -1554,7 +1662,7 @@ function formatMemoriesForPrompt(memories = []) {
   }
 
   let output = '\n\n## 🧠 PERMANENT BUSINESS MEMORIES & LEARNED ERROR CORRECTIONS (STRICTLY ENFORCE):\n'
-  output += 'The owner (Jignesh Pandya) has trained you with these persistent rules and past error corrections. You MUST obey every single rule below and avoid repeating past errors:\n\n'
+  output += 'The business owner has trained you with these persistent rules and past error corrections. You MUST obey every single rule below and avoid repeating past errors:\n\n'
 
   for (const [cat, rules] of Object.entries(grouped)) {
     output += `### ${categoryHeaders[cat] || cat.toUpperCase()}:\n`
@@ -1599,8 +1707,16 @@ function sliceMemoriesForContext(memories = [], queryText = '', mode = 'auto') {
       continue
     }
 
-    // 3. Shorthand mappings if relevant
+    // 3. Shorthand mappings & expense payee rules
     if (m.category === 'shorthand' && (mode === 'sales' || mode === 'auto')) {
+      selected.push(m)
+      continue
+    }
+    if (
+      struct.type === 'expense_payee_rule' ||
+      struct.actionType === 'expense' ||
+      /\bexpense\b/i.test(ruleLower)
+    ) {
       selected.push(m)
       continue
     }
@@ -1633,40 +1749,82 @@ function formatSkuSlangForPrompt() {
 When parsing voice speech or shorthand notes containing these words, resolve them to the standard product labels above.\n`
 }
 
+let cachedKnownCustomerDirectory = null
 let cachedKnownCustomerNames = null
 let cachedKnownCustomersTime = 0
+
+async function getKnownCustomerDirectory() {
+  const now = Date.now()
+  if (cachedKnownCustomerDirectory && now - cachedKnownCustomersTime < 5 * 60 * 1000) {
+    return cachedKnownCustomerDirectory
+  }
+  try {
+    const dir = await loadFullCustomerDirectory(admin.firestore(), admin)
+    cachedKnownCustomerDirectory = Array.isArray(dir) ? dir : []
+    cachedKnownCustomerNames = Array.from(
+      new Set(cachedKnownCustomerDirectory.map((t) => t.formatted).filter(Boolean)),
+    )
+  } catch (e) {
+    logger.warn('Failed to load customer directory in cloud function:', e.message)
+    cachedKnownCustomerDirectory = []
+    cachedKnownCustomerNames = []
+  }
+  cachedKnownCustomersTime = now
+  return cachedKnownCustomerDirectory
+}
 
 async function getKnownCustomerNames() {
   const now = Date.now()
   if (cachedKnownCustomerNames && now - cachedKnownCustomersTime < 5 * 60 * 1000) {
     return cachedKnownCustomerNames
   }
+  await getKnownCustomerDirectory()
+  return cachedKnownCustomerNames || []
+}
+
+let cachedExpenseCategories = null
+let cachedExpenseCategoriesTime = 0
+
+async function getKnownExpenseCategories() {
+  const now = Date.now()
+  if (cachedExpenseCategories && now - cachedExpenseCategoriesTime < 5 * 60 * 1000) {
+    return cachedExpenseCategories
+  }
+  try {
+    const snap = await admin.firestore().collection('config').doc('expenseCategories').get()
+    const cats = snap.exists && Array.isArray(snap.data()?.categories) ? snap.data().categories : []
+    cachedExpenseCategories = cats.map((c) => String(c || '').trim()).filter(Boolean)
+  } catch (e) {
+    logger.warn('Failed to load expenseCategories in cloud function:', e.message)
+    cachedExpenseCategories = []
+  }
+  cachedExpenseCategoriesTime = now
+  return cachedExpenseCategories
+}
+
+let cachedHistoricalPayeeMap = null
+let cachedHistoricalPayeeTime = 0
+
+async function getHistoricalExpensePayeeMap() {
+  const now = Date.now()
+  if (cachedHistoricalPayeeMap && now - cachedHistoricalPayeeTime < 5 * 60 * 1000) {
+    return cachedHistoricalPayeeMap
+  }
   try {
     const snap = await admin
       .firestore()
-      .collection('customers')
-      .where('active', '!=', false)
-      .limit(300)
+      .collection('expenses')
+      .orderBy('createdAt', 'desc')
+      .limit(250)
       .get()
-    const names = []
-    snap.docs.forEach((d) => {
-      const data = d.data()
-      if (data.displayName) {
-        names.push(data.displayName)
-        const stripped = data.displayName.replace(/\s*\([^)]*\)/g, '').trim()
-        if (stripped) names.push(stripped)
-        const paren = (data.displayName.match(/\(([^)]+)\)/)?.[1] || '').trim()
-        if (paren) names.push(paren)
-      }
-      if (data.name) names.push(data.name)
-    })
-    cachedKnownCustomerNames = Array.from(new Set(names.filter(Boolean))).slice(0, 250)
+    const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+    cachedHistoricalPayeeMap = buildHistoricalPayeeMap(docs)
   } catch (e) {
-    logger.warn('Failed to load known customers in cloud function:', e.message)
-    cachedKnownCustomerNames = []
+    logger.warn('Failed to build historical expense payee cache:', e.message)
+    cachedHistoricalPayeeMap = new Map()
   }
-  cachedKnownCustomersTime = now
-  return cachedKnownCustomerNames
+  cachedHistoricalPayeeTime = now
+  return cachedHistoricalPayeeMap
 }
 
 let cachedActiveStaffTasks = null
@@ -1692,7 +1850,7 @@ async function getActiveStaffTasks() {
         assignedStaffName: data.assignedStaffName || data.assignedTo || 'Staff',
         dueDate: data.dueDate
           ? (data.dueDate.toDate
-              ? data.dueDate.toDate().toISOString().slice(0, 10)
+              ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(data.dueDate.toDate())
               : String(data.dueDate).slice(0, 10))
           : '',
         stage: data.stage || 'new',
@@ -1708,7 +1866,7 @@ async function getActiveStaffTasks() {
 
 function formatActiveTasksForPrompt(tasks = []) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
-    return '\n\n## 📋 ACTIVE STAFF TASKS & ASSIGNMENTS IN SYSTEM:\nCurrently, there are ZERO active/pending tasks assigned to staff in the Anjani Water system.\nCRITICAL RULE: If the user asks about staff tasks or what Nilesh/Hiteshbhai have to do, state clearly that there are currently no pending tasks in the system. NEVER invent or hallucinate fictional, generic, or corporate office tasks.'
+    return '\n\n## 📋 ACTIVE STAFF TASKS & ASSIGNMENTS IN SYSTEM:\nCurrently, there are ZERO active/pending tasks assigned to staff in the Anjani Water system.\nCRITICAL RULE: If the user asks about staff tasks or pending driver errands, state clearly that there are currently no pending tasks in the system. NEVER invent or hallucinate fictional, generic, or corporate office tasks.'
   }
 
   let block = '\n\n## 📋 ACTIVE STAFF TASKS & ASSIGNMENTS IN SYSTEM:\n'
@@ -1720,7 +1878,7 @@ function formatActiveTasksForPrompt(tasks = []) {
 
 function formatKnownClientsForPrompt(clientNames = []) {
   if (!Array.isArray(clientNames) || clientNames.length === 0) return ''
-  const uniqueNames = Array.from(new Set(clientNames.filter(Boolean))).slice(0, 250)
+  const uniqueNames = Array.from(new Set(clientNames.filter(Boolean))).slice(0, 300)
   if (uniqueNames.length === 0) return ''
 
   let block = '\n\n## 👥 KNOWN EXISTING CUSTOMERS / CLIENT MASTER (STRICT REUSE & DEDUPLICATION):\n'
@@ -1731,14 +1889,15 @@ function formatKnownClientsForPrompt(clientNames = []) {
   block += '2. PHONETIC & SPELLING VARIATION MATCHING: If the user dictates or writes a name that is phonetically or functionally identical to any existing customer above (e.g., "Sandeep" vs "Sandip", "Pradeep" vs "Pradip", "Rohit" vs "Rohitbhai", "Jay Ambe" vs "Jay Ambe Provision Store"), you MUST output the EXACT canonical name from the KNOWN EXISTING CUSTOMERS list above.\n'
   block += '3. REGULAR CLIENT COMMAND: If the user requests to make/mark a client regular ("make Maa Excellence regular client", "mark Nirmalbhai as regular"), confirm setting them as a regular customer.\n'
   block += '4. Only output a new customer name if the business or person is genuinely new and does not match any existing customer or alias above.\n'
-  block += '5. PHONE NUMBER LOOKUP: Known clients may be listed with mobile numbers in parentheses (e.g. "Dhanlaxmi Caterers (9714417771)"). If the user provides a phone number, match it to that client and output their canonical name! If an unregistered phone number is provided, set clientName to "Customer (<mobile>)". NEVER classify an order with a phone number or delivery address as "Retail"!\n'
+  block += '5. PHONE NUMBER LOOKUP: Known clients may be listed with mobile numbers in parentheses or brackets (e.g. "Dhanlaxmi Caterers [9714417771]"). If the user provides a phone number, match it to that client and output their canonical name! If an unregistered phone number is provided, set clientName to "Customer (<mobile>)". NEVER classify an order with a phone number or delivery address as "Retail"!\n'
+  block += '6. NEVER COERCE SUPPLIER / VENDOR NAMES INTO CUSTOMERS: When recording a supplier/factory bill payment ("bill payment towards <Vendor>", "inward bill payment", "paid to <Vendor/Fuel Station>"), treat the payee strictly as a vendor/expense payee — NEVER match or replace that vendor name with a phonetically similar customer from the list above.\n'
+  block += '7. SHARED SURNAME CONFLICT GUARD: NEVER substitute a different person/customer from the list above merely because they share a surname with the user query (e.g. if user specifies "<GivenA> Patel" and only "<GivenB> Patel" is listed, NEVER return "<GivenB> Patel" — preserve "<GivenA> Patel" verbatim!).\n'
   return block
 }
 
 exports.askAnjaniAi = onCall(async (request) => {
   // Graceful auth handling: prioritize verified UID, fallback gracefully to app user session
   const uid = request.auth?.uid || 'anjani-app-user'
-  const aiSettings = await getAiSettings()
 
   const {
     text,
@@ -1747,8 +1906,47 @@ exports.askAnjaniAi = onCall(async (request) => {
     mode = 'auto',
     conversationHistory = [],
     knownClients = [],
+    knownClientsMode = 'auto',
+    knownSkus = [],
+    knownAccounts = [],
+    knownExpenseCategories = [],
+    staffDirectory = [],
+    memories: clientMemories = [],
     isVoiceMode = false,
+    recentUploadedImages = [],
+    forceIntent = '',
   } = request.data || {}
+
+  if (!text && !imageBase64) {
+    throw new Error('Either text prompt or image is required')
+  }
+
+  // Anti-abuse payload guard: reject oversized base64 (> 3MB)
+  if (imageBase64 && imageBase64.length > 3 * 1024 * 1024) {
+    throw new Error('Image too large. Please upload an image under 2MB.')
+  }
+
+  // Parallel pre-AI context cache warmups (zero sequential Firestore round-trips)
+  const hasClientNamesFromClient = Array.isArray(knownClients) && knownClients.length > 0
+  const shouldLoadServerDirectory = knownClientsMode === 'delta' || !hasClientNamesFromClient || Boolean(imageBase64)
+  const hasExpenseCatsFromClient = Array.isArray(knownExpenseCategories) && knownExpenseCategories.length > 0
+  const [
+    aiSettings,
+    serverMemories,
+    serverClientDirectory,
+    activeTasks,
+    serverExpenseCategories,
+  ] = await Promise.all([
+    getAiSettings(),
+    getAiMemories(),
+    shouldLoadServerDirectory
+      ? getKnownCustomerDirectory()
+      : Promise.resolve([]),
+    getActiveStaffTasks(),
+    hasExpenseCatsFromClient
+      ? Promise.resolve(knownExpenseCategories)
+      : getKnownExpenseCategories(),
+  ])
 
   // Strict token & voice budget guard (dynamic capping in IST, zero hardwiring)
   const todayDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
@@ -1780,31 +1978,97 @@ exports.askAnjaniAi = onCall(async (request) => {
   }
   global.aiRequestCounter.set(userRateKey, currentUsage + 1)
 
-  if (!text && !imageBase64) {
-    throw new Error('Either text prompt or image is required')
+  const activeMemoriesMap = new Map()
+  for (const m of [...(Array.isArray(clientMemories) ? clientMemories : []), ...serverMemories]) {
+    if (!m || m.active === false || !m.rule) continue
+    const key = m.id || String(m.rule).trim().toLowerCase()
+    if (!activeMemoriesMap.has(key)) {
+      activeMemoriesMap.set(key, m)
+    }
   }
-
-  // Anti-abuse payload guard: reject oversized base64 (> 3MB)
-  if (imageBase64 && imageBase64.length > 3 * 1024 * 1024) {
-    throw new Error('Image too large. Please upload an image under 2MB.')
-  }
-
-  const activeMemories = await getAiMemories()
+  const activeMemories = Array.from(activeMemoriesMap.values())
   const slicedMemories = sliceMemoriesForContext(activeMemories, text, mode)
   const memoriesBlock = formatMemoriesForPrompt(slicedMemories)
   const skuSlangBlock = formatSkuSlangForPrompt()
+  const deltaTuplePool = (Array.isArray(knownClients) ? knownClients : [])
+    .filter(Boolean)
+    .map((entry, idx) => {
+      if (entry && typeof entry === 'object') return entry
+      const base = String(entry).split('[')[0].trim()
+      return formatCompactDirectoryTuple(`delta-${idx}`, {
+        name: base,
+        displayName: base,
+        mobile: (String(entry).match(/\b[6-9]\d{9}\b/) || [''])[0],
+      })
+    })
+  const fullReconcileDirectory =
+    Array.isArray(serverClientDirectory) && serverClientDirectory.length > 0
+      ? [...deltaTuplePool, ...serverClientDirectory]
+      : deltaTuplePool
+  const mergedFormattedClients = Array.from(
+    new Set([
+      ...(Array.isArray(knownClients) ? knownClients : []),
+      ...(Array.isArray(serverClientDirectory) ? serverClientDirectory.map((t) => t.formatted) : []),
+    ].filter(Boolean)),
+  )
+  // Keep prompt compact at 10,000+ client scale: cap prompt clients to top 15 matches when > 300 exist
   const clientNames =
-    Array.isArray(knownClients) && knownClients.length > 0
-      ? knownClients.slice(0, 100)
-      : (await getKnownCustomerNames()).slice(0, 100)
+    mergedFormattedClients.length > 300
+      ? searchCompactDirectory(fullReconcileDirectory, text, 15)
+          .map((t) => t.formatted)
+          .filter(Boolean)
+      : mergedFormattedClients
   const knownClientsBlock = formatKnownClientsForPrompt(clientNames)
-  const activeTasks = await getActiveStaffTasks()
   const tasksBlock = formatActiveTasksForPrompt(activeTasks)
+  const resolvedSkus = Array.isArray(knownSkus) && knownSkus.length > 0
+    ? knownSkus.filter((s) => s && (s.label || s.name))
+    : []
+  const activeSkuCatalogBlock = resolvedSkus.length > 0
+    ? `\n- Active SKU Catalog (strictly use these canonical labels, units & defaults): ${resolvedSkus
+        .map((s) => {
+          const label = s.label || s.name
+          const unit = s.unit || 'Box'
+          const ppb = Number(s.piecesPerBox) > 0 ? `, ${s.piecesPerBox} pcs/box` : ''
+          const rate = Number(s.defaultRate) > 0 ? `, default ₹${s.defaultRate}/${unit.toLowerCase()}` : ''
+          return `${label} (${unit}${ppb}${rate})`
+        })
+        .join('; ')}`
+    : '\n- Active SKU Catalog: Derived dynamically from store & live order context (default Anjani 200ml, 48 pcs/box)'
+
+  const resolvedStaffList = Array.isArray(staffDirectory) && staffDirectory.length > 0
+    ? staffDirectory.filter((st) => st && (st.name || st.id))
+    : []
+  const resolvedAccountsList = Array.isArray(knownAccounts) && knownAccounts.length > 0
+    ? knownAccounts.filter((ac) => ac && (ac.id || ac.name))
+    : []
+  const staffSummaryText = resolvedStaffList.length > 0
+    ? resolvedStaffList.map((st) => `${st.name || st.id}${st.mobile ? ` [${st.mobile}]` : ''}`).join(', ')
+    : 'Loaded dynamically from live staff context'
+  const accountsSummaryText = resolvedAccountsList.length > 0
+    ? resolvedAccountsList.map((ac) => `"${ac.id}": ${ac.name || ac.shortLabel || ac.id} (${ac.description || ac.type || 'account'})`).join('; ')
+    : 'Custody/Cash/Bank accounts resolved dynamically from live context'
+  const resolvedExpenseCategories = (Array.isArray(serverExpenseCategories) ? serverExpenseCategories : [])
+    .map((c) => String(c || '').trim())
+    .filter(Boolean)
+  const expenseCategoriesText = resolvedExpenseCategories.length > 0
+    ? resolvedExpenseCategories.join(', ')
+    : 'Loaded dynamically from config/expenseCategories'
+  const dynamicOpsContextBlock = `${activeSkuCatalogBlock}\n- Active Staff Directory: ${staffSummaryText}\n- Active Custody & Cash Accounts: ${accountsSummaryText}\n- Active Expense Categories: ${expenseCategoriesText}`
+
+  const recentImagesList = Array.isArray(recentUploadedImages)
+    ? recentUploadedImages
+        .filter((img) => img && img.imageRefId)
+        .slice(-3)
+    : []
+  const recentImagesBlock = recentImagesList.length > 0
+    ? `\n- Recent User-Uploaded Images in This Chat (ONLY actual user attachments, NEVER generated cards): ${recentImagesList.map((img) => `${img.imageRefId} ("${img.fileName || 'photo'}"${img.extractedSummary ? ` -> ${img.extractedSummary}` : ''})`).join('; ')}`
+    : '\n- Recent User-Uploaded Images in This Chat: None'
   const contextInjections = `${memoriesBlock}${skuSlangBlock}${knownClientsBlock}${tasksBlock}`
   const primaryModelName = aiSettings.activeModel || 'gemini-3.5-flash-lite'
   const fallbackModelName = aiSettings.fallbackModel || 'gemini-2.5-flash'
-  const chatMaxTokens = 500 // Strict output token limit for operational agent
-  const jsonMaxTokens = 3500
+  const configuredMaxOutputTokens = Math.min(1500, Math.max(200, Number(aiSettings.maxOutputTokens) || 600))
+  const chatMaxTokens = configuredMaxOutputTokens
+  const jsonMaxTokens = Math.max(configuredMaxOutputTokens, 2500)
   const temperature = Number(aiSettings.temperature) || 0.15
 
   const parseStructuredJson = (rawJson) => {
@@ -1829,11 +2093,27 @@ exports.askAnjaniAi = onCall(async (request) => {
     }
   }
 
-  const normalizeDeliveryTimeHelper = (rawTime) => {
+  const IMMEDIATE_DELIVERY_TIME_REGEX =
+    /(?:\b(?:now|immediately|immediate|urgent|asap|right\s*now|abhi(?:\s*bhejna)?|turant|hamna)\b|અત્યારે|હમણાં)/i
+
+  const formatCurrentIstClockTime = (dateObj = new Date()) =>
+    new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+      .format(dateObj)
+      .toUpperCase()
+
+  const normalizeDeliveryTimeHelper = (rawTime, fallbackNow = formatCurrentIstClockTime()) => {
     if (!rawTime || typeof rawTime !== 'string' || !rawTime.trim() || rawTime.trim() === 'N/A') {
       return '11 AM'
     }
     const t = rawTime.trim()
+    if (IMMEDIATE_DELIVERY_TIME_REGEX.test(t)) {
+      return fallbackNow
+    }
     if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(t)) {
       return '4 PM'
     }
@@ -2020,10 +2300,12 @@ exports.askAnjaniAi = onCall(async (request) => {
   const ensureEnglishClient = (cli) => {
     if (!cli || typeof cli !== 'object') return cli
     const rawName = toEnglish(cli.name)
+    const rawDisplay = cli.displayName ? toEnglish(cli.displayName) : ''
     const rawContact = toEnglish(cli.contactPerson)
     return {
       ...cli,
       name: isMerchantName(rawName) ? '' : rawName,
+      ...(rawDisplay && !isMerchantName(rawDisplay) ? { displayName: rawDisplay } : {}),
       contactPerson: isMerchantName(rawContact) ? '' : rawContact,
       address: toEnglish(cli.address),
       location: toEnglish(cli.location || cli.address),
@@ -2033,18 +2315,55 @@ exports.askAnjaniAi = onCall(async (request) => {
     }
   }
 
-  const loadSkillInstructions = () => {
-    try {
-      const skillPath = path.join(__dirname, 'skills/anjani-operations/SKILL.md');
-      return fs.readFileSync(skillPath, 'utf8');
-    } catch (skillErr) {
-      logger.warn('Failed to load SKILL.md from disk:', skillErr.message);
-      return '';
+  // Zero-regex dynamic custody account resolver across active staff directory, counter, and bank
+  const resolveDynamicPaymentAccountId = (rawAcc, contextText, staffArr = resolvedStaffList, payMode = '') => {
+    const matchStaffFromStr = (str) => {
+      const lower = String(str || '').toLowerCase().trim()
+      if (!lower) return null
+      for (const st of Array.isArray(staffArr) ? staffArr : []) {
+        const sid = String(st?.id || '').toLowerCase().trim()
+        const sname = String(st?.name || '').toLowerCase().trim()
+        if ((sid && lower === sid) || (sname && lower === sname)) return st
+      }
+      for (const st of Array.isArray(staffArr) ? staffArr : []) {
+        const sid = String(st?.id || '').toLowerCase().trim()
+        const sname = String(st?.name || '').toLowerCase().trim()
+        const firstTok = splitWhitespaceTokens(sname)[0] || ''
+        if (
+          (sid && lower.includes(sid)) ||
+          (sname && lower.includes(sname)) ||
+          (firstTok.length >= 3 && lower.includes(firstTok))
+        ) {
+          return st
+        }
+      }
+      return null
     }
-  };
+
+    const rawLower = String(rawAcc || '').toLowerCase().trim()
+    if (rawLower === 'bank' || rawLower === 'upi' || rawLower === 'online') return 'bank'
+    if (rawLower) {
+      const matchedExplicit = matchStaffFromStr(rawLower)
+      if (matchedExplicit?.id) return String(matchedExplicit.id)
+      if (rawLower === 'counter') return 'counter'
+    }
+
+    const modeLower = String(payMode || '').toLowerCase().trim()
+    if (modeLower !== 'online' && modeLower !== 'upi') {
+      const matchedFromText = matchStaffFromStr(contextText)
+      if (matchedFromText?.id) return String(matchedFromText.id)
+    }
+
+    return ''
+  }
+
+  const loadSkillInstructions = () => getTextAgentSkillRules();
+  const coreSkillRules = getCoreSkillRules();
+  const coreSkillPrefix = coreSkillRules ? `${coreSkillRules}\n\n---\n` : '';
 
   const now = new Date();
   const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
+  const istTimeNow = formatCurrentIstClockTime(now);
   const tmDate = new Date(now.getTime() + 24 * 60 * 60 * 1000);
   const istTomorrow = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(tmDate);
   const dayAfterDate = new Date(now.getTime() + 48 * 60 * 60 * 1000);
@@ -2091,43 +2410,209 @@ exports.askAnjaniAi = onCall(async (request) => {
     if (!str || typeof str !== 'string') return '';
     const tm = str.match(/\b(\d{1,2}(?::\d{2})?)\s*(am|pm)\b/i);
     if (tm) return `${tm[1].trim()} ${tm[2].toUpperCase()}`;
+    if (IMMEDIATE_DELIVERY_TIME_REGEX.test(str)) return istTimeNow;
     if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(str)) return '4 PM';
     if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(str)) return '9 AM';
     if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(str)) return '1 PM';
     return '';
   };
 
+  // Helper: Sanitize AI-generated follow-up prompts into concise 2-5 word pills (Strictly 0 regex)
+  const sanitizeFollowUps = (rawList) => {
+    if (!Array.isArray(rawList)) return [];
+    const cleaned = [];
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const words = item.trim().split(' ').filter((w) => w.length > 0);
+      if (words.length === 0) continue;
+      const concise = words.slice(0, 5).join(' ').slice(0, 42).trim();
+      if (concise && !cleaned.includes(concise)) {
+        cleaned.push(concise);
+      }
+      if (cleaned.length >= 3) break;
+    }
+    return cleaned;
+  };
+
+  // Helper: Zero-regex whitespace tokenizer
+  const splitWhitespaceTokens = (str) => {
+    if (!str || typeof str !== 'string') return [];
+    let flat = '';
+    for (let i = 0; i < str.length; i += 1) {
+      const ch = str[i];
+      flat += (ch === '\n' || ch === '\r' || ch === '\t' || ch === ',') ? ' ' : ch;
+    }
+    return flat.split(' ').filter((t) => t.length > 0);
+  };
+
+  // Helper: Zero-regex check whether raw user text contains an explicit date or relative day token
+  const hasExplicitDateToken = (str) => {
+    if (!str || typeof str !== 'string') return false;
+    const isAsciiDigits = (s) => {
+      if (!s) return false;
+      for (let i = 0; i < s.length; i += 1) {
+        const c = s.charCodeAt(i);
+        if (c < 48 || c > 57) return false;
+      }
+      return true;
+    };
+    const trimPunct = (s) => {
+      let start = 0;
+      let end = s.length;
+      const punct = '()[]{},;:\'"!?.';
+      while (start < end && punct.includes(s[start])) start += 1;
+      while (end > start && punct.includes(s[end - 1])) end -= 1;
+      return s.slice(start, end);
+    };
+    const dateWords = new Set(['today', 'aaj', 'aaje', 'tomorrow', 'kal', 'kale', 'parso', 'આજે', 'આજ', 'કાલે', 'કાલ']);
+    const monthWords = new Set([
+      'jan', 'january', 'feb', 'february', 'mar', 'march', 'apr', 'april', 'may',
+      'jun', 'june', 'jul', 'july', 'aug', 'august', 'sep', 'sept', 'september',
+      'oct', 'october', 'nov', 'november', 'dec', 'december',
+    ]);
+    const rawTokens = splitWhitespaceTokens(normalizeDigits(str));
+    for (const rawTok of rawTokens) {
+      const lowerRaw = rawTok.toLowerCase();
+      if (lowerRaw.includes('http://') || lowerRaw.includes('https://')) continue;
+      const tok = trimPunct(lowerRaw);
+      if (!tok) continue;
+      if (dateWords.has(tok) || monthWords.has(tok)) return true;
+      for (const sep of ['/', '-', '.']) {
+        if (!tok.includes(sep)) continue;
+        const parts = tok.split(sep).filter((p) => p.length > 0);
+        if (parts.length === 3 && parts.every(isAsciiDigits)) {
+          const [p0, p1, p2] = parts;
+          if (p0.length === 4 && Number(p1) >= 1 && Number(p1) <= 12 && Number(p2) >= 1 && Number(p2) <= 31) {
+            return true;
+          }
+          if (p0.length <= 2 && p1.length <= 2 && p2.length <= 4 && Number(p0) >= 1 && Number(p0) <= 31 && Number(p1) >= 1 && Number(p1) <= 12) {
+            return true;
+          }
+        }
+        if (parts.length === 2 && sep === '/' && parts.every(isAsciiDigits)) {
+          const n0 = Number(parts[0]);
+          const n1 = Number(parts[1]);
+          if (parts[0].length <= 2 && parts[1].length <= 2 && !(n0 === 24 && n1 === 7) && n0 >= 1 && n0 <= 31 && n1 >= 1 && n1 <= 12) {
+            return true;
+          }
+        }
+        if (parts.length >= 2 && parts.some((p) => monthWords.has(p)) && parts.some((p) => isAsciiDigits(p) && Number(p) >= 1 && Number(p) <= 31)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Helper: Zero-regex Google Maps URL extractor
+  const extractMapLinkFromText = (str) => {
+    if (!str || typeof str !== 'string') return '';
+    const tokens = splitWhitespaceTokens(str);
+    const leadingTrim = '(["\'<';
+    const trailingTrim = '),;"\'>.';
+    for (const rawTok of tokens) {
+      let tok = rawTok;
+      while (tok.length > 0 && leadingTrim.includes(tok[0])) tok = tok.slice(1);
+      while (tok.length > 0 && trailingTrim.includes(tok[tok.length - 1])) tok = tok.slice(0, -1);
+      const lower = tok.toLowerCase();
+      if (
+        (lower.startsWith('https://') || lower.startsWith('http://')) &&
+        (lower.includes('maps') || lower.includes('goo.gl') || lower.includes('g.page'))
+      ) {
+        return tok;
+      }
+    }
+    return '';
+  };
+
+  // Helper: Extract optional ---NEXT--- / DEFAULT-NEXT follow-up prompts from text replies (Strictly 0 regex)
+  const extractTextAndFollowUps = (rawPlainText) => {
+    const str = String(rawPlainText || '');
+    const rawLines = str.split('\n');
+    const normalizeHeading = (line) => {
+      let s = String(line || '').trim();
+      while (s.length > 0 && '-*•#:_ '.includes(s[0])) s = s.slice(1);
+      while (s.length > 0 && '-*•#:_ '.includes(s[s.length - 1])) s = s.slice(0, -1);
+      return s.toUpperCase();
+    };
+    const NEXT_HEADINGS = new Set([
+      'NEXT',
+      'DEFAULT-NEXT',
+      'NEXT STEPS',
+      'NEXT ACTIONS',
+      'FOLLOW UPS',
+      'FOLLOW-UPS',
+      'FOLLOWUPS',
+      'SUGGESTED NEXT STEPS',
+      'WHAT WOULD YOU LIKE TO DO NEXT?',
+      'WHAT WOULD YOU LIKE TO DO NEXT',
+    ]);
+    let splitIdx = -1;
+    for (let i = rawLines.length - 1; i >= 0; i--) {
+      if (NEXT_HEADINGS.has(normalizeHeading(rawLines[i]))) {
+        splitIdx = i;
+        break;
+      }
+    }
+    if (splitIdx === -1) {
+      return { text: str.trim(), followUps: [] };
+    }
+    let textEndIdx = splitIdx;
+    while (textEndIdx > 0 && rawLines[textEndIdx - 1].trim() === '') {
+      textEndIdx--;
+    }
+    if (textEndIdx > 0) {
+      const prevTrimmed = rawLines[textEndIdx - 1].trim();
+      if (prevTrimmed.length >= 3 && prevTrimmed.split('').every((ch) => ch === '-' || ch === '*')) {
+        textEndIdx--;
+      }
+    }
+    const mainText = rawLines.slice(0, textEndIdx).join('\n').trim();
+    const tailLines = rawLines
+      .slice(splitIdx + 1)
+      .map((line) => {
+        let s = line.trim();
+        if (s.startsWith('- ') || s.startsWith('* ') || s.startsWith('• ')) {
+          s = s.slice(2).trim();
+        }
+        if (s.startsWith('[') && s.endsWith(']')) {
+          s = s.slice(1, -1).trim();
+        }
+        return s;
+      })
+      .filter((s) => s.length > 0);
+    return { text: mainText, followUps: sanitizeFollowUps(tailLines) };
+  };
+
   const tryGenerate = async (modelName) => {
     if (imageBase64) {
-      const model = vertexAI.getGenerativeModel({
-        model: modelName,
-        generationConfig: {
-          maxOutputTokens: jsonMaxTokens,
-          temperature,
-          responseMimeType: 'application/json',
-        },
-      });
-
-      const skillInstructions = loadSkillInstructions();
+      const visionSkillInstructions = getVisionSkillRules();
       const isAudio = mimeType && mimeType.startsWith('audio/');
       const userTextPrompt = text ? `\nUSER SPECIFIC INSTRUCTION / NOTE: "${text}"\n` : '';
-      const modeHint = mode && mode !== 'auto'
-        ? `\nUSER PREFERRED FOCUS: "${mode}". Note: Always verify actual visual document content. If the document is clearly a payment receipt or UPI screenshot, output docType "receive_payment"; if an order note, "retail_sales"; if visiting card, "create_client"; if expense or cash handover, "accounts_cash".\n`
-        : '';
+      const explicitOrderOverride = forceIntent === 'order';
+      const modeHint = explicitOrderOverride
+        ? `\nUSER EXPLICIT INTENT OVERRIDE ("order"): Even if this image looks like a UPI/bank receipt or screenshot, extract ORDER / DELIVERY / SALES DETAILS (payer/sender as customer, venue/remark/note as delivery address, estimated boxes from amount / default ₹130 if qty not printed) and return docType "retail_sales".\n`
+        : mode && mode !== 'auto'
+          ? `\nUSER PREFERRED FOCUS: "${mode}" (verify visual ground truth and payment direction before classifying).\n`
+          : '';
 
-      const multimodalPrompt = `${skillInstructions}
+      const includeVisionSkuSlang =
+        explicitOrderOverride || !['receive_payment', 'accounts_cash', 'create_client'].includes(mode)
+      const includeVisionClients = mode !== 'accounts_cash'
+      const visionContextInjections = `${memoriesBlock}${includeVisionSkuSlang ? skuSlangBlock : ''}${includeVisionClients ? knownClientsBlock : ''}`
+
+      const multimodalPrompt = `${visionSkillInstructions}
 
 ---
 RUNTIME CONTEXT:
-- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}. Day after tomorrow is: ${istDayAfter}.
-- Known Active Clients: ${(knownClients || []).slice(0, 150).join(', ')}
-- Available Internal Accounts: "nilesh" (delivery staff), "hiteshbhai" (delivery staff), "counter" (drawer / Jigneshbhai), "bank" (Bank / UPI).
-${modeHint}${userTextPrompt}${contextInjections}
+- Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow is: ${istTomorrow}. Day after tomorrow is: ${istDayAfter}.
+- Available Internal Accounts: "counter" (drawer / owner), "bank" (Bank / UPI), plus active driver custody accounts.${dynamicOpsContextBlock}
+${modeHint}${userTextPrompt}${visionContextInjections}
 
 TASK INSTRUCTION:
-Analyze this attached ${isAudio ? 'audio recording' : 'photo, document, or payment screenshot'}.
-Adhere strictly to the unified operations skill instructions and multimodal OCR rules above.
-Return a single valid JSON object strictly matching the schema for the detected docType (retail_sales, accounts_cash, receive_payment, create_client, compound_action, or vendor_bill).`;
+Analyze this attached ${isAudio ? 'audio recording' : 'photo, document, or payment screenshot'} strictly following the skill rules above.
+For payment/receipt images, extract in order BEFORE choosing "docType": "visualActionText" (verbatim header/status line e.g. Paid to / Received from), "fromParty", "toParty", "transactionDirection" ("incoming" | "outgoing"), and "suggestedCategory" (best match from Active Expense Categories if expense, or "Miscellaneous").
+Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word next actions after this entry is saved) matching the schema for ${explicitOrderOverride ? 'retail_sales' : 'retail_sales, accounts_cash, staff_advance, receive_payment, create_client, compound_action, or vendor_bill'}.`;
 
       const parts = [
         {
@@ -2139,13 +2624,40 @@ Return a single valid JSON object strictly matching the schema for the detected 
         { text: multimodalPrompt },
       ];
 
-      const res = await model.generateContent({
+      // Warm historical expense payee cache concurrently while Gemini processes the image
+      const historicalPayeePromise = getHistoricalExpensePayeeMap()
+      const res = await generateWithGemini({
+        model: modelName,
         contents: [{ role: 'user', parts }],
+        generationConfig: {
+          maxOutputTokens: jsonMaxTokens,
+          temperature,
+          responseMimeType: 'application/json',
+        },
       });
 
-      const rawJson = res.response.candidates[0].content.parts[0].text.trim()
-      const parsedData = parseStructuredJson(rawJson)
+      const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
+      const rawParsedData = parseStructuredJson(rawJson)
+      const historicalPayeeMap = await historicalPayeePromise
+      const { parsedData, reconciledBy } = reconcileVisionClassification({
+        parsedData: rawParsedData,
+        clientNames: fullReconcileDirectory.length > 0 ? fullReconcileDirectory : clientNames,
+        staffDirectory: resolvedStaffList,
+        activeMemories,
+        expenseCategories: resolvedExpenseCategories,
+        historicalPayeeMap,
+        isMerchantName,
+        istToday,
+        mode,
+      })
+      if (reconciledBy) {
+        logger.info('Zero-token Vision post-OCR reconciliation applied', {
+          reconciledBy,
+          docType: parsedData.docType,
+        })
+      }
 
+      const resolveVisionResult = () => {
       // 1. Explicit Compound Action: Trigger only when combination requested or multimodal explicitly outputs compound_action
       if (
         (mode === 'compound_action' || parsedData.docType === 'compound_action') ||
@@ -2162,6 +2674,22 @@ Return a single valid JSON object strictly matching the schema for the detected 
         } : null)
 
         const sanitizedClient = ensureEnglishClient(parsedData.client || {})
+        const extractedMap = extractMapLinkFromText(
+          [
+            orderData?.mapLink,
+            orderData?.location,
+            orderData?.address,
+            sanitizedClient.mapLink,
+            sanitizedClient.location,
+            sanitizedClient.address,
+            text,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        )
+        if (extractedMap && !sanitizedClient.mapLink) {
+          sanitizedClient.mapLink = extractedMap
+        }
         const rawPayer = parsedData.payment?.payerName || ''
         const sanitizedPayer = isMerchantName(rawPayer) ? (sanitizedClient.name || '') : rawPayer
         const promptLower = String(text || '').toLowerCase()
@@ -2180,43 +2708,172 @@ Return a single valid JSON object strictly matching the schema for the detected 
               qty: Number(orderData.qty) || defaultQty,
               rate: Number(orderData.rate) || defaultRate,
               totalAmount: Number(orderData.totalAmount) || ((Number(orderData.qty) || defaultQty) * (Number(orderData.rate) || defaultRate)),
-              deliveryDate: orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || orderData.deliveryDate) : '',
+              deliveryDate: orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || orderData.deliveryDate) : istToday,
               deliveryTime: normalizeDeliveryTimeHelper(orderData.deliveryTime || orderData.time || '11 AM'),
               address: orderData.address || orderData.location || '',
               location: orderData.location || orderData.address || '',
+              deliveryContactPerson: orderData.deliveryContactPerson || sanitizedClient.contactPerson || '',
+              mapLink: orderData.mapLink || sanitizedClient.mapLink || extractedMap || '',
             } : null,
             payment: shouldIncludePayment ? {
               ...parsedData.payment,
+              date: parsedData.payment?.date ? (normalizeDateStringHelper(parsedData.payment.date) || parsedData.payment.date) : istToday,
               payerName: sanitizedPayer,
             } : null,
           },
         }
       }
 
-      // 2. Full Auto Payment Detection: True payment receipts (UPI, GPay, Bank, Cash slip) take visual precedence
+      // 1.5. Outgoing Staff Salary Advance Screenshot Detection (e.g. UPI transfer + "<Staff> Salary Advance")
+      if (parsedData.docType === 'staff_advance') {
+        const rawAmt = Number(parsedData.amount || parsedData.payment?.amount) || 0
+        const rawSource = parsedData.sourceAccountId || (parsedData.paymentMode === 'cash' ? 'counter' : 'bank')
+        const rawDate = normalizeDateStringHelper(parsedData.date || parsedData.payment?.date) || parsedData.date || parsedData.payment?.date || istToday
+        const rawUtr = parsedData.utr || parsedData.payment?.utr || ''
+        const payee = String(parsedData.payeeName || parsedData.receiverName || '').trim()
+        const rawNotes = String(parsedData.notes || parsedData.payment?.notes || (payee ? `Salary advance paid to ${payee}` : '')).trim()
+        return {
+          type: 'staff_advance',
+          modelUsed: modelName,
+          data: {
+            staffName: String(parsedData.staffName || parsedData.employeeName || '').trim(),
+            payeeName: isMerchantName(payee) ? '' : payee,
+            amount: rawAmt,
+            sourceAccountId: rawSource,
+            date: rawDate,
+            utr: rawUtr,
+            mobile: parsedData.mobile || '',
+            notes: rawNotes,
+          },
+        }
+      }
+
+      // 2. Outgoing Payment / Accounts / Cash Handover / Expense Detection
+      // Checked BEFORE receive_payment so Gemini-classified outgoing UPI screenshots ("Paid to",
+      // "Payment made to", fuel/vendor payouts, or receipts where our business is the sender) are
+      // never misrouted as incoming client receipts.
+      const candidatePayee = String(parsedData.payeeName || parsedData.receiverName || parsedData.toName || '').trim()
+      const candidateRawPayer = String(parsedData.payerName || parsedData.payment?.payerName || parsedData.senderName || parsedData.fromName || '').trim()
+      const merchantIsSenderToExternalPayee =
+        isMerchantName(candidateRawPayer) &&
+        candidatePayee &&
+        !isMerchantName(candidatePayee)
+
+      const isClearlyAccountsOrOutgoing =
+        parsedData.docType === 'accounts_cash' ||
+        parsedData.docType === 'record_expense' ||
+        parsedData.transactionDirection === 'outgoing' ||
+        parsedData.direction === 'outgoing' ||
+        parsedData.isOutgoing === true ||
+        merchantIsSenderToExternalPayee ||
+        (Array.isArray(parsedData.entries) && parsedData.entries.length > 0)
+
+      if (isClearlyAccountsOrOutgoing && parsedData.docType !== 'compound_action' && parsedData.docType !== 'retail_sales') {
+        const rawEntries = (Array.isArray(parsedData.entries) && parsedData.entries.length > 0
+          ? parsedData.entries
+          : (Number(parsedData.amount || parsedData.payment?.amount) > 0
+            ? [{
+                type: parsedData.type || 'expense',
+                fromAccount: parsedData.fromAccount || '',
+                toAccount: parsedData.toAccount || '',
+                accountId: parsedData.accountId || (parsedData.paymentMode === 'cash' ? 'counter' : 'bank'),
+                clientName: parsedData.clientName || '',
+                category: parsedData.category || 'Miscellaneous',
+                amount: Number(parsedData.amount || parsedData.payment?.amount) || 0,
+                utr: parsedData.utr || parsedData.payment?.utr || '',
+                date: parsedData.date || parsedData.payment?.date || istToday,
+                notes:
+                  parsedData.notes ||
+                  parsedData.payment?.notes ||
+                  (parsedData.payeeName || parsedData.payerName ? `Paid to ${parsedData.payeeName || parsedData.payerName}` : ''),
+              }]
+            : []))
+          .map((entry) => (entry && typeof entry === 'object'
+            ? {
+                ...entry,
+                date: normalizeDateStringHelper(entry.date) || entry.date || istToday,
+              }
+            : entry))
+        const normalizedSummary = parsedData.summary && typeof parsedData.summary === 'object'
+          ? {
+              ...parsedData.summary,
+              date: normalizeDateStringHelper(parsedData.summary.date) || parsedData.summary.date || istToday,
+            }
+          : parsedData.summary
+        return {
+          type: 'accounts_cash',
+          modelUsed: modelName,
+          data: {
+            ...parsedData,
+            ...(normalizedSummary ? { summary: normalizedSummary } : {}),
+            docType: 'accounts_cash',
+            entries: rawEntries,
+          },
+        }
+      }
+
+      // 3. Full Auto Incoming Payment Detection: True incoming customer receipts
       const isClearlyPayment =
-        parsedData.docType === 'receive_payment' ||
-        (Number(parsedData.amount || parsedData.payment?.amount) > 0 &&
-          (parsedData.payerName || parsedData.payment?.payerName || parsedData.utr || parsedData.payment?.utr) &&
-          !Array.isArray(parsedData.sales) &&
-          parsedData.docType !== 'accounts_cash' &&
-          !Array.isArray(parsedData.entries))
+        !explicitOrderOverride &&
+        (parsedData.docType === 'receive_payment' ||
+          (Number(parsedData.amount || parsedData.payment?.amount) > 0 &&
+            (parsedData.payerName || parsedData.payment?.payerName || parsedData.utr || parsedData.payment?.utr) &&
+            !Array.isArray(parsedData.sales) &&
+            parsedData.docType !== 'accounts_cash' &&
+            !Array.isArray(parsedData.entries)))
+
+      if (explicitOrderOverride && parsedData.docType === 'receive_payment' && !Array.isArray(parsedData.sales)) {
+        const payAmt = Number(parsedData.amount || parsedData.payment?.amount) || 0
+        const estRate = 130
+        const estQty = payAmt >= estRate ? Math.max(1, Math.round(payAmt / estRate)) : 10
+        const rawCustomer = String(parsedData.payerName || parsedData.clientName || parsedData.client?.name || '').trim()
+        const rawVenue = String(parsedData.address || parsedData.location || parsedData.notes || '').trim()
+        return {
+          type: 'retail_sales',
+          modelUsed: modelName,
+          data: {
+            docType: 'retail_sales',
+            summary: { totalOrders: 1, totalQty: estQty, date: normalizeDateStringHelper(parsedData.date) || parsedData.date || istToday },
+            sales: [
+              {
+                clientName: isMerchantName(rawCustomer) ? '' : rawCustomer,
+                mobile: parsedData.mobile || '',
+                address: rawVenue,
+                deliveryDate: istToday,
+                deliveryTime: '11 AM',
+                items: [{ sku: 'Anjani 200ml', qty: estQty, rate: estRate, unit: 'Box' }],
+                totalAmount: estQty * estRate,
+                paymentMode: parsedData.paymentMode || 'online',
+                notes: rawVenue || 'Extracted from image for order',
+              },
+            ],
+          },
+          followUps: sanitizeFollowUps(parsedData.followUps),
+        }
+      }
 
       if (isClearlyPayment && parsedData.docType !== 'compound_action') {
         const rawPayment = parsedData.payment ? { ...parsedData.payment } : { ...parsedData }
+        const payerCandidates = [
+          rawPayment.payerName,
+          parsedData.payerName,
+          rawPayment.senderName,
+          parsedData.senderName,
+          parsedData.fromName,
+          parsedData.client?.name,
+        ]
+          .map((v) => String(v || '').trim())
+          .filter((v) => v && !isMerchantName(v))
         const cleanPayment = {
           ...rawPayment,
           amount: Number(rawPayment.amount || parsedData.amount) || 0,
-          payerName: rawPayment.payerName || parsedData.payerName || parsedData.client?.name || '',
+          payerName: payerCandidates[0] || '',
           mobile: rawPayment.mobile || parsedData.mobile || parsedData.client?.mobile || '',
           utr: rawPayment.utr || parsedData.utr || '',
-          date: rawPayment.date || parsedData.date || new Date().toISOString().slice(0, 10),
+          date: rawPayment.date || parsedData.date || istToday,
           onlineProvider: rawPayment.onlineProvider || parsedData.onlineProvider || 'UPI',
           paymentMode: rawPayment.paymentMode || parsedData.paymentMode || 'online',
           notes: rawPayment.notes || parsedData.notes || '',
-        }
-        if (isMerchantName(cleanPayment.payerName)) {
-          cleanPayment.payerName = ''
         }
         return {
           type: 'receive_payment',
@@ -2225,34 +2882,34 @@ Return a single valid JSON object strictly matching the schema for the detected 
         }
       }
 
-      // 3. Full Auto Sales Order Detection: Order notepads, challans, delivery bills
+      // 4. Full Auto Sales Order Detection: Order notepads, challans, delivery bills
       const isClearlySales =
         parsedData.docType === 'retail_sales' ||
         (Array.isArray(parsedData.sales) && parsedData.sales.length > 0)
 
       if (isClearlySales && parsedData.docType !== 'compound_action' && parsedData.docType !== 'receive_payment') {
+        if (parsedData.summary && typeof parsedData.summary === 'object') {
+          parsedData.summary.date = normalizeDateStringHelper(parsedData.summary.date) || parsedData.summary.date || istToday
+        }
+        const summaryDateFallback = parsedData.summary?.date || istToday
         if (Array.isArray(parsedData.sales)) {
           for (const s of parsedData.sales) {
             if (s) {
-              s.deliveryTime = normalizeDeliveryTimeHelper(s.deliveryTime || s.time)
+              const resolvedDate = normalizeDateStringHelper(s.deliveryDate || s.date) || s.deliveryDate || s.date || summaryDateFallback
+              s.date = normalizeDateStringHelper(s.date) || resolvedDate
+              s.deliveryDate = normalizeDateStringHelper(s.deliveryDate) || resolvedDate
+              const textHintTime = extractTimeFromText(`${text || ''} ${s.notes || ''}`)
+              const rawTimeVal = s.deliveryTime || s.time || textHintTime || '11 AM'
+              const normVisionTime = normalizeDeliveryTimeHelper(rawTimeVal, istTimeNow)
+              s.deliveryTime =
+                normVisionTime === '11 AM' && textHintTime && !/\b11\b/.test(`${text || ''} ${s.notes || ''}`)
+                  ? textHintTime
+                  : normVisionTime
             }
           }
         }
         return {
           type: 'retail_sales',
-          modelUsed: modelName,
-          data: parsedData,
-        }
-      }
-
-      // 4. Full Auto Accounts / Cash Handover / Expense Detection
-      const isClearlyAccounts =
-        parsedData.docType === 'accounts_cash' ||
-        (Array.isArray(parsedData.entries) && parsedData.entries.length > 0)
-
-      if (isClearlyAccounts && parsedData.docType !== 'compound_action' && parsedData.docType !== 'receive_payment') {
-        return {
-          type: 'accounts_cash',
           modelUsed: modelName,
           data: parsedData,
         }
@@ -2276,9 +2933,14 @@ Return a single valid JSON object strictly matching the schema for the detected 
             alternateMobile: '',
             address: first.notes || '',
             location: '',
+            mapLink: first.mapLink || '',
             rate: first.items?.[0]?.rate || 0,
             notes: first.notes || 'Extracted from bill book photo',
           }
+        }
+        const extractedMap = extractMapLinkFromText([clientData.mapLink, clientData.location, clientData.address, text].filter(Boolean).join(' '))
+        if (extractedMap && !clientData.mapLink) {
+          clientData.mapLink = extractedMap
         }
         if (clientData.name || mode === 'create_client') {
           return {
@@ -2299,7 +2961,7 @@ Return a single valid JSON object strictly matching the schema for the detected 
             ...rawPayment,
             amount: Number(rawPayment.amount || parsedData.amount) || 0,
             payerName: isMerchantName(rawPayment.payerName || parsedData.payerName) ? '' : (rawPayment.payerName || parsedData.payerName || ''),
-            date: rawPayment.date || parsedData.date || new Date().toISOString().slice(0, 10),
+            date: rawPayment.date || parsedData.date || istToday,
             paymentMode: rawPayment.paymentMode || 'online',
             onlineProvider: rawPayment.onlineProvider || 'UPI',
           },
@@ -2307,17 +2969,60 @@ Return a single valid JSON object strictly matching the schema for the detected 
       }
 
       if (mode === 'accounts_cash') {
+        const fallbackEntries = Array.isArray(parsedData.entries)
+          ? parsedData.entries.map((entry) =>
+              entry && typeof entry === 'object'
+                ? { ...entry, date: normalizeDateStringHelper(entry.date) || entry.date || istToday }
+                : entry
+            )
+          : parsedData.entries
+        const fallbackSummary = parsedData.summary && typeof parsedData.summary === 'object'
+          ? {
+              ...parsedData.summary,
+              date: normalizeDateStringHelper(parsedData.summary.date) || parsedData.summary.date || istToday,
+            }
+          : parsedData.summary
         return {
           type: 'accounts_cash',
           modelUsed: modelName,
-          data: parsedData,
+          data: {
+            ...parsedData,
+            ...(fallbackSummary ? { summary: fallbackSummary } : {}),
+            ...(fallbackEntries !== undefined ? { entries: fallbackEntries } : {}),
+          },
         }
       }
 
+      const billItems = Array.isArray(parsedData.items)
+        ? parsedData.items.map((it) => ({
+            sku: it?.sku || 'Anjani 200ml',
+            qty: Number(it?.qty) || 0,
+            rate: Number(it?.rate) || 0,
+            unit: it?.unit || 'Box',
+          }))
+        : []
       return {
         type: 'vendor_bill',
         modelUsed: modelName,
-        data: parsedData,
+        data: {
+          ...parsedData,
+          vendorName: parsedData.vendorName || parsedData.supplierName || '',
+          billNumber: parsedData.billNumber || parsedData.invoiceNumber || '',
+          billDate: normalizeDateStringHelper(parsedData.billDate || parsedData.date) || parsedData.billDate || parsedData.date || istToday,
+          items: billItems,
+          totalAmount: Number(parsedData.totalAmount) || 0,
+        },
+      }
+      }
+      const visionResult = resolveVisionResult()
+      const visionFollowUps = sanitizeFollowUps(parsedData?.followUps)
+      if (visionResult && visionResult.data && typeof visionResult.data === 'object' && 'followUps' in visionResult.data) {
+        const { followUps: _dropVisionFollowUps, ...cleanVisionData } = visionResult.data
+        visionResult.data = cleanVisionData
+      }
+      return {
+        ...visionResult,
+        followUps: visionFollowUps,
       }
     } else {
       // Text mode
@@ -2333,22 +3038,18 @@ Return a single valid JSON object strictly matching the schema for the detected 
       const isAccountsNotes = isExplicitAccounts || isMultiLineAccounts
 
       if (isAccountsNotes) {
-        const model = vertexAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            maxOutputTokens: jsonMaxTokens,
-            temperature,
-            responseMimeType: 'application/json',
-          },
-        })
+        const accountsListText = resolvedAccountsList.length > 0
+          ? resolvedAccountsList.map((ac, idx) => `${idx + 1}. "${ac.id}": ${ac.name || ac.id} (${ac.description || ac.type || 'account'})`).join('\n')
+          : '1. Staff custody accounts (from Active Staff Directory)\n2. "counter": Counter Cash Drawer\n3. "bank": Bank / UPI / Online'
+        const accountIdsHint = resolvedAccountsList.length > 0
+          ? resolvedAccountsList.map((ac) => `"${ac.id}"`).join(' | ')
+          : '"counter" | "bank" | <staffAccountId>'
 
-        const accountsCashPrompt = `You are an expert accounts & staff cash custody assistant for Annapurna Foods in Vadodara, Gujarat (owned by Jignesh Pandya).
+        const accountsCashPrompt = `You are an expert accounts & staff cash custody assistant for Annapurna Foods in Vadodara, Gujarat.
 The user provided staff cash notes, handovers, customer collections, or route expenses (in English, Gujarati, or Gujlish).
+- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}.
 Available accounts:
-1. "nilesh": Delivery staff Nilesh's cash custody
-2. "hiteshbhai": Delivery staff Hiteshbhai's cash custody
-3. "counter": Counter Cash Drawer / Jigneshbhai
-4. "bank": Bank / UPI / Online
+${accountsListText}
 
 Parse each transaction into structured JSON:
 {
@@ -2357,46 +3058,69 @@ Parse each transaction into structured JSON:
     "totalInward": number,
     "totalOutward": number,
     "entryCount": number,
-    "date": string (YYYY-MM-DD or today)
+    "date": string (YYYY-MM-DD; use "${istToday}" unless another date is explicitly stated)
   },
   "entries": [
     {
       "type": "transfer" | "collection" | "expense",
-      "fromAccount": "nilesh" | "hiteshbhai" | "counter" | "bank",
-      "toAccount": "counter" | "bank" | "nilesh" | "hiteshbhai",
-      "accountId": "nilesh" | "hiteshbhai" | "counter" | "bank",
+      "fromAccount": ${accountIdsHint},
+      "toAccount": ${accountIdsHint},
+      "accountId": ${accountIdsHint},
       "clientName": string (customer or shop name if collection, else ""),
       "category": string (e.g. "Fuel / Petrol", "Vehicle Maintenance", "Tea / Refreshments", "General"),
       "amount": number (positive number),
+      "date": string (YYYY-MM-DD; use "${istToday}" unless another date is explicitly stated),
       "notes": string
     }
-  ]
+  ],
+  "followUps": string[] (2 to 3 ultra-short context-aware next-step prompts, 2 to 5 words max each, tailored strictly to actions AFTER these entries are saved, e.g. checking daily balance or cash register)
 }
 
 Classification Rules:
 1. "transfer" (Cash Handover / Transfer between accounts):
-   - When delivery staff (Nilesh or Hiteshbhai) hands over cash to Counter / Jignesh / Owner -> type: "transfer", fromAccount: "nilesh" or "hiteshbhai", toAccount: "counter".
-   - When cash is deposited into Bank / UPI from Counter or Staff -> type: "transfer", fromAccount: "counter" (or staff), toAccount: "bank".
+   - When delivery staff hands over cash to Counter / Owner -> type: "transfer", fromAccount: <staffAccountId>, toAccount: "counter".
+   - When cash is deposited into Bank / UPI from Counter or Staff -> type: "transfer", fromAccount: "counter" (or staffAccountId), toAccount: "bank".
 2. "collection" (Money collected from customer / shop):
-   - When cash/payment is collected from a customer / shop (e.g. "Nilesh collected 2000 from Jay Ambe") -> type: "collection", accountId: "nilesh" (or staff name), clientName: "Jay Ambe".
+   - When cash/payment is collected from a customer / shop (e.g. "<staff> collected 2000 from <Client>") -> type: "collection", accountId: <staffAccountId> (or "counter"), clientName: "<Client>".
 3. "expense" (Expense or petty cash spent by staff):
-   - Petrol, diesel, tea, repair, or food paid by staff on route -> type: "expense", accountId: staff name (or "counter"), category: appropriate category (e.g. "Fuel / Petrol").
+   - Petrol, diesel, tea, repair, or food paid by staff on route -> type: "expense", accountId: <staffAccountId> (or "counter"), category: appropriate category (e.g. "Fuel / Petrol").
 
 Notes:
 ${rawText.slice(0, 3000)}`
 
         try {
-          const res = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: accountsCashPrompt + contextInjections }] }],
+          const res = await generateWithGemini({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${accountsCashPrompt}${contextInjections}` }] }],
+            generationConfig: {
+              maxOutputTokens: jsonMaxTokens,
+              temperature,
+              responseMimeType: 'application/json',
+            },
           })
-          const rawJson = res.response.candidates[0].content.parts[0].text.trim()
+          const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
           const parsedData = parseStructuredJson(rawJson)
 
           if (Array.isArray(parsedData.entries) && parsedData.entries.length > 0) {
+            const rawHasDate = hasExplicitDateToken(rawText)
+            const { followUps: rawAccFollowUps, ...cleanAccData } = parsedData
+            if (cleanAccData.summary && typeof cleanAccData.summary === 'object') {
+              cleanAccData.summary.date = rawHasDate
+                ? (normalizeDateStringHelper(cleanAccData.summary.date) || cleanAccData.summary.date || istToday)
+                : istToday
+            }
+            for (const entry of cleanAccData.entries) {
+              if (entry && typeof entry === 'object') {
+                entry.date = rawHasDate
+                  ? (normalizeDateStringHelper(entry.date) || entry.date || istToday)
+                  : istToday
+              }
+            }
             return {
               type: 'accounts_cash',
               modelUsed: modelName,
-              data: parsedData,
+              data: cleanAccData,
+              followUps: sanitizeFollowUps(rawAccFollowUps),
             }
           }
         } catch (parseErr) {
@@ -2415,16 +3139,8 @@ ${rawText.slice(0, 3000)}`
       const isCompoundTextIntent = mode === 'compound_action' || isExplicitCombinationPhrase || (hasClientWord && hasOrderWord && hasPaymentWord)
 
       if (isCompoundTextIntent) {
-        const model = vertexAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            maxOutputTokens: jsonMaxTokens,
-            temperature,
-            responseMimeType: 'application/json',
-          },
-        })
-
         const textCompoundPrompt = `You are an expert multi-entity assistant for Annapurna Foods in Vadodara, Gujarat.
+- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}.
 Parse the user's multi-action request (Client + Order + Payment) into strict JSON:
 {
   "docType": "compound_action",
@@ -2432,8 +3148,11 @@ Parse the user's multi-action request (Client + Order + Payment) into strict JSO
     "name": string (Shop or customer name in English Title Case),
     "contactPerson": string,
     "mobile": string (10-digit mobile number, digits 0-9 only),
+    "alternateMobile": string (digits 0-9 only),
     "address": string,
-    "location": string
+    "location": string,
+    "mapLink": string (exact Google Maps URL if provided in text, else ""),
+    "notes": string
   },
   "order": {
     "sku": "Anjani 200ml" (CRITICAL: default strictly to "Anjani 200ml" if not specified),
@@ -2441,29 +3160,38 @@ Parse the user's multi-action request (Client + Order + Payment) into strict JSO
     "rate": number (unit rate, CRITICAL: default strictly to 130 Rs per box if not specified),
     "totalAmount": number,
     "address": string,
-    "deliveryDate": string (delivery or event date in YYYY-MM-DD, e.g. "2026-11-30"; convert DD.MM.YY, DD/MM/YYYY, DD-MM-YY to YYYY-MM-DD. If none specified, leave empty ""),
+    "deliveryDate": string (delivery or event date in YYYY-MM-DD; use "${istToday}" unless another date is explicitly stated; convert DD.MM.YY, DD/MM/YYYY, DD-MM-YY to YYYY-MM-DD),
     "deliveryTime": string (delivery time slot, e.g. "5 PM", "4 PM" for evening/sanje, "9 AM" for morning/savare, "11 AM" if unspecified),
-    "location": string (venue, party plot, or delivery address)
+    "location": string (venue, party plot, or delivery address),
+    "deliveryContactPerson": string (recipient/contact name if different from shop),
+    "mapLink": string (exact Google Maps URL if provided in text, else "")
   },
   "payment": null or {
     "payerName": string,
     "amount": number,
-    "paymentMode": "online" | "cash",
+    "paymentMode": "online" | "cash" | "cheque",
     "onlineProvider": "GPay" | "PhonePe" | "Paytm" | "UPI" | "Bank",
     "utr": string,
-    "date": string,
+    "date": string (YYYY-MM-DD; use "${istToday}" unless another date is explicitly stated),
     "notes": string
-  }
+  },
+  "followUps": string[] (2 to 3 ultra-short context-aware next-step prompts, 2 to 5 words max each, tailored strictly to actions AFTER this combo entry is confirmed)
 }
 CRITICAL PAYMENT RULE:
 If the user text does NOT explicitly state that a payment was made or money was received (e.g. order inquiry, price check, delivery booking without payment, or unpaid order), you MUST return "payment": null. NEVER invent, assume, or auto-fill a payment for an unpaid order inquiry!
 User Text: ${rawText.slice(0, 1000)}`
 
         try {
-          const res = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: textCompoundPrompt + contextInjections }] }],
+          const res = await generateWithGemini({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textCompoundPrompt}${contextInjections}` }] }],
+            generationConfig: {
+              maxOutputTokens: jsonMaxTokens,
+              temperature,
+              responseMimeType: 'application/json',
+            },
           })
-          const rawJson = res.response.candidates[0].content.parts[0].text.trim()
+          const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
           const parsedData = parseStructuredJson(rawJson)
           if (parsedData.client?.name && parsedData.client.name.trim().length > 0 && ((parsedData.order && Number(parsedData.order.qty) > 0) || (parsedData.payment && Number(parsedData.payment.amount) > 0))) {
             const payAmount = Number(parsedData.payment?.amount) || 0
@@ -2502,6 +3230,12 @@ User Text: ${rawText.slice(0, 1000)}`
             const hasUtr = Boolean(parsedData.payment?.utr && String(parsedData.payment.utr).trim().length >= 6)
             const shouldIncludePayment = (hasExplicitPaymentInPrompt || hasUtr) && Number(parsedData.payment?.amount) > 0
 
+            const rawHasDate = hasExplicitDateToken(rawText)
+            const extractedMap = extractMapLinkFromText(rawText)
+            if (extractedMap && !sanitizedClient.mapLink) {
+              sanitizedClient.mapLink = extractedMap
+            }
+
             return {
               type: 'compound_action',
               modelUsed: modelName,
@@ -2512,16 +3246,24 @@ User Text: ${rawText.slice(0, 1000)}`
                   qty: Number(orderData.qty) || defaultQty,
                   rate: Number(orderData.rate) || defaultRate,
                   totalAmount: Number(orderData.totalAmount) || ((Number(orderData.qty) || defaultQty) * (Number(orderData.rate) || defaultRate)),
-                  deliveryDate: orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || orderData.deliveryDate) : (normalizeDateStringHelper(rawText) || ''),
+                  deliveryDate: rawHasDate
+                    ? (orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || orderData.deliveryDate) : (normalizeDateStringHelper(rawText) || istToday))
+                    : (orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || istToday) : istToday),
                   deliveryTime: normalizeDeliveryTimeHelper(orderData.deliveryTime || orderData.time || extractTimeFromText(rawText) || '11 AM'),
                   address: orderData.address || orderData.location || '',
                   location: orderData.location || orderData.address || '',
+                  deliveryContactPerson: orderData.deliveryContactPerson || sanitizedClient.contactPerson || '',
+                  mapLink: orderData.mapLink || sanitizedClient.mapLink || extractedMap || '',
                 },
                 payment: shouldIncludePayment ? {
                   ...parsedData.payment,
+                  date: rawHasDate
+                    ? (normalizeDateStringHelper(parsedData.payment?.date) || parsedData.payment?.date || istToday)
+                    : istToday,
                   payerName: sanitizedPayer,
                 } : null,
               },
+              followUps: sanitizeFollowUps(parsedData.followUps),
             }
           }
         } catch (compErr) {
@@ -2533,15 +3275,6 @@ User Text: ${rawText.slice(0, 1000)}`
       const isClientTextIntent = mode === 'create_client'
 
       if (isClientTextIntent) {
-        const model = vertexAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            maxOutputTokens: jsonMaxTokens,
-            temperature,
-            responseMimeType: 'application/json',
-          },
-        })
-
         const textClientPrompt = `You are a client onboarding assistant for Annapurna Foods in Vadodara, Gujarat.
 Parse the user's client details into strict JSON:
 {
@@ -2553,7 +3286,9 @@ Parse the user's client details into strict JSON:
   "address": string (Shop address/area in English),
   "location": string (Landmark/area in English),
   "rate": number (Default 200ml rate if mentioned, else 0),
-  "notes": string (in English)
+  "mapLink": string (exact Google Maps URL if present in text, else ""),
+  "notes": string (in English),
+  "followUps": string[] (2 to 3 ultra-short context-aware next-step prompts, 2 to 5 words max each, tailored strictly to actions AFTER saving this customer)
 }
 CRITICAL REQUIREMENT: ALL CLIENT INFORMATION MUST BE RETURNED IN ENGLISH (Latin alphabet / Roman script) ONLY!
 Even if the user writes in Gujarati, Hindi, Marathi, or mixed language:
@@ -2563,16 +3298,28 @@ Even if the user writes in Gujarati, Hindi, Marathi, or mixed language:
 User Text: ${rawText.slice(0, 1000)}`
 
         try {
-          const res = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: textClientPrompt + contextInjections }] }],
+          const res = await generateWithGemini({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textClientPrompt}${contextInjections}` }] }],
+            generationConfig: {
+              maxOutputTokens: jsonMaxTokens,
+              temperature,
+              responseMimeType: 'application/json',
+            },
           })
-          const rawJson = res.response.candidates[0].content.parts[0].text.trim()
+          const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
           const parsedData = parseStructuredJson(rawJson)
           if (parsedData.name) {
+            const { followUps: rawClientFollowUps, ...cleanClientData } = parsedData
+            const extractedMap = extractMapLinkFromText(rawText)
+            if (extractedMap && !cleanClientData.mapLink) {
+              cleanClientData.mapLink = extractedMap
+            }
             return {
               type: 'create_client',
               modelUsed: modelName,
-              data: ensureEnglishClient(parsedData),
+              data: ensureEnglishClient(cleanClientData),
+              followUps: sanitizeFollowUps(rawClientFollowUps),
             }
           }
         } catch (clientErr) {
@@ -2584,16 +3331,8 @@ User Text: ${rawText.slice(0, 1000)}`
       const isPaymentTextIntent = mode === 'receive_payment'
 
       if (isPaymentTextIntent) {
-        const model = vertexAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            maxOutputTokens: jsonMaxTokens,
-            temperature,
-            responseMimeType: 'application/json',
-          },
-        })
-
         const textPaymentPrompt = `You are an accounts and payment assistant for Annapurna Foods in Vadodara, Gujarat.
+- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}.
 The user provided a customer payment received record in English, Gujarati, or Hindi.
 CRITICAL: Payer name must be the customer who paid, NEVER "Annapurna Foods" or "Jignesh Pandya".
 Parse into strict JSON:
@@ -2602,28 +3341,52 @@ Parse into strict JSON:
   "payerName": string (Customer or shop name who paid. NEVER "Annapurna Foods"),
   "amount": number (Payment amount in INR),
   "paymentMode": "online" | "cash" | "cheque",
+  "accountId": string (custody/cash/bank account ID from Active Custody & Cash Accounts: staff ID if payment is with/received by staff, "counter" for office drawer, "bank" for online/UPI),
   "onlineProvider": "GPay" | "PhonePe" | "Paytm" | "UPI" | "Bank",
   "utr": string (UTR, reference number, or cheque no if mentioned, else ""),
-  "date": string (YYYY-MM-DD or today),
-  "notes": string
+  "date": string (YYYY-MM-DD; use "${istToday}" unless another date is explicitly stated),
+  "notes": string,
+  "followUps": string[] (2 to 3 ultra-short context-aware next-step prompts, 2 to 5 words max each, tailored strictly to actions AFTER logging this payment)
 }
 User Text: ${rawText.slice(0, 1000)}`
 
         try {
-          const res = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: textPaymentPrompt + contextInjections }] }],
+          const res = await generateWithGemini({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textPaymentPrompt}${contextInjections}` }] }],
+            generationConfig: {
+              maxOutputTokens: jsonMaxTokens,
+              temperature,
+              responseMimeType: 'application/json',
+            },
           })
-          const rawJson = res.response.candidates[0].content.parts[0].text.trim()
+          const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
           const parsedData = parseStructuredJson(rawJson)
           if (Number(parsedData.amount) > 0) {
-            const cleanPayment = { ...parsedData }
-            if (isMerchantName(cleanPayment.payerName)) {
-              cleanPayment.payerName = ''
+            const { followUps: rawPayFollowUps, ...restPayment } = parsedData
+            const rawHasDate = hasExplicitDateToken(rawText)
+            const candidateTextPayer = restPayment.payerName || restPayment.clientName || restPayment.customerName || ''
+            const cleanPayment = {
+              ...restPayment,
+              payerName: isMerchantName(candidateTextPayer) ? '' : String(candidateTextPayer).trim(),
+              date: rawHasDate
+                ? (normalizeDateStringHelper(restPayment.date) || restPayment.date || istToday)
+                : istToday,
+            }
+            const resolvedAcc = resolveDynamicPaymentAccountId(
+              cleanPayment.accountId || cleanPayment.receivedBy,
+              `${rawText} ${cleanPayment.notes || ''}`,
+              resolvedStaffList,
+              cleanPayment.paymentMode,
+            )
+            if (resolvedAcc) {
+              cleanPayment.accountId = resolvedAcc
             }
             return {
               type: 'receive_payment',
               modelUsed: modelName,
               data: cleanPayment,
+              followUps: sanitizeFollowUps(rawPayFollowUps),
             }
           }
         } catch (payErr) {
@@ -2633,7 +3396,7 @@ User Text: ${rawText.slice(0, 1000)}`
 
       // 3. Check for sales notes / customer orders (Only if in retail_sales mode or actual pasted multi-line sales notepad)
       const isOperationalCommand =
-        /(?:mark|delivered|deliver|cancel|reschedule|edit|change|update|send\s*(?:sms|message)|tell\s*nilesh|ask\s*nilesh|today'?s\s*orders|pending\s*orders)/i.test(rawText)
+        /(?:mark|delivered|deliver|cancel|reschedule|edit|change|update|send\s*(?:sms|message)|tell\s+\w+|ask\s+\w+|staff\s*(?:task|reminder)|today'?s\s*orders|pending\s*orders)/i.test(rawText)
 
       const isMultiLineSalesNotepad =
         rawText.includes('\n') &&
@@ -2648,27 +3411,30 @@ User Text: ${rawText.slice(0, 1000)}`
         (mode === 'retail_sales' || isMultiLineSalesNotepad)
 
       if (isSalesNotes) {
-        const model = vertexAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            maxOutputTokens: jsonMaxTokens,
-            temperature,
-            responseMimeType: 'application/json',
-          },
-        })
+        const defaultSkuLabel = resolvedSkus[0]?.label || resolvedSkus[0]?.name || 'Anjani 200ml'
+        const defaultSkuUnit = resolvedSkus[0]?.unit || 'Box'
+        const defaultSkuRate = Number(resolvedSkus[0]?.defaultRate) > 0 ? Number(resolvedSkus[0].defaultRate) : 130
+        const defaultSkuPiecesPerBox = Number(resolvedSkus[0]?.piecesPerBox) > 0 ? Number(resolvedSkus[0].piecesPerBox) : 48
+        const skuCatalogPromptLines =
+          resolvedSkus.length > 0
+            ? resolvedSkus
+                .map((s, idx) => `${idx + 1}. "${s.label || s.name}" (unit: ${s.unit || 'Box'}${Number(s.defaultRate) > 0 ? `, default rate: ${s.defaultRate}` : ''})`)
+                .join('\n')
+            : `Derive exclusively from Active SKU Catalog in RUNTIME CONTEXT (default flagship SKU: "${defaultSkuLabel}", unit: "${defaultSkuUnit}", default rate: ${defaultSkuRate}).`
+        const skuEnumHint =
+          resolvedSkus.length > 0
+            ? resolvedSkus.map((s) => `"${s.label || s.name}"`).join(' | ')
+            : `canonical SKU from Active SKU Catalog (DEFAULT to "${defaultSkuLabel}")`
 
-        const textSalesPrompt = `You are an expert sales notepad parser for Annapurna Foods, authorized water distributor in Vadodara, Gujarat (owned by Jignesh Pandya).
+        const textSalesPrompt = `You are an expert sales notepad parser for Annapurna Foods, authorized water distributor in Vadodara, Gujarat.
+- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}.
 The user pasted daily retail sales notes (from WhatsApp or notepad in English, Gujarati, or Gujlish).
 Parse every customer sale into structured JSON.
-Map all products EXCLUSIVELY to our 5 canonical SKUs:
-1. "Anjani 200ml" (unit: Box)
-2. "Bailey 250ml" (unit: Case / Box)
-3. "Bailey 500ml" (unit: Case / Box)
-4. "Bailey 1 Liter" (unit: Case / Box)
-5. "Bailey 2 Liter" (unit: Case / Box)
+Map all products EXCLUSIVELY to the active SKUs from Active SKU Catalog:
+${skuCatalogPromptLines}
 
 CRITICAL RULES & USER INSTRUCTIONS:
-1. DEFAULT PRODUCT SKU IS "Anjani 200ml" (MANDATORY): Annapurna Foods' core flagship brand is "Anjani 200ml" (unit: Box, standard rate: 130 Rs per box). When the user specifies a quantity of boxes, peti, cases, nung, or pieces WITHOUT explicitly naming the brand/size (for example: "60 Box", "50 peti", "20 case", "100 nung"), you MUST ALWAYS DEFAULT TO "Anjani 200ml" (unit: "Box", rate: 130). NEVER default to Bailey or 1 Liter unless "Bailey", "1 Liter", "500ml", "250ml", or "2 Liter" is explicitly stated in the note!
+1. DEFAULT PRODUCT SKU IS "${defaultSkuLabel}" (MANDATORY): When the user specifies a quantity of boxes, peti, cases, nung, or pieces WITHOUT explicitly naming a brand/size, ALWAYS DEFAULT TO "${defaultSkuLabel}" (unit: "${defaultSkuUnit}"). Never substitute another brand/size unless explicitly stated in the note! If the user does NOT explicitly write a per-unit price, set "rate": 0 and "isExplicitRate": false (NEVER guess catalog default rates over a client's master rate).
 2. CLIENT IDENTIFICATION VS RETAIL CONSOLIDATION (MANDATORY):
    - If an order note contains a customer mobile number (e.g. 10-digit number like "97144 17771"), customer name, or delivery location/venue (e.g. "Gangotri Party plot, Sama"):
      * Check if it matches any registered customer in KNOWN EXISTING CUSTOMERS by name or phone number.
@@ -2676,17 +3442,20 @@ CRITICAL RULES & USER INSTRUCTIONS:
      * If NOT registered in KNOWN EXISTING CUSTOMERS, set "clientName" to "Customer (<mobile>)" (or venue name if given). NEVER set "clientName": "Retail" when a phone number or delivery address is provided!
      * Always extract the 10-digit phone number into the "mobile" field.
    - ONLY anonymous, walk-in counter cash pickups with NO customer name, NO mobile number, and NO delivery address should be consolidated into 'clientName': 'Retail'. NEVER generate multiple separate 'Retail' entries in the 'sales' array.
-3. DIFFERENT RATES MUST REMAIN SEPARATE LINE ITEMS (MANDATORY): If the user writes or pastes the same SKU at different rates (for example: "Anjani 200ml 10 @ 125" and "Anjani 200ml 5 @ 130", or "10 case 120 bhav, 5 case 125 bhav"), ALWAYS output them as SEPARATE items in the "items" array with their own qty and rate. NEVER combine items that have different rates into one line! Only combine items if BOTH the product SKU AND unit rate are identical.
+3. DIFFERENT RATES MUST REMAIN SEPARATE LINE ITEMS (MANDATORY): If the user writes or pastes the same SKU at different rates (for example: "${defaultSkuLabel} 10 @ 125" and "${defaultSkuLabel} 5 @ 130", or "10 case 120 bhav, 5 case 125 bhav"), ALWAYS output them as SEPARATE items in the "items" array with their own qty and rate. NEVER combine items that have different rates into one line! Only combine items if BOTH the product SKU AND unit rate are identical.
 4. NAMED CUSTOMERS: Regular business / named customers (e.g., "Jay Ambe Provision", "Rohitbhai", "Dhanlaxmi Caterers") each get their own individual order in the "sales" array.
-5. EXTRACT ADDRESS / DELIVERY LOCATION: If an address, delivery location, road, area, or landmark is written or dictated for a customer (e.g. 'Gangotri Party plot, Sama', 'Waghodia Road', 'Manjalpur', 'Opposite D-Mart'), ALWAYS extract it into the 'address' field in clean English Title Case.
+5. EXTRACT ADDRESS / DELIVERY LOCATION / MAPS PIN:
+   - If an address, delivery location, road, area, or landmark is written or dictated for a customer (e.g. 'Gangotri Party plot, Sama', 'Waghodia Road', 'Manjalpur', 'Opposite D-Mart'), ALWAYS extract it into the 'address' field in clean English Title Case.
+   - If a Google Maps URL (https://maps.app.goo.gl/..., https://maps.google.com/..., https://goo.gl/maps/...) appears in the note, ALWAYS preserve the exact verbatim URL in the "mapLink" field (NEVER strip it or move it only into notes).
+   - If an alternate recipient or site contact name is written, populate "deliveryContactPerson" in English Title Case.
 6. MULTI-DATE / CATERING / EVENT ORDERS (MANDATORY): If a note or message contains multiple dates, shifts (sanje/evening, savare/morning), or venues (e.g. Party Plots, marriage halls), each date/event represents a SEPARATE ORDER for that client. Generate an individual entry in the "sales" array for EACH date/event.
-   - Populate "date": "YYYY-MM-DD" for that specific order. Convert dates like "30.11.26", "18/11/26", or "18/11/2026" to "YYYY-MM-DD" (e.g. "2026-11-30").
-   - Populate "deliveryDate": "YYYY-MM-DD" matching date.
-   - Populate "deliveryTime": shift/time. When a specific time is written (e.g. "5 Pm", "5:00 PM", "11 AM"), extract the exact time! When order time says "sanje" (or "evening", "saanj", "સાંજે"), set "4 PM". When order time says "savare" (or "morning", "સવારે"), set "9 AM". When NO time or shift is defined, ALWAYS set "11 AM".
-   - Populate "address": venue/location in English Title Case (e.g., "Gangotri Party Plot, Sama, Vadodara", "Balaji Party Plot Harni Road Vadodara", "PG Party Plot Harni Baroda").
+   - Populate "date": "YYYY-MM-DD" for that specific order. When NO date is written in the notes, ALWAYS use "${istToday}". Convert dates like "30.11.26", "18/11/26", or "18/11/2026" to "YYYY-MM-DD".
+   - Populate "deliveryDate": "YYYY-MM-DD" matching date (always "${istToday}" if undated).
+   - Current IST clock time is ${istTimeNow}. Populate "deliveryTime": shift/time. When a specific time is written (e.g. "5 Pm", "5:00 PM", "11 AM"), extract the exact time! When order says "Now" / "Abhi" / "Immediately" / "Urgent" / "અત્યારે" / "હમણાં", set "${istTimeNow}". When order time says "sanje" (or "evening", "saanj", "સાંજે"), set "4 PM". When order time says "savare" (or "morning", "સવારે"), set "9 AM". When NO time or shift is defined, ALWAYS set "11 AM".
+   - Populate "address": venue/location in English Title Case.
    - Understand Gujarati colloquial expressions:
-     * "nung" / "nang" / "નંગ" / "bottle" / "બોટલ" = Individual bottle pieces. CRITICAL CONVERSION: 48 pieces (નંગ) = 1 Box of Anjani 200ml. All order quantities MUST be output in whole Boxes rounded UP using ceiling! (e.g. 48 nung = 1 box, 96 nung = 2 boxes, 4800 nung = 100 boxes, 2400 nung = 50 boxes, 1000 nung = 21 boxes, 4000 nung = 84 boxes).
-     * "hajar" / "હજાર" = thousand. Note: "4000 hajar nung" is a Gujarati vernacular idiom meaning 4000 bottles/pieces (qty: 83.33 boxes). "4 hajar" means 4000 bottles (83.33 boxes).
+     * "nung" / "nang" / "નંગ" / "bottle" / "બોટલ" = Individual bottle pieces. CRITICAL CONVERSION: ${defaultSkuPiecesPerBox} pieces (નંગ) = 1 Box of ${defaultSkuLabel} (or piecesPerBox from Active SKU Catalog). All order quantities MUST be output in whole Boxes rounded UP using ceiling!
+     * "hajar" / "હજાર" = thousand.
 7. USER INSTRUCTIONS: Strictly follow any explicit instructions written by the user in the prompt (such as specific pricing, dates, or payment notes).
 
 Return strict JSON:
@@ -2695,22 +3464,25 @@ Return strict JSON:
   "summary": {
     "totalOrders": number,
     "totalQty": number,
-    "date": string (YYYY-MM-DD or today)
+    "date": string (YYYY-MM-DD; use "${istToday}" unless another date is explicitly written)
   },
   "sales": [
     {
       "clientName": string (customer or shop name; for unregistered customer with mobile, use "Customer (<mobile>)"; ONLY for anonymous walk-in counter sales without mobile/address, use "Retail"),
       "mobile": string (10-digit mobile number if provided, else ""),
       "address": string (delivery address, road, area, or landmark in English if mentioned, else ""),
-      "date": string (order or event date in YYYY-MM-DD, e.g. "2026-11-18", if specified; else today),
-      "deliveryDate": string (delivery/event date in YYYY-MM-DD if specified),
-      "deliveryTime": string (delivery shift/time: set "4 PM" for sanje/evening, "9 AM" for savare/morning, "11 AM" if no time defined, else specific time written),
+      "mapLink": string (exact Google Maps URL verbatim if present in note, else ""),
+      "deliveryContactPerson": string (site contact person if different from clientName, else ""),
+      "date": string (order or event date in YYYY-MM-DD; ALWAYS use "${istToday}" unless another date is explicitly written),
+      "deliveryDate": string (delivery/event date in YYYY-MM-DD; ALWAYS use "${istToday}" unless another date is explicitly written),
+      "deliveryTime": string (delivery shift/time: set "${istTimeNow}" for now/abhi/urgent/immediately, "4 PM" for sanje/evening, "9 AM" for savare/morning, "11 AM" if no time defined, else specific time written),
       "items": [
         {
-          "sku": "Anjani 200ml" | "Bailey 250ml" | "Bailey 500ml" | "Bailey 1 Liter" | "Bailey 2 Liter" (DEFAULT to "Anjani 200ml" if brand/size is not specified),
+          "sku": ${skuEnumHint},
           "qty": number (positive integer),
-          "rate": number (unit rate if written, else 130 for Anjani 200ml or 0),
-          "unit": "Box" | "Case / Box"
+          "rate": number (unit rate ONLY if explicitly written in text, else 0),
+          "isExplicitRate": boolean (true ONLY if user explicitly wrote a price/rate, else false),
+          "unit": string ("Box" | "Case / Box")
         }
       ],
       "totalAmount": number (total amount if stated, else 0),
@@ -2718,26 +3490,56 @@ Return strict JSON:
       "amountCollected": number (if cash/online, else 0),
       "notes": string
     }
-  ]
+  ],
+  "followUps": string[] (2 to 3 ultra-short context-aware next-step prompts, 2 to 5 words max each, tailored strictly to actions AFTER these order(s) are confirmed, e.g. viewing today's orders or checking customer balance)
 }
 
 Sales Notes:
 ${rawText.slice(0, 3000)}`
 
         try {
-          const res = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: textSalesPrompt + contextInjections }] }],
+          const res = await generateWithGemini({
+            model: modelName,
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textSalesPrompt}${contextInjections}` }] }],
+            generationConfig: {
+              maxOutputTokens: jsonMaxTokens,
+              temperature,
+              responseMimeType: 'application/json',
+            },
           })
-          const rawJson = res.response.candidates[0].content.parts[0].text.trim()
+          const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
           const parsedData = parseStructuredJson(rawJson)
 
           if (Array.isArray(parsedData.sales) && parsedData.sales.length > 0) {
+            const rawHasExplicitDate = hasExplicitDateToken(rawText)
+            const rawMapLink = extractMapLinkFromText(rawText)
+            const { followUps: rawSalesFollowUps, ...cleanSalesData } = parsedData
+            if (cleanSalesData.summary && typeof cleanSalesData.summary === 'object') {
+              cleanSalesData.summary.date = rawHasExplicitDate
+                ? (normalizeDateStringHelper(cleanSalesData.summary.date) || cleanSalesData.summary.date || istToday)
+                : istToday
+            }
             // Delivery time normalization & piece conversion safety (48 pieces = 1 Box for Anjani 200ml)
-            for (const sale of parsedData.sales) {
+            for (const sale of cleanSalesData.sales) {
               if (sale) {
-                sale.date = normalizeDateStringHelper(sale.date || sale.deliveryDate) || sale.date || istToday
-                sale.deliveryDate = normalizeDateStringHelper(sale.deliveryDate || sale.date) || sale.deliveryDate || sale.date || istToday
-                sale.deliveryTime = normalizeDeliveryTimeHelper(sale.deliveryTime || sale.time || extractTimeFromText(rawText) || '11 AM')
+                sale.date = rawHasExplicitDate
+                  ? (normalizeDateStringHelper(sale.date || sale.deliveryDate) || sale.date || istToday)
+                  : istToday
+                sale.deliveryDate = rawHasExplicitDate
+                  ? (normalizeDateStringHelper(sale.deliveryDate || sale.date) || sale.deliveryDate || sale.date || istToday)
+                  : istToday
+                const textTimeHint = extractTimeFromText(`${rawText} ${sale.notes || ''}`)
+                const normSaleTime = normalizeDeliveryTimeHelper(sale.deliveryTime || sale.time || textTimeHint || '11 AM', istTimeNow)
+                sale.deliveryTime =
+                  normSaleTime === '11 AM' && textTimeHint && !/\b11\b/.test(`${rawText} ${sale.notes || ''}`)
+                    ? textTimeHint
+                    : normSaleTime
+                if (!sale.mapLink && rawMapLink && cleanSalesData.sales.length === 1) {
+                  sale.mapLink = rawMapLink
+                } else if (!sale.mapLink && sale.notes) {
+                  const noteMapLink = extractMapLinkFromText(sale.notes)
+                  if (noteMapLink) sale.mapLink = noteMapLink
+                }
 
                 // Extract 10-digit mobile if present in note/rawText but missed in sale.mobile
                 if (!sale.mobile) {
@@ -2755,18 +3557,19 @@ ${rawText.slice(0, 3000)}`
               if (Array.isArray(sale.items)) {
                 for (const it of sale.items) {
                   if (!it.sku || it.sku.toLowerCase() === 'box' || it.sku.toLowerCase() === 'case' || it.sku.toLowerCase() === 'peti') {
-                    it.sku = 'Anjani 200ml'
+                    it.sku = defaultSkuLabel
                   }
+                  const matchedSkuCfg = resolvedSkus.find(
+                    (s) => String(s.label || s.name || '').toLowerCase() === String(it.sku || '').toLowerCase(),
+                  )
                   if (!it.rate || Number(it.rate) <= 0) {
-                    if (it.sku === 'Anjani 200ml') it.rate = 130
-                    else if (it.sku === 'Bailey 250ml') it.rate = 130
-                    else if (it.sku === 'Bailey 500ml') it.rate = 115
-                    else if (it.sku === 'Bailey 1 Liter') it.rate = 125
-                    else if (it.sku === 'Bailey 2 Liter') it.rate = 135
+                    it.rate = 0
+                    it.isExplicitRate = false
                   }
+                  const ppb = Number(matchedSkuCfg?.piecesPerBox) || defaultSkuPiecesPerBox || 48
                   const skuStr = String(it.sku || '').toLowerCase()
                   const unitStr = String(it.unit || '').toLowerCase()
-                  if (skuStr.includes('200') || skuStr.includes('anjani') || !it.sku) {
+                  if (skuStr.includes('200') || skuStr.includes('anjani') || !it.sku || Number(matchedSkuCfg?.piecesPerBox) > 0) {
                     if (
                       unitStr === 'piece' ||
                       unitStr === 'bottle' ||
@@ -2774,8 +3577,8 @@ ${rawText.slice(0, 3000)}`
                     ) {
                       const rawPieces = Number(it.qty) || 1
                       it.originalPieces = rawPieces
-                      it.qty = Math.ceil(rawPieces / 48)
-                      it.unit = 'Box'
+                      it.qty = Math.ceil(rawPieces / ppb)
+                      it.unit = matchedSkuCfg?.unit || 'Box'
                     }
                   }
                 }
@@ -2788,7 +3591,8 @@ ${rawText.slice(0, 3000)}`
             return {
               type: 'retail_sales',
               modelUsed: modelName,
-              data: parsedData,
+              data: cleanSalesData,
+              followUps: sanitizeFollowUps(rawSalesFollowUps),
             }
           }
         } catch (parseErr) {
@@ -2801,7 +3605,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'edit_order',
           description:
-            'Searches, views, or modifies an existing water delivery order for a customer. Can update single or multiple attributes simultaneously: quantity, rate/price, delivery date, delivery time, location/venue, product SKU, payment mode, delivery notes/instructions, or status (confirm, deliver, cancel).',
+            'Searches, views, or modifies an existing order or active unconfirmed order draft. Supports quantity, rate, delivery date, delivery time, location, deliveryContactPerson, SKU, payment mode, notes, or status. CRITICAL: When editing fields (e.g. time, date, qty) on an unconfirmed draft, NEVER set status to "Confirmed" unless the user explicitly asks to confirm/place it now.',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -2817,11 +3621,16 @@ ${rawText.slice(0, 3000)}`
               fieldToUpdate: {
                 type: 'STRING',
                 description:
-                  'Specific single attribute being updated, e.g. "quantity", "date", "time", "location", "price", "sku", "paymentMode", "notes", "confirm", "deliver", "cancel".',
+                  'Specific single attribute being updated, e.g. "quantity", "date", "time", "location", "mapLink", "deliveryContactPerson", "price", "sku", "paymentMode", "notes", "confirm", "deliver", "cancel", "delete".',
               },
               newValue: {
                 type: 'STRING',
                 description: 'The new value for the single attribute being updated',
+              },
+              deletePermanent: {
+                type: 'BOOLEAN',
+                description:
+                  'Set true ONLY when user explicitly asks to permanently delete/remove an order record (triggers safety confirmation).',
               },
               targetDate: {
                 type: 'STRING',
@@ -2830,7 +3639,7 @@ ${rawText.slice(0, 3000)}`
               updates: {
                 type: 'OBJECT',
                 description:
-                  'Dictionary of fields to update simultaneously for multi-field modifications (e.g. { qty: 50, time: "16:00", location: "PG Party Plot" })',
+                  'Dictionary of fields to update simultaneously for multi-field modifications (e.g. { qty: 50, time: "16:00", location: "PG Party Plot", mapLink: "https://..." })',
                 properties: {
                   qty: { type: 'INTEGER', description: 'Updated quantity of boxes' },
                   rate: { type: 'NUMBER', description: 'Updated rate or price per box' },
@@ -2838,6 +3647,8 @@ ${rawText.slice(0, 3000)}`
                   deliveryTime: { type: 'STRING', description: 'Updated delivery time (e.g. 11 AM, 4 PM, 16:00)' },
                   location: { type: 'STRING', description: 'Updated delivery venue, party plot, or address' },
                   address: { type: 'STRING', description: 'Updated delivery address' },
+                  mapLink: { type: 'STRING', description: 'Updated Google Maps URL' },
+                  deliveryContactPerson: { type: 'STRING', description: 'Optional updated delivery contact / receiver name at venue' },
                   sku: { type: 'STRING', description: 'Updated product SKU (e.g. Anjani 200ml, Bailey 500ml)' },
                   paymentMode: { type: 'STRING', description: 'Updated payment mode: cash, credit, upi' },
                   notes: { type: 'STRING', description: 'Updated delivery notes or instructions' },
@@ -2854,12 +3665,15 @@ ${rawText.slice(0, 3000)}`
           parameters: {
             type: 'OBJECT',
             properties: {
-              clientName: { type: 'STRING', description: 'Customer or caterer name' },
+              clientName: { type: 'STRING', description: 'Customer or caterer name exactly as stated by user (or matched canonical client with matching given+surname; NEVER substitute another person just for a shared surname)' },
               qty: { type: 'INTEGER', description: 'Total quantity of boxes' },
               deliveryDate: { type: 'STRING', description: 'Delivery date (YYYY-MM-DD)' },
               date: { type: 'STRING', description: 'Order date (YYYY-MM-DD)' },
               time: { type: 'STRING', description: 'Delivery time, e.g. 11 AM, 4 PM' },
               location: { type: 'STRING', description: 'Delivery venue or address' },
+              address: { type: 'STRING', description: 'Delivery address or area name' },
+              deliveryContactPerson: { type: 'STRING', description: 'Optional delivery contact person or receiver name at the venue' },
+              mapLink: { type: 'STRING', description: 'Google Maps URL if provided (e.g. https://maps.app.goo.gl/... or https://maps.google.com/...)' },
               items: {
                 type: 'ARRAY',
                 description: 'Line items',
@@ -2878,44 +3692,50 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'query_orders',
-          description: 'Queries, lists, or filters delivery orders by date, customer, or status.',
+          description: 'Queries, lists, counts, or summarizes delivery orders by date, date range (e.g. "past 60 days"), customer, or status (including delivered/completed box quantities).',
           parameters: {
             type: 'OBJECT',
             properties: {
-              dateFilter: { type: 'STRING', enum: ['today', 'tomorrow', 'all', 'specific'], description: 'Date filter' },
-              targetDate: { type: 'STRING', description: 'Target date (YYYY-MM-DD)' },
+              dateFilter: { type: 'STRING', enum: ['today', 'tomorrow', 'range', 'all', 'specific'], description: 'Date filter ("range" for past N days / date spans)' },
+              targetDate: { type: 'STRING', description: 'Target single date (YYYY-MM-DD)' },
+              startDate: { type: 'STRING', description: 'Range start date (YYYY-MM-DD) for multi-day queries like past 60 days' },
+              endDate: { type: 'STRING', description: 'Range end date (YYYY-MM-DD, defaults to today)' },
+              days: { type: 'INTEGER', description: 'Number of past days to include (e.g. 60 for "past 60 days", 30 for "last 30 days")' },
               clientName: { type: 'STRING', description: 'Filter by specific customer name' },
-              status: { type: 'STRING', enum: ['open', 'completed', 'all'], description: 'Order status filter' }
+              status: { type: 'STRING', enum: ['open', 'completed', 'all'], description: 'Order status filter ("open" for Pending/Confirmed/remaining deliveries, "completed" for Delivered orders / boxes delivered, "all" for everything)' }
             }
           }
         },
         {
           name: 'mark_orders_delivered',
-          description: 'Marks one or more customer delivery orders as delivered or completed for today or a specific date.',
+          description: 'Marks one or more customer delivery orders as delivered or completed for today or a specific date. If user asks to mark delivered "one by one" / "step by step" / "ek ek karke", set sequential: true.',
           parameters: {
             type: 'OBJECT',
             properties: {
               clientNames: {
                 type: 'ARRAY',
-                description: 'List of customer or caterer names whose orders are marked as delivered',
+                description: 'List of customer or caterer names whose orders are marked as delivered (may be empty if sequential: true and marking from shown open orders)',
                 items: { type: 'STRING' }
               },
               targetDate: {
                 type: 'STRING',
                 description: 'Target delivery date (YYYY-MM-DD). If user mentions "today" or "today\'s orders", pass today\'s date. Never mark future/tomorrow orders when user asks for today.'
+              },
+              sequential: {
+                type: 'BOOLEAN',
+                description: 'Set true ONLY when user explicitly asks to mark delivered one by one, one at a time, or step by step so only the first open order is marked and the next is prompted.'
               }
-            },
-            required: ['clientNames']
+            }
           }
         },
         {
           name: 'send_client_message',
-          description: 'Drafts or sends direct messages to one or more external customers, prospective leads, or staff members via WhatsApp or SMS. If multiple recipients are mentioned (e.g. "first 2 leads", "top 3"), pass them in the recipients array. Always extract the 10-digit mobile number from the prompt, lead list, or recent chat history if visible.',
+          description: 'Drafts or sends an explicit outbound WhatsApp/SMS message when the user asks to message, notify, or remind a customer, lead, or staff member. NEVER use when reporting or logging a customer payment already received (in any language, even if the customer promised to pay a remaining balance later — route to receive_payment instead). Always extract the 10-digit mobile number if visible.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              clientName: { type: 'STRING', description: 'Primary recipient name (e.g. Maruti Caterers, Shared Lead, Nilesh)' },
-              phone: { type: 'STRING', description: 'Recipient 10-digit mobile number if known or visible in context (e.g. 7984875717)' },
+              clientName: { type: 'STRING', description: 'Primary recipient name (customer, lead, or staff member)' },
+              phone: { type: 'STRING', description: 'Recipient 10-digit mobile number if known or visible in context' },
               message: { type: 'STRING', description: 'Polite drafted message in Gujarati or English' },
               channel: { type: 'STRING', enum: ['sms', 'whatsapp', 'auto'], description: 'Delivery channel' },
               recipients: {
@@ -2936,11 +3756,11 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'staff_reminder',
-          description: 'Assigns an operational delivery task, route errand, empty jar collection, or SMS/WhatsApp reminder to an internal staff member or driver. NEVER use for external customers.',
+          description: 'Assigns an operational delivery task, route errand, empty jar collection, or SMS/WhatsApp reminder to an internal staff member or driver from the active staff directory. NEVER use for external customers.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              staffName: { type: 'STRING', description: 'Staff member name (e.g. Nilesh, Hiteshbhai, or any staff from staffList)' },
+              staffName: { type: 'STRING', description: 'Staff member name from Active Staff Directory' },
               message: { type: 'STRING', description: 'Task description, errand, or alert text' },
               phone: { type: 'STRING', description: 'Staff 10-digit mobile number if known or visible' },
               channel: { type: 'STRING', enum: ['sms', 'whatsapp', 'auto'], description: 'Delivery channel (defaults to "auto")' },
@@ -2951,12 +3771,12 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'send_roster',
-          description: 'Prepares and shares the delivery dispatch roster/plan (today or specified date) with order list, quantities, amounts, customer addresses, and Google Maps links to share with delivery staff/drivers via WhatsApp or SMS (e.g. "Send roster to Nilesh", "Send today delivery roster", "Dispatch plan driver ko bhejo", "Roster WhatsApp karo").',
+          description: 'Prepares and shares the delivery dispatch roster/plan (today or specified date) with order list, quantities, amounts, customer addresses, and Google Maps links to share with delivery staff/drivers via WhatsApp or SMS.',
           parameters: {
             type: 'OBJECT',
             properties: {
               targetDate: { type: 'STRING', description: 'Target date in YYYY-MM-DD format, or "today" / "tomorrow" (defaults to today)' },
-              staffName: { type: 'STRING', description: 'Optional name of the delivery staff/driver (e.g. Nilesh, Hiteshbhai)' },
+              staffName: { type: 'STRING', description: 'Optional name of the delivery staff/driver from Active Staff Directory' },
               phone: { type: 'STRING', description: 'Staff mobile number if known or visible' },
               channel: { type: 'STRING', enum: ['whatsapp', 'sms', 'auto'], description: 'Share channel (defaults to "whatsapp")' }
             }
@@ -2964,31 +3784,53 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'query_stock',
-          description: 'Checks warehouse inventory and current stock balances for water SKUs.',
+          description: 'Checks warehouse inventory balances or (when explicitly asked) recent stock inward/outward movement log entries.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              sku: { type: 'STRING', description: 'Specific SKU name or "all"' }
+              sku: { type: 'STRING', description: 'Specific SKU name or "all"' },
+              movementType: { type: 'STRING', enum: ['all', 'inward', 'outward'], description: 'ONLY set ("inward", "outward", or "all") if user explicitly asks for movements, entries, or history; OMIT for normal stock checks like "Check stock"' },
+              limit: { type: 'NUMBER', description: 'Number of recent entries to return ONLY when movements are explicitly requested; OMIT otherwise' },
+              reconcile: { type: 'BOOLEAN', description: 'Set true when user asks to recalculate/reconcile/fix stock totals from ledger entries' },
+              statementMonth: { type: 'STRING', description: 'Optional month YYYY-MM to export Monthly Stock Statement PDF' },
+              exportPdf: { type: 'BOOLEAN', description: 'Set true when user asks to generate/download Monthly Stock Statement PDF' }
             }
           }
         },
         {
           name: 'query_accounts',
-          description: 'Inquires about route cash custody with staff (e.g. Nilesh), counter cash balance, or staff advances.',
+          description: 'Inquires about route cash custody with active staff, counter cash balance, or bank balance.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              staffName: { type: 'STRING', description: 'Staff name (e.g. Nilesh) or empty for counter balance' }
+              staffName: { type: 'STRING', description: 'Staff member name from Active Staff Directory, or empty for counter/all balances' }
             }
           }
         },
         {
           name: 'query_dues',
-          description: 'Inquires about customer outstanding dues, balances, or pending ledgers.',
+          description: 'Inquires about customer outstanding dues, balances, pending ledgers, or which delivered bills/boxes make up an outstanding balance (e.g. "Hashmukhbhai outstanding?", "Related to outstanding?", "Outstanding bill boxes?").',
           parameters: {
             type: 'OBJECT',
             properties: {
-              clientName: { type: 'STRING', description: 'Customer name or empty for all' }
+              clientName: { type: 'STRING', description: 'Customer name or empty for all (infer from recent context if omitted)' },
+              includeOrdersBreakdown: { type: 'BOOLEAN', description: 'Set true when user asks which boxes, bills, or orders make up the customer outstanding balance (e.g. "Related to outstanding?", "Outstanding boxes?", "Unpaid bills breakdown")' }
+            }
+          }
+        },
+        {
+          name: 'query_transactions',
+          description: 'Queries or shares recent customer ledger transactions (payments received, delivered invoices, and reversals) for a specific customer or overall (e.g. "Share me last 5 transaction from Vedant Shah", "Show recent transactions for Maruti Caterers", "Last 10 payments"). ALWAYS use this instead of query_orders when the user asks for transactions, payment history, or ledger entries.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              clientName: { type: 'STRING', description: 'Customer or shop name exactly as stated by user (never substitute a different business if ambiguous)' },
+              limitCount: { type: 'INTEGER', description: 'Number of most recent transactions to return (defaults to 5 when user asks for last 5 / recent transactions, max 25)' },
+              dateRange: { type: 'STRING', enum: ['today', 'current-month', 'last-month', 'past-6-months', 'financial-year', 'all'], description: 'Optional period filter (defaults to "all" when asking for last N transactions)' },
+              startDate: { type: 'STRING', description: 'Optional start date (YYYY-MM-DD)' },
+              endDate: { type: 'STRING', description: 'Optional end date (YYYY-MM-DD)' },
+              txType: { type: 'STRING', enum: ['all', 'payment', 'invoice', 'reversal'], description: 'Transaction type filter ("all", "payment", "invoice", or "reversal")' },
+              channel: { type: 'STRING', enum: ['view', 'whatsapp', 'copy'], description: 'Share channel preference (defaults to "view")' }
             }
           }
         },
@@ -2998,7 +3840,7 @@ ${rawText.slice(0, 3000)}`
           parameters: {
             type: 'OBJECT',
             properties: {
-              staffName: { type: 'STRING', enum: ['Nilesh', 'Hiteshbhai', 'all'], description: 'Staff name' }
+              staffName: { type: 'STRING', description: 'Staff member name from Active Staff Directory, or "all"' }
             }
           }
         },
@@ -3017,18 +3859,22 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'create_client',
-          description: 'Registers or adds a new customer, client, party, or shop with contact details, address, location, and default rate.',
+          description: 'Registers or adds a new customer, client, party, or shop with contact details, address, location, regular/defaulter status, and default rate.',
           parameters: {
             type: 'OBJECT',
             properties: {
               name: { type: 'STRING', description: 'Customer or shop name in English Title Case' },
+              displayName: { type: 'STRING', description: 'Display name or business alias (Zoho-style, optional)' },
               contactPerson: { type: 'STRING', description: 'Contact person name in English' },
               mobile: { type: 'STRING', description: '10-digit mobile number (digits 0-9 only)' },
               alternateMobile: { type: 'STRING', description: 'Alternate mobile number' },
               address: { type: 'STRING', description: 'Shop address, delivery location, or landmark in English' },
               location: { type: 'STRING', description: 'Area or neighborhood in English' },
+              mapLink: { type: 'STRING', description: 'Google Maps URL if provided (e.g. https://maps.app.goo.gl/...)' },
               rate: { type: 'NUMBER', description: 'Default rate per box (e.g. 130 or 65)' },
-              notes: { type: 'STRING', description: 'Additional notes or payment terms' }
+              notes: { type: 'STRING', description: 'Additional notes or payment terms' },
+              isRegular: { type: 'BOOLEAN', description: 'True if regular/daily customer' },
+              isDefaulter: { type: 'BOOLEAN', description: 'True if flagged as payment defaulter' }
             },
             required: ['name']
           }
@@ -3050,6 +3896,7 @@ ${rawText.slice(0, 3000)}`
                   alternateMobile: { type: 'STRING', description: 'Alternate contact number' },
                   address: { type: 'STRING', description: 'Delivery address, shop address, or landmark' },
                   location: { type: 'STRING', description: 'Area or neighborhood in Vadodara' },
+                  mapLink: { type: 'STRING', description: 'Google Maps URL if provided (e.g. https://maps.app.goo.gl/...)' },
                   rate: { type: 'NUMBER', description: 'Agreed rate per box (default 130)' },
                   notes: { type: 'STRING', description: 'Customer notes or preferences' }
                 },
@@ -3066,6 +3913,7 @@ ${rawText.slice(0, 3000)}`
                   deliveryTime: { type: 'STRING', description: 'Delivery time slot, e.g. 4:00 PM – 5:00 PM, 11 AM' },
                   location: { type: 'STRING', description: 'Delivery venue, landmark, or party plot' },
                   address: { type: 'STRING', description: 'Delivery address' },
+                  deliveryContactPerson: { type: 'STRING', description: 'Optional delivery contact / receiver name at venue' },
                   mapLink: { type: 'STRING', description: 'Google Maps link if provided' },
                   notes: { type: 'STRING', description: 'Special delivery instructions' }
                 },
@@ -3077,17 +3925,19 @@ ${rawText.slice(0, 3000)}`
         },
         {
           name: 'receive_payment',
-          description: 'Records a customer payment received in cash, UPI, GPay, PhonePe, Paytm, or Cheque.',
+          description: 'Records an INCOMING customer payment received FROM a client in cash, UPI, GPay, PhonePe, Paytm, or Cheque in any language (English, Hindi, Gujarati, or romanized Gujlish), storing any remaining-balance promise in notes. Interpret abbreviated numbers contextually from open dues/order scale when unambiguous. Set accountId/receivedBy dynamically from Active Custody & Cash Accounts when cash is collected or held by staff. NEVER use for outgoing payouts (use record_expense instead).',
           parameters: {
             type: 'OBJECT',
             properties: {
-              payerName: { type: 'STRING', description: 'Customer or shop name who paid. NEVER Annapurna Foods or Jignesh Pandya' },
+              payerName: { type: 'STRING', description: 'Customer or shop name who paid US. NEVER Annapurna Foods or Jignesh Pandya, and never a vendor/fuel pump we paid' },
               amount: { type: 'NUMBER', description: 'Payment amount received in INR' },
               paymentMode: { type: 'STRING', enum: ['cash', 'online', 'cheque'], description: 'Payment mode' },
+              accountId: { type: 'STRING', description: 'Destination custody/cash/bank account ID from Active Custody & Cash Accounts ("bank" for UPI/online, staff ID when cash is collected/held by staff e.g. "payment is with <staff>", "received by <staff>", else "counter")' },
+              receivedBy: { type: 'STRING', description: 'Optional staff member name/ID holding the collected cash' },
               onlineProvider: { type: 'STRING', enum: ['GPay', 'PhonePe', 'Paytm', 'UPI', 'Bank'], description: 'Online app or provider' },
               utr: { type: 'STRING', description: 'UTR reference number or Cheque number' },
               date: { type: 'STRING', description: 'Payment date (YYYY-MM-DD)' },
-              notes: { type: 'STRING', description: 'Payment notes' }
+              notes: { type: 'STRING', description: 'Payment notes or balance promise details' }
             },
             required: ['amount']
           }
@@ -3106,32 +3956,68 @@ ${rawText.slice(0, 3000)}`
           }
         },
         {
-          name: 'edit_client',
+          name: 'query_clients',
           description:
-            'Updates an existing customer profile: phone number, address, contact person, default rate, notes, or active/inactive status. Supports single or multiple fields simultaneously.',
+            'Queries, searches, views, or lists customer clients by name, area/location, phone number, status, regular customer flag, or defaulter flag (e.g. "View Clients", "Show customers", "Search client Afzal", "Show regular clients", "List defaulters", "List clients in Manjalpur").',
           parameters: {
             type: 'OBJECT',
             properties: {
-              clientName: { type: 'STRING', description: 'Customer or shop name' },
+              searchTerm: {
+                type: 'STRING',
+                description: 'Customer name, contact person, phone number, or area to search for (or empty to view/list all clients)',
+              },
+              status: {
+                type: 'STRING',
+                enum: ['active', 'inactive', 'all'],
+                description: 'Client status filter (defaults to active)',
+              },
+              isRegular: {
+                type: 'BOOLEAN',
+                description: 'Set true to filter only regular customers',
+              },
+              isDefaulter: {
+                type: 'BOOLEAN',
+                description: 'Set true to filter only defaulter customers',
+              },
+            },
+          },
+        },
+        {
+          name: 'edit_client',
+          description:
+            'Updates an existing customer profile: name, displayName/alias, phone number, address, location, mapLink, contact person, default rate, notes, regular/defaulter flags, or active/inactive status. Supports single or multiple fields simultaneously.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              clientName: { type: 'STRING', description: 'Existing customer or shop name to look up' },
               fieldToUpdate: {
                 type: 'STRING',
                 description:
-                  'The attribute to update (e.g. rate, mobile, address, location, contactPerson, notes, active, inactive)',
+                  'The attribute to update (e.g. name, displayName, rate, mobile, address, location, mapLink, contactPerson, notes, isRegular, isDefaulter, active, inactive)',
               },
               newValue: { type: 'STRING', description: 'The new value for the field' },
-              active: { type: 'BOOLEAN', description: 'Set false to mark client inactive, true for active' },
+              active: {
+                type: 'BOOLEAN',
+                description:
+                  'CRITICAL: Only set if user explicitly asks to mark client active (true) or inactive (false). Omit when updating other fields like notes, alias, mobile, rate, address, isRegular, or isDefaulter!',
+              },
               updates: {
                 type: 'OBJECT',
                 description:
-                  'Dictionary of client fields to update simultaneously (e.g. { mobile: "9825012345", rate: 125, address: "Karelibaug" })',
+                  'Dictionary of client fields to update simultaneously (e.g. { mobile: "9825012345", rate: 125, address: "Karelibaug", isRegular: true })',
                 properties: {
+                  name: { type: 'STRING', description: 'Updated legal/company name' },
+                  displayName: { type: 'STRING', description: 'Updated display name or business alias' },
                   mobile: { type: 'STRING', description: 'New phone number' },
                   rate: { type: 'NUMBER', description: 'New default agreed rate' },
                   address: { type: 'STRING', description: 'New address or venue' },
                   location: { type: 'STRING', description: 'New location' },
+                  mapLink: { type: 'STRING', description: 'Google Maps URL' },
                   contactPerson: { type: 'STRING', description: 'Contact person name' },
                   notes: { type: 'STRING', description: 'Client notes' },
-                  active: { type: 'BOOLEAN', description: 'Active or inactive status' },
+                  isRegular: { type: 'BOOLEAN', description: 'Regular customer flag (true/false)' },
+                  isDefaulter: { type: 'BOOLEAN', description: 'Defaulter flag (true/false)' },
+                  active: { type: 'BOOLEAN', description: 'Active or inactive status (ONLY set if user explicitly requests status change)' },
                 },
               },
             },
@@ -3141,7 +4027,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'edit_payment',
           description:
-            'Modifies an existing customer payment or active payment draft (amount, payment mode, or date). Used for corrections like "Edit to 2", "Change Maruti payment to 2000", "Change mode to Cash".',
+            'Modifies an existing customer payment or active payment draft (amount, payment mode, custody/received-by account, or date). Use even if only custody account, collector, or payment mode changed without changing amount.',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -3149,14 +4035,16 @@ ${rawText.slice(0, 3000)}`
                 type: 'STRING',
                 description: 'Customer or shop name (infer from recent context if omitted in follow-up)',
               },
-              amount: { type: 'NUMBER', description: 'New or corrected payment amount' },
-              newAmount: { type: 'NUMBER', description: 'Corrected payment amount' },
-              oldAmount: { type: 'NUMBER', description: 'Existing payment amount' },
+              amount: { type: 'NUMBER', description: 'New or existing payment amount' },
+              newAmount: { type: 'NUMBER', description: 'Corrected payment amount (if amount changed)' },
+              oldAmount: { type: 'NUMBER', description: 'Existing payment amount to match the record' },
               paymentMode: { type: 'STRING', enum: ['cash', 'online', 'cheque'], description: 'Payment mode' },
+              accountId: { type: 'STRING', description: 'Corrected custody/cash/bank account ID from Active Custody & Cash Accounts ("counter", "bank", or staff ID)' },
+              receivedBy: { type: 'STRING', description: 'Updated staff collector name/ID if user asks to change received by / cash with <staff>' },
               paymentId: { type: 'STRING', description: 'Payment transaction ID if known' },
               changes: {
                 type: 'STRING',
-                description: 'Human-readable description of modification, e.g. "Edit to 2"',
+                description: 'Human-readable description of modification, e.g. "Changed collector to <staff>" or "Edit to 2000"',
               },
             },
           },
@@ -3181,7 +4069,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'record_expense',
           description:
-            'Records an operational, factory, vehicle, labor, or route expense (e.g. "Record Expense of 500 Rs for Loader", "Petrol kharch 300", "Tea and snacks 150", "Tempo puncture 200", "Diesel 1200 paid from bank"). NEVER create an order when the user specifies an expense, kharch, or labor!',
+            'Records an OUTGOING operating expense or supplier/vendor/inward bill payment made BY the business/owner (e.g. "Record bill payment of 125000 towards Dievera beverages", "Paid 7200 to Ankush Namdev", "Shree Sai Petroleum 2000", "Record Expense of 500 Rs for Loader", "Petrol kharch 300", "Diesel 1200 paid from bank"). NEVER create an order or receive_payment when the user is paying money towards a supplier, vendor, or expense, and NEVER use record_expense for staff salary advances (e.g. "6000 <staff> advance", "salary advance") — ALWAYS use record_staff_advance instead!',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -3191,16 +4079,15 @@ ${rawText.slice(0, 3000)}`
               },
               category: {
                 type: 'STRING',
-                description: 'Expense category (e.g. "Fuel / Transport", "Maintenance", "Food & Refreshments", "Loading / Labor", "Electricity", "Rent", "Raw Material", "Packaging", "Salary", "Miscellaneous")',
+                description: 'Expense category (e.g. "Raw Material", "Packaging", "Fuel / Transport", "Maintenance", "Food & Refreshments", "Loading / Labor", "Electricity", "Rent", "Salary", "Miscellaneous")',
               },
               note: {
                 type: 'STRING',
-                description: 'Details or reason for expense (e.g. "Loader", "Tempo diesel", "Chai pani")',
+                description: 'Details, vendor/supplier name, or reason for payment/expense (e.g. "Bill payment towards Dievera Beverages", "Loader", "Tempo diesel", "Chai pani")',
               },
               accountId: {
                 type: 'STRING',
-                enum: ['counter', 'bank', 'nilesh', 'hiteshbhai'],
-                description: 'Account or cash source from which expense was paid (defaults to "counter" for cash, "bank" for online/UPI, or staff name)',
+                description: 'Custody/cash/bank account or staff ID from Active Custody & Cash Accounts (defaults to "counter" for cash, "bank" for online/UPI, or staff member ID)',
               },
               paymentMode: {
                 type: 'STRING',
@@ -3211,6 +4098,11 @@ ${rawText.slice(0, 3000)}`
                 type: 'STRING',
                 description: 'Date of expense in YYYY-MM-DD format (defaults to today)',
               },
+              isRecurring: { type: 'BOOLEAN', description: 'Set true to create a recurring expense template (e.g. monthly rent/electricity)' },
+              frequency: { type: 'STRING', enum: ['daily', 'weekly', 'monthly', 'yearly'], description: 'Recurring frequency (defaults to "monthly")' },
+              nextOccurrenceDate: { type: 'STRING', description: 'Next due date YYYY-MM-DD for recurring expense' },
+              startKm: { type: 'NUMBER', description: 'Opening odometer KM for Fuel/Transport expense' },
+              endKm: { type: 'NUMBER', description: 'Closing odometer KM for Fuel/Transport expense' },
             },
             required: ['amount'],
           },
@@ -3218,7 +4110,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'edit_expense',
           description:
-            'Modifies an existing recorded business expense in Firestore or updates an active unconfirmed expense draft in chat (amount, category, account, note, or date). Used for corrections like "Edit expense to 600", "Change diesel expense to 700", "Change account to bank", "Make it 500".',
+            'Modifies an existing recorded business expense or recurring expense template in Firestore or updates an active unconfirmed expense draft in chat (amount, category, account, note, or date).',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -3231,12 +4123,12 @@ ${rawText.slice(0, 3000)}`
               },
               accountId: {
                 type: 'STRING',
-                enum: ['counter', 'bank', 'nilesh', 'hiteshbhai'],
-                description: 'Corrected account from which expense is paid',
+                description: 'Corrected custody/cash/bank or staff account ID from Active Custody & Cash Accounts',
               },
               note: { type: 'STRING', description: 'Corrected note or reason for expense' },
               date: { type: 'STRING', description: 'Corrected date in YYYY-MM-DD format' },
               expenseId: { type: 'STRING', description: 'Expense document ID if known' },
+              isRecurring: { type: 'BOOLEAN', description: 'Set true if editing a recurring expense template' },
               changes: {
                 type: 'STRING',
                 description: 'Human-readable description of modification, e.g. "Edit to 600"',
@@ -3247,7 +4139,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'cancel_expense',
           description:
-            'Cancels or deletes a recorded expense from Firestore and credits the account balance back, or cancels an active unconfirmed expense draft in chat. Used for commands like "Cancel expense 500", "Delete petrol expense", "Discard expense".',
+            'Cancels or deletes a recorded expense or recurring expense template from Firestore and credits the account balance back, or cancels an active unconfirmed expense draft in chat.',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -3255,6 +4147,7 @@ ${rawText.slice(0, 3000)}`
               category: { type: 'STRING', description: 'Category of expense to cancel (e.g. "Fuel / Transport")' },
               accountId: { type: 'STRING', description: 'Account from which expense was paid (defaults to "counter")' },
               expenseId: { type: 'STRING', description: 'Expense document ID if known' },
+              isRecurring: { type: 'BOOLEAN', description: 'Set true to delete/stop a recurring expense template' },
               reason: { type: 'STRING', description: 'Reason for cancellation' },
             },
           },
@@ -3262,37 +4155,41 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'query_expenses',
           description:
-            'Queries and calculates business expense totals, breakdowns by category and account, and lists individual expense records for a time period. Used for queries like "Show today\'s expenses", "Ketlo kharch thayo aaje", "What did we spend on petrol this month?", "Total expenses this week".',
+            'Queries and calculates business expense totals, breakdowns by category and account/staff, and lists individual expense records for a time period. Used for queries like "Show today\'s expenses", "How much paid to staff this month for fuel expense", "What did we spend on petrol this month?", "Total expenses this week".',
           parameters: {
             type: 'OBJECT',
             properties: {
               dateFilter: {
                 type: 'STRING',
-                enum: ['today', 'yesterday', 'this_week', 'this_month', 'all', 'custom'],
-                description: 'Time window to query expenses for (defaults to "today")',
+                enum: ['today', 'yesterday', 'this_week', 'this_month', 'last_month', 'all', 'custom'],
+                description: 'Time window to query expenses for (use "this_month" for "this month", "last_month" for "last month", "this_week" for "this week", defaults to "today")',
               },
-              targetDate: { type: 'STRING', description: 'Specific target date in YYYY-MM-DD' },
+              targetDate: { type: 'STRING', description: 'Specific target date in YYYY-MM-DD (only when querying a specific single day)' },
+              startDate: { type: 'STRING', description: 'Custom range start date YYYY-MM-DD' },
+              endDate: { type: 'STRING', description: 'Custom range end date YYYY-MM-DD (defaults to today)' },
               category: { type: 'STRING', description: 'Specific category to filter by (e.g. "Fuel / Transport")' },
-              accountId: { type: 'STRING', description: 'Specific account to filter by (e.g. "counter", "bank", "nilesh")' },
+              accountId: { type: 'STRING', description: 'Specific custody/cash/bank or staff account ID from Active Custody & Cash Accounts' },
+              viewCategories: { type: 'BOOLEAN', description: 'Set true when user asks to list configured expense categories' },
             },
           },
         },
         {
           name: 'record_transfer',
           description:
-            'Records a cash handover or internal account transfer (e.g. "Nilesh handed over 5000 cash to counter", "Hiteshbhai cash handover 3000", "Transfer 10000 from counter to bank", "Deposit 5000 into bank").',
+            'Records a cash handover/transfer between custody/cash/bank accounts or adjusts an account balance directly (e.g. "<staff> handed over 5000 cash to counter", "Deposit 5000 into bank", "Adjust Counter Cash balance to 15000").',
           parameters: {
             type: 'OBJECT',
             properties: {
+              action: { type: 'STRING', enum: ['transfer', 'adjust_balance'], description: 'Defaults to "transfer"; use "adjust_balance" only when user explicitly sets a direct account balance' },
+              accountId: { type: 'STRING', description: 'Target account ID when action="adjust_balance"' },
+              targetBalance: { type: 'NUMBER', description: 'New closing balance in INR when action="adjust_balance"' },
               fromAccountId: {
                 type: 'STRING',
-                enum: ['nilesh', 'hiteshbhai', 'counter', 'bank'],
-                description: 'Source account or staff handing over cash (e.g. "nilesh", "hiteshbhai", "counter")',
+                description: 'Source account or staff custody ID from Active Custody & Cash Accounts',
               },
               toAccountId: {
                 type: 'STRING',
-                enum: ['counter', 'bank', 'nilesh', 'hiteshbhai'],
-                description: 'Destination account receiving cash (defaults to "counter" for staff handover, or "bank" for bank deposits)',
+                description: 'Destination account ID from Active Custody & Cash Accounts (defaults to "counter" for staff handover, or "bank" for bank deposits)',
               },
               amount: { type: 'NUMBER', description: 'Transfer amount in INR (e.g. 5000)' },
               notes: { type: 'STRING', description: 'Narration or note (e.g. "Route cash handover", "Bank deposit")' },
@@ -3304,11 +4201,11 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'add_stock',
           description:
-            'Records inward stock received at warehouse from factory/plant or adds new stock inventory (e.g. "Add stock 200 boxes Anjani 200ml received from factory", "Inward 100 boxes Bailey 500ml", "Add 50 boxes 1 Liter stock").',
+            'Records inward stock received at warehouse from factory/plant or adds new stock inventory.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              sku: { type: 'STRING', description: 'Product SKU (e.g. "Anjani 200ml", "Bailey 500ml", "Bailey 1 Liter", "Bailey 250ml")' },
+              sku: { type: 'STRING', description: 'Canonical product SKU from Active SKU Catalog' },
               qty: { type: 'NUMBER', description: 'Quantity of boxes inwarded (e.g. 200)' },
               narration: { type: 'STRING', description: 'Inward note or supplier name (e.g. "Factory Delivery", "Plant Inward")' },
             },
@@ -3330,22 +4227,27 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'discover_leads',
           description:
-            'Triggers the AI lead discovery radar to find new prospective commercial customers and snack outlets in Vadodara corridors. Used for commands like "Discover new leads", "Find new leads with AI", "Run lead discovery".',
+            'Triggers the AI lead discovery radar to find new prospective B2B customers in Vadodara, prioritizing Caterers and Banquet Halls / Party Plots during marriage season as well as HoReCa / snack outlets. Used for commands like "Discover new leads", "Find Caterers and Banquet Halls in Vadodara", "Run lead discovery".',
           parameters: {
             type: 'OBJECT',
             properties: {
-              corridor: { type: 'STRING', description: 'Specific corridor or zone to scan (e.g. "Vadodara Central", "Alkapuri", "Makarpura")' },
+              corridor: { type: 'STRING', description: 'Specific corridor or city area to scan (defaults to "Vadodara", or e.g. "Alkapuri", "Gotri", "Manjalpur")' },
+              categories: {
+                type: 'ARRAY',
+                items: { type: 'STRING' },
+                description: 'Business segments to target (e.g. ["Caterers & Wedding Event Planners", "Banquet Halls & Party Plots"])',
+              },
             },
           },
         },
         {
           name: 'record_stock_damage',
           description:
-            'Records damaged, broken, or leaked stock written off from warehouse inventory (e.g. "5 boxes 200ml damaged in transit", "2 cases Bailey 1L leaked", "Write off 4 boxes broken").',
+            'Records damaged, broken, or leaked stock written off from warehouse inventory.',
           parameters: {
             type: 'OBJECT',
             properties: {
-              sku: { type: 'STRING', description: 'Product SKU (e.g. "Anjani 200ml", "Bailey 500ml", "Bailey 1 Liter", "Bailey 250ml")' },
+              sku: { type: 'STRING', description: 'Canonical product SKU from Active SKU Catalog' },
               qty: { type: 'NUMBER', description: 'Quantity of boxes or cases damaged / written off' },
               reason: { type: 'STRING', description: 'Reason for damage (e.g. "Transit breakage", "Leaking caps", "Warehouse damage")' },
             },
@@ -3355,13 +4257,13 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'cancel_transfer',
           description:
-            'Reverses or cancels an erroneous cash handover or account transfer between staff and counter/bank (e.g. "Cancel cash transfer of 5000", "Mistake, cancel handover from Nilesh", "Reverse transfer 2000").',
+            'Reverses or cancels an erroneous cash handover or account transfer between staff and counter/bank.',
           parameters: {
             type: 'OBJECT',
             properties: {
               amount: { type: 'NUMBER', description: 'Transfer amount in INR to cancel/reverse' },
-              fromAccountId: { type: 'STRING', enum: ['nilesh', 'hiteshbhai', 'counter', 'bank'], description: 'Original source account' },
-              toAccountId: { type: 'STRING', enum: ['counter', 'bank', 'nilesh', 'hiteshbhai'], description: 'Original destination account' },
+              fromAccountId: { type: 'STRING', description: 'Original source account ID from Active Custody & Cash Accounts' },
+              toAccountId: { type: 'STRING', description: 'Original destination account ID from Active Custody & Cash Accounts' },
               reason: { type: 'STRING', description: 'Reason for cancellation' },
             },
             required: ['amount'],
@@ -3393,7 +4295,7 @@ ${rawText.slice(0, 3000)}`
               name: { type: 'STRING', description: 'Name of lead or shop or contact person' },
               phone: { type: 'STRING', description: '10-digit mobile number' },
               area: { type: 'STRING', description: 'Area or corridor (e.g. Gotri, Sama, Alkapuri, Manjalpur)' },
-              businessType: { type: 'STRING', enum: ['Caterer', 'Hotel', 'Provision', 'Other'], description: 'Business category (defaults to Caterer)' },
+              businessType: { type: 'STRING', enum: ['Caterer', 'Banquet Hall', 'Party Plot', 'Hotel', 'Provision', 'Other'], description: 'Business category (defaults to Caterer)' },
               notes: { type: 'STRING', description: 'Notes or requirement details' },
             },
             required: ['name'],
@@ -3420,11 +4322,12 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'update_celebration',
           description:
-            'Updates or changes an existing celebration date or contact details in Celebrations database (e.g. "Change Harshit anniversary to 25th Nov", "Update birthday for Jay Ambe").',
+            'Updates or removes an existing celebration date or contact details in Celebrations database (e.g. "Change Harshit anniversary to 25th Nov", "Update birthday for Jay Ambe", "Delete XYZ from celebrations").',
           parameters: {
             type: 'OBJECT',
             properties: {
-              contactName: { type: 'STRING', description: 'Name of the contact to update' },
+              action: { type: 'STRING', enum: ['update', 'delete'], description: 'Defaults to "update"; set "delete" only when explicitly removing a contact' },
+              contactName: { type: 'STRING', description: 'Name of the contact to update or delete' },
               fieldToUpdate: { type: 'STRING', enum: ['anniversary', 'birthday', 'phone', 'relation'], description: 'Field being modified' },
               newValue: { type: 'STRING', description: 'New value or date (MM-DD or phone number)' },
             },
@@ -3434,11 +4337,12 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'query_celebrations',
           description:
-            'Inquires customer or contact birthdays and anniversaries for today, upcoming this week, or this month (e.g. "Whose birthday is it today?", "Upcoming birthdays", "Aaje kono birthday chhe?", "Any anniversaries today?").',
+            'Inquires customer or contact birthdays and anniversaries for today, upcoming this week, or this month, or checks if a contact is already saved in celebrations (e.g. "Whose birthday is it today?", "Upcoming birthdays", "Any anniversaries this month?", "Is XYZ added to celebration?").',
           parameters: {
             type: 'OBJECT',
             properties: {
               period: { type: 'STRING', enum: ['today', 'upcoming', 'month'], description: 'Time window to check (defaults to "today")' },
+              contactName: { type: 'STRING', description: 'Optional contact/customer name when checking if a specific person is saved in celebrations' },
             },
           },
         },
@@ -3473,12 +4377,14 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'generate_statement',
           description:
-            'Generates or exports a customer financial ledger statement PDF to view, download, or share on WhatsApp (e.g. "Show account statement for Maruti Caterers", "Send ledger to Kamleshbhai", "Generate statement PDF", "Statement WhatsApp karo").',
+            'Generates a customer ledger statement PDF, staff advance/salary statement PDF, monthly staff salary slip PDF, or accounts passbook PDF (e.g. "Statement for Maruti Caterers", "Staff statement for driver", "Salary slip for driver for November", "Counter cash passbook PDF").',
           parameters: {
             type: 'OBJECT',
             properties: {
-              clientName: { type: 'STRING', description: 'Customer or shop name' },
-              phone: { type: 'STRING', description: 'Customer 10-digit mobile number if known or visible' },
+              clientName: { type: 'STRING', description: 'Customer name, staff member name, or account name (Counter, Bank, or staff custody)' },
+              targetType: { type: 'STRING', enum: ['client', 'staff', 'salary_slip', 'account'], description: 'Defaults to "client"; use "staff" for advance statement, "salary_slip" for single-month pay slip PDF, or "account" for accounts passbook PDF' },
+              month: { type: 'STRING', description: 'Optional month YYYY-MM for "salary_slip" (defaults to latest settled month)' },
+              phone: { type: 'STRING', description: '10-digit mobile number if known or visible' },
               dateRange: { type: 'STRING', enum: ['current-month', 'last-month', 'financial-year', 'all'], description: 'Statement period (defaults to "current-month")' },
               channel: { type: 'STRING', enum: ['whatsapp', 'pdf', 'view'], description: 'Share channel (defaults to "whatsapp")' },
             },
@@ -3486,41 +4392,383 @@ ${rawText.slice(0, 3000)}`
           },
         },
         {
-          name: 'query_staff_balance',
+          name: 'navigate_ui',
           description:
-            'Inquires staff route cash custody, pending salary advances, and outstanding dues for drivers (e.g. "Nilesh nu ketlu baaki chhe?", "How much advance does Nilesh have?", "Cash and advances with Hiteshbhai", "Staff balance").',
+            'Opens any UI screen, dashboard tab, or modal dialog in the app (e.g. "Open Settings", "Go to Intelligence Hub", "Open Stock tab", "Open Stock Statement modal", "Open New Order form", "Open Customer Ledger modal", "Open Accounts Ledger PDF modal").',
           parameters: {
             type: 'OBJECT',
             properties: {
-              staffName: { type: 'STRING', description: 'Driver or staff name (e.g. Nilesh, Hiteshbhai, or "all")' },
+              target: {
+                type: 'STRING',
+                enum: [
+                  'orders',
+                  'clients',
+                  'payments',
+                  'stock',
+                  'tasks',
+                  'accounts',
+                  'staff',
+                  'intelligence',
+                  'celebrations',
+                  'expenses',
+                  'leads',
+                  'settings',
+                  'new_order_modal',
+                  'new_client_modal',
+                  'new_payment_modal',
+                  'new_expense_modal',
+                  'customer_ledger_modal',
+                  'accounts_ledger_modal',
+                  'stock_report_modal',
+                ],
+                description: 'Destination UI tab or modal dialog',
+              },
+              clientName: { type: 'STRING', description: 'Optional customer name to preselect (e.g. for customer_ledger_modal or new_order_modal)' },
+              accountId: { type: 'STRING', description: 'Optional account ID (counter, bank, or staff ID) for accounts_ledger_modal' },
+              settingsSubTab: { type: 'STRING', description: 'Optional settings sub-tab (e.g. ai, qr, schedulers, leads)' },
             },
+            required: ['target'],
+          },
+        },
+        {
+          name: 'query_staff_balance',
+          description:
+            'Inquires staff route cash custody, pending salary advances, and outstanding dues for drivers/staff members.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              staffName: { type: 'STRING', description: 'Driver or staff name from Active Staff Directory, or "all"' },
+            },
+          },
+        },
+        {
+          name: 'record_staff_advance',
+          description:
+            'Records a staff salary advance / loan paid to an employee or driver from Active Staff Directory (updates staff_transactions and employee advanceBalance). ALWAYS use this for queries like "<amount> <staff> advance", "Give 5000 salary advance to <staff>", OR follow-ups like "Record in salary advance as well" / "Move to salary advance" after a Salary expense was recorded.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              staffName: {
+                type: 'STRING',
+                description: 'Employee/driver name or ID from Active Staff Directory (infer from recent conversation history if omitted on follow-ups)',
+              },
+              amount: {
+                type: 'NUMBER',
+                description: 'Advance amount in INR (infer from recent conversation history if omitted on follow-ups like "Record in salary advance as well")',
+              },
+              sourceAccountId: {
+                type: 'STRING',
+                description: 'Source custody/cash/bank account ID from Active Custody & Cash Accounts (defaults to "counter" for cash or "bank" for online/UPI)',
+              },
+              note: {
+                type: 'STRING',
+                description: 'Optional narration or reason for the salary advance',
+              },
+              date: {
+                type: 'STRING',
+                description: 'Advance date in YYYY-MM-DD format (defaults to today)',
+              },
+              linkedExpenseId: {
+                type: 'STRING',
+                description: 'Recent expense ID from conversation history if linking/converting an already-recorded Salary expense to prevent double account debit',
+              },
+              reclassifyExpense: {
+                type: 'BOOLEAN',
+                description: 'Set true ONLY if user wants to move/convert a mistaken expense cleanly into salary advance (removing the duplicate expense); leave false/omitted when user says "as well" or on fresh advances',
+              },
+            },
+          },
+        },
+        {
+          name: 'edit_staff_advance',
+          description:
+            'Edits/updates a previously recorded staff salary advance (amount, payment account, date, or note), atomically adjusting employee advanceBalance and payout account balances.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              staffName: { type: 'STRING', description: 'Staff name or ID from Active Staff Directory' },
+              transactionId: { type: 'STRING', description: 'Optional staff_transactions document ID if known' },
+              oldAmount: { type: 'NUMBER', description: 'Existing advance amount in INR to match if multiple advances exist' },
+              amount: { type: 'NUMBER', description: 'New corrected advance amount in INR' },
+              sourceAccountId: { type: 'STRING', description: 'New source custody/cash/bank account ID ("counter", "bank", or staff custody ID)' },
+              date: { type: 'STRING', description: 'New advance date in YYYY-MM-DD format' },
+              note: { type: 'STRING', description: 'Updated narration or note' },
+            },
+            required: ['staffName'],
+          },
+        },
+        {
+          name: 'cancel_staff_advance',
+          description:
+            'Voids or deletes a previously recorded staff salary advance, decrementing employee advanceBalance and refunding the source cash/bank/custody account.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              staffName: { type: 'STRING', description: 'Staff name or ID from Active Staff Directory' },
+              amount: { type: 'NUMBER', description: 'Advance amount in INR to void/delete if known' },
+              transactionId: { type: 'STRING', description: 'Optional staff_transactions document ID if known' },
+              reason: { type: 'STRING', description: 'Reason for cancelling/voiding the advance' },
+            },
+          },
+        },
+        {
+          name: 'settle_staff_salary',
+          description:
+            'Calculates or settles monthly staff salary, edits an existing salary settlement, deletes/undoes a settlement, or restores excess carried-forward advance.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['settle', 'edit_settlement', 'delete_settlement', 'restore_excess_advance'],
+                description: 'Defaults to "settle"; use "edit_settlement" to modify a settlement record, "delete_settlement" to undo/delete, or "restore_excess_advance" to restore carried advance',
+              },
+              staffName: { type: 'STRING', description: 'Staff member name or ID from Active Staff Directory' },
+              month: { type: 'STRING', description: 'Salary month in YYYY-MM format (defaults to current month)' },
+              settlementId: { type: 'STRING', description: 'Optional settlement document ID for edit_settlement or delete_settlement' },
+              restoreAmount: { type: 'NUMBER', description: 'Excess advance amount in INR to restore when action="restore_excess_advance"' },
+              baseSalary: { type: 'NUMBER', description: 'Monthly base salary if overriding or editing' },
+              incentives: { type: 'NUMBER', description: 'Bonus or incentives amount' },
+              overtime: { type: 'NUMBER', description: 'Overtime pay amount' },
+              advancesDeducted: { type: 'NUMBER', description: 'Override advances deducted amount when editing a settlement' },
+              otherDeductions: { type: 'NUMBER', description: 'Other deductions besides active advances' },
+              sourceAccountId: { type: 'STRING', description: 'Payout account ID from Active Custody & Cash Accounts (defaults to "counter")' },
+              note: { type: 'STRING', description: 'Optional settlement note' },
+              confirmSettlement: {
+                type: 'BOOLEAN',
+                description: 'Set true when user explicitly instructs to pay/settle now; false when user only asks to calculate/preview net salary payable',
+              },
+            },
+            required: ['staffName'],
+          },
+        },
+        {
+          name: 'update_staff_task',
+          description:
+            'Updates stage, edits details/due date/assignee, or archives a pending staff task/job (e.g. "Mark pickup task complete", "Edit task due date to tomorrow", "Archive task").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['stage', 'edit', 'archive'],
+                description: 'Defaults to "stage"; set "edit" to modify text/dueDate/assignee or "archive" to delete/archive',
+              },
+              staffName: { type: 'STRING', description: 'Assigned staff member name or ID from Active Staff Directory' },
+              taskText: { type: 'STRING', description: 'Keywords or description matching the task' },
+              taskId: { type: 'STRING', description: 'Task document ID if known' },
+              stage: {
+                type: 'STRING',
+                enum: ['new', 'in_progress', 'complete'],
+                description: 'Target task stage (defaults to "complete")',
+              },
+              newText: { type: 'STRING', description: 'Updated task description when action is "edit"' },
+              newDueDate: { type: 'STRING', description: 'Updated due date in YYYY-MM-DD format when action is "edit"' },
+              assignedTo: { type: 'STRING', description: 'Reassigned staff member name or ID when action is "edit"' },
+            },
+          },
+        },
+        {
+          name: 'manage_staff',
+          description:
+            'Lists, adds, updates (mobile, role, base salary, active status), or removes staff members in the Active Staff Directory (e.g. "Show staff list", "Add staff Ramesh 9876543210 base salary 14000", "Set base salary 18000").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['list', 'add', 'update', 'deactivate', 'delete'],
+                description: 'Directory operation to perform',
+              },
+              staffName: { type: 'STRING', description: 'Staff member name (required for add/update/deactivate/delete)' },
+              mobile: { type: 'STRING', description: '10-digit mobile number' },
+              role: { type: 'STRING', description: 'Role/designation (e.g. Delivery Staff & Driver)' },
+              baseSalary: { type: 'NUMBER', description: 'Monthly base salary in INR' },
+              active: { type: 'BOOLEAN', description: 'Active status (false to deactivate)' },
+            },
+            required: ['action'],
+          },
+        },
+        {
+          name: 'edit_transfer',
+          description:
+            'Modifies an existing cash handover or internal account transfer (amount, source account, destination account, notes, or date).',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              transferId: { type: 'STRING', description: 'Transfer document ID if known' },
+              amount: { type: 'NUMBER', description: 'Updated transfer amount in INR' },
+              oldAmount: { type: 'NUMBER', description: 'Previous transfer amount to locate the record if ID omitted' },
+              fromAccountId: { type: 'STRING', description: 'Updated source account or staff ID from Active Custody & Cash Accounts' },
+              toAccountId: { type: 'STRING', description: 'Updated destination account ID from Active Custody & Cash Accounts' },
+              notes: { type: 'STRING', description: 'Updated transfer note' },
+              date: { type: 'STRING', description: 'Updated date in YYYY-MM-DD format' },
+            },
+          },
+        },
+        {
+          name: 'cancel_stock_entry',
+          description:
+            'Undoes or deletes a recent warehouse stock inward or damage entry, restoring stock counts cleanly.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              entryId: { type: 'STRING', description: 'Stock entry document ID if known' },
+              sku: { type: 'STRING', description: 'Product SKU from Active SKU Catalog to match latest entry if ID omitted' },
+              qty: { type: 'NUMBER', description: 'Quantity on the entry to match/undo if ID omitted' },
+              reason: { type: 'STRING', description: 'Reason for deleting/undoing the stock entry' },
+            },
+          },
+        },
+        {
+          name: 'manage_ai_memory',
+          description:
+            'Saves, removes, or lists persistent business rules and instructions taught by the user in chat (e.g. "Remember that Royal Hotel rate is 115", "Forget rule about ...", "Show saved AI rules").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['add', 'delete', 'list'],
+                description: 'Action to perform on AI business rules/memories',
+              },
+              rule: { type: 'STRING', description: 'Rule text to remember or match for deletion' },
+              category: {
+                type: 'STRING',
+                enum: ['client_rule', 'pricing_rule', 'delivery_rule', 'general_rule'],
+                description: 'Category of persistent rule (defaults to "general_rule")',
+              },
+              memoryId: { type: 'STRING', description: 'Existing memory ID when deleting a specific rule' },
+            },
+            required: ['action'],
+          },
+        },
+        {
+          name: 'update_lead',
+          description:
+            'Updates a prospective B2B lead status/phone/area/notes, deletes a dead/invalid lead, or prepares WhatsApp/SMS outreach for a lead (e.g. "Mark Krishna Hotel lead not interested", "Send WhatsApp to lead X", "Send SMS to lead X", "Delete lead XYZ").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: ['update', 'delete', 'whatsapp', 'sms'],
+                description: 'Defaults to "update"; set "delete" to remove lead, or "whatsapp" / "sms" to message the lead',
+              },
+              leadName: { type: 'STRING', description: 'Lead business or contact name' },
+              status: { type: 'STRING', description: 'New lead status/tag (e.g. "contacted", "interested", "not_interested", "FOLLOWUP_DONE")' },
+              phone: { type: 'STRING', description: 'Updated 10-digit mobile number if provided' },
+              area: { type: 'STRING', description: 'Updated area/address if provided' },
+              notes: { type: 'STRING', description: 'Updated follow-up notes if provided' },
+              customMessage: { type: 'STRING', description: 'Optional custom message text for WhatsApp/SMS outreach' },
+            },
+            required: ['leadName'],
+          },
+        },
+        {
+          name: 'record_vendor_bill',
+          description:
+            'Records an inward factory/supplier purchase bill from text (creating the stock inward entries and bill summary card), e.g. "Purchase bill from Dievera: 200 boxes Anjani 200ml @ 100, bill #45".',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              vendorName: { type: 'STRING', description: 'Supplier or manufacturer name' },
+              billNumber: { type: 'STRING', description: 'Supplier invoice or bill number' },
+              billDate: { type: 'STRING', description: 'Bill date in YYYY-MM-DD format (defaults to today)' },
+              items: {
+                type: 'ARRAY',
+                description: 'Purchased SKUs and quantities',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    sku: { type: 'STRING', description: 'Canonical SKU from Active SKU Catalog' },
+                    qty: { type: 'NUMBER', description: 'Number of boxes/cases' },
+                    rate: { type: 'NUMBER', description: 'Purchase rate per box/case' },
+                    unit: { type: 'STRING', description: 'Unit ("Box" or "Case / Box")' },
+                  },
+                },
+              },
+              totalAmount: { type: 'NUMBER', description: 'Total bill amount in INR' },
+              notes: { type: 'STRING', description: 'Optional purchase bill notes' },
+            },
+            required: ['vendorName', 'items'],
+          },
+        },
+        {
+          name: 'inspect_prior_image',
+          description:
+            'Re-analyzes an earlier user-uploaded image/photo in THIS conversation when the user refers to it (e.g. "Take from above image", "Use the photo I sent", "That screenshot is for order, not payment"). NEVER call for generated UI cards/rosters, and ONLY call when at least 1 image is listed under Recent User-Uploaded Images.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              imageRefId: { type: 'STRING', description: 'The imageRefId from Recent User-Uploaded Images (e.g. "img-1")' },
+              targetIntent: {
+                type: 'STRING',
+                enum: ['retail_sales', 'create_order', 'receive_payment', 'accounts_cash', 'create_client', 'general'],
+                description: 'What the user wants extracted from that image now',
+              },
+              instructions: {
+                type: 'STRING',
+                description: 'Specific extraction instruction (e.g. "Extract customer, venue/address, and boxes to book an order instead of payment")',
+              },
+            },
+            required: ['imageRefId', 'targetIntent'],
+          },
+        },
+        {
+          name: 'submit_ai_feedback',
+          description:
+            'Opens the AI Output Feedback form or submits improvement/bug feedback about Anjani AI responses into the AI feedback queue (e.g. "Can you add feedback?", "I want to give AI feedback", "Submit feedback: ..."). ALWAYS use this for AI feedback requests instead of customer profile notes.',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              actionType: {
+                type: 'STRING',
+                enum: ['open_form', 'log_feedback', 'check_feedback'],
+                description: '"open_form" when user asks how/whether to add AI feedback without providing details; "log_feedback" when user provides specific feedback text to save; "check_feedback" when user wants to check pending feedback status',
+              },
+              message: {
+                type: 'STRING',
+                description: 'Specific feedback text if provided by the user, else empty string',
+              },
+              category: {
+                type: 'STRING',
+                enum: ['general', 'bad_output', 'ui_fix', 'catering_sales'],
+                description: 'Feedback category (defaults to "general")',
+              },
+              rating: {
+                type: 'STRING',
+                enum: ['positive', 'negative'],
+                description: 'Whether this reports a bad output ("negative") or general suggestion ("positive")',
+              },
+            },
+            required: ['actionType'],
           },
         }
       ]
 
-      // Authoritative Single Skill instructions for Anjani Operations (SKILL.md)
-      const skillInstructions = loadSkillInstructions();
-
-      const operationalAgentPrompt = `${skillInstructions}
-
----
-RUNTIME CONTEXT:
-- Current Date: ${istToday} (Today). Tomorrow is: ${istTomorrow}. Day after tomorrow is: ${istDayAfter}.
-- Known Active Clients: ${(knownClients || []).slice(0, 150).join(', ')}`
-
-      // General operational intent agent with Native Function Calling (Tools API)
-      const model = vertexAI.getGenerativeModel({
-        model: modelName,
-        systemInstruction: {
-          role: 'system',
-          parts: [{ text: `${operationalAgentPrompt}${contextInjections}` }],
-        },
-        tools: [{ functionDeclarations: ANJANI_FUNCTION_DECLARATIONS }],
-        generationConfig: {
-          maxOutputTokens: 1200,
-          temperature: 0.1,
-        },
-      })
+      const db = admin.firestore()
+      const recordUsageTelemetry = (usageObj, routeMode, domainTag) => {
+        try {
+          const inc = admin.firestore.FieldValue.increment
+          db.collection('meta').doc(`aiUsage_${istToday}`).set(
+            {
+              date: istToday,
+              requests: inc(1),
+              promptTokens: inc(usageObj.promptTokens || 0),
+              outputTokens: inc(usageObj.outputTokens || 0),
+              cachedTokens: inc(usageObj.cachedTokens || 0),
+              totalTokens: inc(usageObj.totalTokens || 0),
+              lastRouteMode: routeMode || 'unknown',
+              lastDomain: domainTag || 'ALL',
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          ).catch(() => {})
+        } catch {
+          // Non-critical telemetry
+        }
+      }
 
       const safeHistory = Array.isArray(conversationHistory)
         ? conversationHistory
@@ -3532,16 +4780,219 @@ RUNTIME CONTEXT:
             }))
         : []
 
-      const res = await model.generateContent({
-        contents: [...safeHistory, { role: 'user', parts: [{ text: rawText.slice(0, 800) }] }],
-      })
+      // Stage 1: Ultra-lean ~220-token LLM Micro-Router (zero regex, pure Gemini intent routing)
+      let totalUsage = { promptTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 }
+      let route = null
+      try {
+        route = await classifyIntentMicroRouter({
+          generateWithGemini,
+          modelName,
+          rawText,
+          safeHistory,
+          istToday,
+          hasRecentImages: recentImagesList.length > 0,
+          parseStructuredJson,
+        })
+        if (route?.usage) {
+          totalUsage = mergeUsageStats(totalUsage, route.usage)
+        }
+      } catch (routeErr) {
+        logger.warn('Micro-router fallback to full agent:', routeErr.message)
+      }
 
-      const candidate = res.response?.candidates?.[0]?.content
-      const candidateParts = candidate?.parts || []
-      const funcCallParts = candidateParts.filter((p) => Boolean(p && p.functionCall))
-      const textPart = candidateParts.find((p) => Boolean(p && p.text))
+      // Fast-Path Direct Read Execution (~250-350 total tokens for the whole turn)
+      if (route?.directCard) {
+        try {
+          const fastResult = await executeFastReadDomain({
+            route,
+            db,
+            staffDirectory: resolvedStaffList,
+            istToday,
+            modelName,
+          })
+          if (fastResult) {
+            const finalUsage = { ...totalUsage, routeMode: 'fast_read', domain: route.domain }
+            recordUsageTelemetry(finalUsage, 'fast_read', route.domain)
+            return {
+              ...fastResult,
+              followUps: sanitizeFollowUps(fastResult.followUps || []),
+              tokenUsage: finalUsage,
+            }
+          }
+        } catch (fastErr) {
+          logger.warn('Fast-read execution fallback to scoped agent:', fastErr.message)
+        }
+      }
+
+      // Stage 2: Domain-Scoped Tool Agent (only 2-7 tools + top 15 matched clients + cacheable static prefix)
+      const skillInstructions = loadSkillInstructions()
+      const allToolDeclarations = [...READ_AGENT_TOOL_DECLARATIONS, ...ANJANI_FUNCTION_DECLARATIONS]
+      const scopedRawDeclarations = route?.domain
+        ? selectScopedDeclarations(allToolDeclarations, route.domain)
+        : allToolDeclarations
+      const enrichedDeclarations = compactToolDeclarations(scopedRawDeclarations)
+
+      const scopedClientNames = route?.domain
+        ? filterRelevantClientNames(clientNames, route.entity, rawText, 15)
+        : clientNames.slice(0, 60)
+      const scopedClientsBlock = formatKnownClientsForPrompt(scopedClientNames)
+      const includeSkuContext = !route?.domain || ['READ_ORDERS', 'WRITE_ORDER', 'READ_STOCK', 'WRITE_STOCK'].includes(route.domain)
+      const includeTasksContext = !route?.domain || ['READ_STAFF', 'WRITE_STAFF', 'READ_ORDERS', 'WRITE_ORDER'].includes(route.domain)
+      const includeRecentImages = recentImagesList.length > 0 && (!route?.domain || route.domain === 'PRIOR_IMAGE' || route.domain === 'WRITE_ORDER' || route.domain === 'WRITE_PAYMENT')
+      const dynamicRuntimeTurnContext = `[RUNTIME CONTEXT]
+- Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow: ${istTomorrow}. Day after: ${istDayAfter}.${dynamicOpsContextBlock}${includeRecentImages ? recentImagesBlock : ''}${memoriesBlock}${scopedClientsBlock}${includeTasksContext ? tasksBlock : ''}`
+
+      // Keep systemInstruction strictly static (100% cache-friendly across turns)
+      const staticSystemInstruction = `${skillInstructions}${includeSkuContext ? skuSlangBlock : ''}
+
+---
+TOOL & RESPONSE RULES:
+- For ambiguous customer names or multi-criteria historical comparisons, call search_entities and/or query_records first, then present_records_view or concise text.
+- Capability Boundary: If a request is not supported by your tools or ERP data, NEVER guess or give random answers — clearly state "This is beyond my current AI capabilities" with a 1-line reason and append ---NEXT--- with "- Submit improvement feedback".
+- Whenever calling a tool, populate followUps with 2-3 short next-step prompts (2-5 words, strictly grounded in this turn's active entity/date).
+- Whenever replying with plain text (no tool call), append at the end:
+---NEXT---
+- <2-5 word next action>
+- <2-5 word next action>`
+
+      const rawTurns = [
+        { role: 'user', parts: [{ text: dynamicRuntimeTurnContext }] },
+        { role: 'model', parts: [{ text: 'Understood.' }] },
+        ...safeHistory,
+        { role: 'user', parts: [{ text: rawText.slice(0, 800) }] },
+      ]
+      const loopContents = []
+      for (const turn of rawTurns) {
+        const last = loopContents[loopContents.length - 1]
+        if (last && last.role === turn.role) {
+          last.parts.push(...turn.parts)
+        } else {
+          loopContents.push({ role: turn.role, parts: [...turn.parts] })
+        }
+      }
+
+      let activeTurnModel = modelName
+      let candidate = null
+      let candidateParts = []
+      let funcCallParts = []
+      let textPart = null
+
+      const MAX_REACT_TURNS = 4
+      for (let turnIdx = 0; turnIdx < MAX_REACT_TURNS; turnIdx++) {
+        const hasTools = enrichedDeclarations.length > 0
+        const remainingOutputBudget = Math.max(80, chatMaxTokens - (totalUsage.outputTokens || 0))
+        const res = await generateWithGemini({
+          model: activeTurnModel,
+          contents: loopContents,
+          systemInstruction: staticSystemInstruction,
+          ...(hasTools ? { tools: [{ functionDeclarations: enrichedDeclarations }] } : {}),
+          generationConfig: {
+            maxOutputTokens: Math.min(remainingOutputBudget, hasTools ? chatMaxTokens : Math.min(chatMaxTokens, 350)),
+            temperature: 0.1,
+          },
+        })
+        totalUsage = mergeUsageStats(totalUsage, extractUsageStats(res))
+
+        candidate = res.candidates?.[0]?.content
+        candidateParts = candidate?.parts || []
+        funcCallParts = candidateParts.filter((p) => Boolean(p && p.functionCall))
+        textPart = candidateParts.find((p) => Boolean(p && p.text))
+
+        const allServerReads =
+          funcCallParts.length > 0 &&
+          funcCallParts.every((p) => SERVER_READ_TOOLS.has(p.functionCall?.name))
+
+        if (allServerReads && turnIdx < MAX_REACT_TURNS - 1) {
+          loopContents.push({ role: 'model', parts: candidateParts })
+          const toolResponses = await Promise.all(
+            funcCallParts.map(async (p) => {
+              const fc = p.functionCall
+              const activeDir =
+                fc.name === 'search_entities'
+                  ? (fullReconcileDirectory.length > 0 ? fullReconcileDirectory : await getKnownCustomerDirectory())
+                  : fullReconcileDirectory
+              const output = await executeServerReadTool(fc.name, fc.args || {}, {
+                db,
+                staffDirectory: resolvedStaffList,
+                knownAccounts: resolvedAccountsList,
+                clientDirectory: activeDir,
+                istToday,
+              })
+              if (output?.ambiguous && fallbackModelName && activeTurnModel !== fallbackModelName) {
+                activeTurnModel = fallbackModelName
+              }
+              return {
+                functionResponse: {
+                  ...(fc.id ? { id: fc.id } : {}),
+                  name: fc.name,
+                  response: { output },
+                },
+              }
+            }),
+          )
+          loopContents.push({ role: 'user', parts: toolResponses })
+          continue
+        }
+        break
+      }
+
+      if (funcCallParts.length > 0 && funcCallParts.every((p) => SERVER_READ_TOOLS.has(p.functionCall?.name))) {
+        const fc = funcCallParts[0].functionCall
+        const activeFinalDir =
+          fc.name === 'search_entities'
+            ? (fullReconcileDirectory.length > 0 ? fullReconcileDirectory : await getKnownCustomerDirectory())
+            : fullReconcileDirectory
+        const output = await executeServerReadTool(fc.name, fc.args || {}, {
+          db,
+          staffDirectory: resolvedStaffList,
+          knownAccounts: resolvedAccountsList,
+          clientDirectory: activeFinalDir,
+          istToday,
+        })
+        const summary = output?.summary || {}
+        const records = Array.isArray(output?.records) ? output.records.slice(0, 12) : []
+        const matches = Array.isArray(output?.matches) ? output.matches.slice(0, 10) : []
+        const metrics = []
+        if (summary.totalBoxes !== undefined) metrics.push({ label: 'Total Boxes', value: String(summary.totalBoxes), tone: 'info' })
+        if (summary.totalAmount !== undefined) metrics.push({ label: 'Total Amount', value: `₹${Number(summary.totalAmount || 0).toLocaleString('en-IN')}`, tone: 'positive' })
+        if (summary.netDelta !== undefined) metrics.push({ label: 'Net Delta', value: `₹${Number(summary.netDelta || 0).toLocaleString('en-IN')}`, tone: 'info' })
+        if (summary.count !== undefined && metrics.length < 4) metrics.push({ label: 'Records', value: String(summary.count), tone: 'neutral' })
+        const rows = records.length > 0
+          ? records.map((r) => ({
+              date: String(r.deliveryDate || r.date || '').slice(0, 10),
+              badge: String(r.status || r.type || r.category || '').slice(0, 18),
+              title: String(r.clientName || r.narration || r.category || r.note || r.id || 'Record').slice(0, 60),
+              subtitle: r.totalBoxes ? `${r.totalBoxes} boxes` : String(r.note || r.accountId || '').slice(0, 50),
+              amount: r.amount !== undefined ? `₹${Math.abs(Number(r.amount || 0)).toLocaleString('en-IN')}` : '',
+              tone: Number(r.amount || 0) < 0 ? 'positive' : 'neutral',
+            }))
+          : matches.map((m) => ({
+              badge: m.entityType || 'Match',
+              title: String(m.displayName || m.name || m.id || 'Match'),
+              subtitle: m.mobile || '',
+              amount: m.outstanding !== undefined ? `₹${Number(m.outstanding || 0).toLocaleString('en-IN')}` : '',
+              tone: Number(m.outstanding || 0) > 0 ? 'negative' : 'positive',
+            }))
+        const routeModeTag = route?.domain ? 'scoped_domain' : 'full_agent'
+        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL' }
+        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL')
+        return {
+          type: 'records_view',
+          modelUsed: activeTurnModel,
+          text: '',
+          data: {
+            title: fc.name === 'search_entities' ? `Matches (${matches.length})` : `${fc.args?.collection || 'Records'} (${summary.count ?? rows.length})`,
+            subtitle: route?.entity || fc.args?.status || '',
+            metrics,
+            rows,
+          },
+          followUps: sanitizeFollowUps(records.length === 0 ? ['Check pending dues', "Today's orders"] : []),
+          tokenUsage: finalUsage,
+        }
+      }
 
       if (funcCallParts.length > 0) {
+        const resolveToolResult = () => {
         // 1. Direct compound action tool call: create_client_and_order
         const directCompound = funcCallParts.find((p) => p.functionCall?.name === 'create_client_and_order')
         if (directCompound && directCompound.functionCall) {
@@ -3549,6 +5000,23 @@ RUNTIME CONTEXT:
           const rawClient = cArgs.client || {}
           const rawOrder = cArgs.order || {}
           const clientData = ensureEnglishClient(rawClient)
+          const extractedMap = extractMapLinkFromText(
+            [
+              rawClient.mapLink,
+              rawClient.location,
+              rawClient.address,
+              rawOrder.mapLink,
+              rawOrder.location,
+              rawOrder.address,
+              rawText,
+            ]
+              .filter(Boolean)
+              .join(' '),
+          )
+          const resolvedMapLink = rawOrder.mapLink || clientData.mapLink || extractedMap || ''
+          if (resolvedMapLink && !clientData.mapLink) {
+            clientData.mapLink = resolvedMapLink
+          }
           const orderRate = Number(rawOrder.rate) || Number(clientData.rate) || 130
           const orderQty = Number(rawOrder.qty) || 1
           const orderSku = rawOrder.sku && String(rawOrder.sku).trim() ? String(rawOrder.sku).trim() : 'Anjani 200ml'
@@ -3569,7 +5037,8 @@ RUNTIME CONTEXT:
                 deliveryTime: normalizeDeliveryTimeHelper(rawOrder.deliveryTime || rawOrder.time || '11 AM'),
                 location: rawOrder.location || rawOrder.address || clientData.address || '',
                 address: rawOrder.address || clientData.address || '',
-                mapLink: rawOrder.mapLink || '',
+                deliveryContactPerson: rawOrder.deliveryContactPerson || clientData.contactPerson || '',
+                mapLink: resolvedMapLink,
                 notes: rawOrder.notes || '',
               },
               payment: null,
@@ -3584,6 +5053,23 @@ RUNTIME CONTEXT:
           const clientArgs = clientCall.functionCall?.args || {}
           const orderArgs = orderCall.functionCall?.args || {}
           const clientData = ensureEnglishClient(clientArgs)
+          const extractedMap = extractMapLinkFromText(
+            [
+              clientArgs.mapLink,
+              clientArgs.location,
+              clientArgs.address,
+              orderArgs.mapLink,
+              orderArgs.location,
+              orderArgs.address,
+              rawText,
+            ]
+              .filter(Boolean)
+              .join(' '),
+          )
+          const resolvedMapLink = orderArgs.mapLink || clientData.mapLink || extractedMap || ''
+          if (resolvedMapLink && !clientData.mapLink) {
+            clientData.mapLink = resolvedMapLink
+          }
           const firstItem = Array.isArray(orderArgs.items) && orderArgs.items.length > 0 ? orderArgs.items[0] : null
           const orderRate = Number(firstItem?.rate) || Number(clientData.rate) || 130
           const orderQty = Number(orderArgs.qty) || Number(firstItem?.qty) || 1
@@ -3604,7 +5090,9 @@ RUNTIME CONTEXT:
                 deliveryDate: normalizeDateStringHelper(orderArgs.deliveryDate || orderArgs.date) || orderArgs.deliveryDate || orderArgs.date || istToday,
                 deliveryTime: normalizeDeliveryTimeHelper(orderArgs.time || orderArgs.deliveryTime || '11 AM'),
                 location: orderArgs.location || clientData.address || '',
-                address: orderArgs.location || clientData.address || '',
+                address: orderArgs.address || orderArgs.location || clientData.address || '',
+                deliveryContactPerson: orderArgs.deliveryContactPerson || clientData.contactPerson || '',
+                mapLink: resolvedMapLink,
                 notes: '',
               },
               payment: null,
@@ -3621,17 +5109,42 @@ RUNTIME CONTEXT:
         if (returnType === 'query_accounts') returnType = 'accounts_query'
         if (returnType === 'query_stock') returnType = 'stock_query'
         if (returnType === 'query_dues') returnType = 'dues_query'
+        if (returnType === 'query_transactions') returnType = 'transactions_query'
+        if (returnType === 'present_records_view') returnType = 'records_view'
         if (returnType === 'query_tasks') returnType = 'tasks_query'
         if (returnType === 'query_orders') returnType = 'orders_query'
+        if (returnType === 'query_clients') returnType = 'clients_list'
+        if (returnType === 'record_vendor_bill') returnType = 'vendor_bill'
 
         const args = fc.args || {}
+        const pickEntityArg = (primaryKeys = [], fallbackVal = '') => {
+          for (const k of primaryKeys) {
+            const v = args[k]
+            if (typeof v === 'string' && v.trim()) return v.trim()
+          }
+          return typeof fallbackVal === 'string' ? fallbackVal.trim() : ''
+        }
 
-        // Populate items array if not present on order_create
+        // Populate items array and preserve mapLink if present on order_create
         if (returnType === 'order_create') {
+          if (!args.clientName) {
+            const resolvedOrderClient = pickEntityArg(['clientName', 'payerName', 'name', 'customerName'], route?.entity)
+            if (resolvedOrderClient) args.clientName = resolvedOrderClient
+          }
           if (!args.items || !Array.isArray(args.items) || args.items.length === 0) {
             const qty = Number(args.qty) || 0
             if (qty > 0) {
-              args.items = [{ sku: 'Anjani 200ml', qty: qty, rate: 130 }]
+              args.items = [{
+                sku: args.sku && String(args.sku).trim() ? String(args.sku).trim() : 'Anjani 200ml',
+                qty,
+                ...(Number(args.rate) > 0 ? { rate: Number(args.rate) } : {}),
+              }]
+            }
+          }
+          if (!args.mapLink) {
+            const extractedMap = extractMapLinkFromText([args.location, args.address, rawText].filter(Boolean).join(' '))
+            if (extractedMap) {
+              args.mapLink = extractedMap
             }
           }
         }
@@ -3641,12 +5154,38 @@ RUNTIME CONTEXT:
           if (!args.targetDate) {
             args.targetDate = istToday
           }
+          args.sequential = Boolean(args.sequential)
         }
 
-        // Strict date isolation and normalization for orders_query
+        // Strict date isolation and range/status normalization for orders_query
         if (returnType === 'orders_query') {
           const rawQ = String(rawText || '').toLowerCase()
-          if (args.dateFilter === 'tomorrow' || (!args.targetDate && !args.dateFilter && /tomorrow|kale|kal\b/i.test(rawQ))) {
+          const pastDaysMatch = rawQ.match(/\b(?:past|last)\s+(\d+)\s*days?\b/i)
+          const parsedDays = Number(args.days) || (pastDaysMatch ? Number(pastDaysMatch[1]) : 0)
+
+          if (parsedDays > 0) {
+            args.days = parsedDays
+            args.dateFilter = 'range'
+            if (!args.startDate) {
+              const startD = new Date(Date.parse(`${istToday}T00:00:00Z`) - (parsedDays - 1) * 86400000)
+              args.startDate = startD.toISOString().slice(0, 10)
+            }
+            if (!args.endDate) args.endDate = istToday
+          } else if (args.startDate) {
+            args.dateFilter = 'range'
+            if (!args.endDate) args.endDate = istToday
+          } else if (/\b(?:last|previous)\s+month\b/i.test(rawQ)) {
+            const [yr, mo] = istToday.split('-').map(Number)
+            const prevStart = new Date(Date.UTC(yr, mo - 2, 1))
+            const prevEnd = new Date(Date.UTC(yr, mo - 1, 0))
+            args.dateFilter = 'range'
+            args.startDate = prevStart.toISOString().slice(0, 10)
+            args.endDate = prevEnd.toISOString().slice(0, 10)
+          } else if (/\b(?:this|current)\s+month\b/i.test(rawQ)) {
+            args.dateFilter = 'range'
+            args.startDate = `${istToday.slice(0, 7)}-01`
+            args.endDate = istToday
+          } else if (args.dateFilter === 'tomorrow' || (!args.targetDate && !args.dateFilter && /tomorrow|kale|kal\b/i.test(rawQ))) {
             args.dateFilter = 'tomorrow'
             args.targetDate = istTomorrow
           } else if (args.dateFilter === 'today' || (!args.targetDate && !args.dateFilter && /today|aaje|aaj\b/i.test(rawQ))) {
@@ -3657,21 +5196,43 @@ RUNTIME CONTEXT:
           } else if (args.targetDate === istToday) {
             args.dateFilter = 'today'
           }
+
+          if (!args.status && /\bdelivered\b|\bcompleted\b/i.test(rawQ) && !/\bpending\b|\bopen\b|\bremaining\b|\bun\s*-?\s*delivered\b/i.test(rawQ)) {
+            args.status = 'completed'
+          }
         }
 
         if (returnType === 'create_client') {
+          const clientPayload = {
+            ...args,
+            name: pickEntityArg(['name', 'clientName', 'displayName'], route?.entity),
+          }
+          if (!clientPayload.mapLink) {
+            const extractedMap = extractMapLinkFromText([clientPayload.location, clientPayload.address, rawText].filter(Boolean).join(' '))
+            if (extractedMap) clientPayload.mapLink = extractedMap
+          }
           return {
             type: 'create_client',
             modelUsed: modelName,
             text: textPart?.text || '',
-            data: ensureEnglishClient(args),
+            data: ensureEnglishClient(clientPayload),
           }
         }
 
         if (returnType === 'receive_payment') {
-          const cleanPayment = { ...args }
-          if (isMerchantName(cleanPayment.payerName)) {
-            cleanPayment.payerName = ''
+          const resolvedPayer = pickEntityArg(['payerName', 'clientName', 'customerName', 'name'], route?.entity)
+          const cleanPayment = {
+            ...args,
+            payerName: isMerchantName(resolvedPayer) ? '' : resolvedPayer,
+          }
+          const resolvedAcc = resolveDynamicPaymentAccountId(
+            cleanPayment.accountId || cleanPayment.receivedBy,
+            `${rawText} ${cleanPayment.notes || ''}`,
+            resolvedStaffList,
+            cleanPayment.paymentMode,
+          )
+          if (resolvedAcc) {
+            cleanPayment.accountId = resolvedAcc
           }
           return {
             type: 'receive_payment',
@@ -3687,40 +5248,68 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || (args.rate ? `💰 Updated price to ₹${args.rate}` : ''),
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'payerName', 'name', 'customerName'], route?.entity),
               rate: Number(args.rate) || 0,
               sku: args.sku || 'Anjani 200ml',
             },
           }
         }
 
+        if (returnType === 'clients_list') {
+          return {
+            type: 'clients_list',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              searchTerm: args.searchTerm || '',
+              status: args.status || 'active',
+              ...(args.isRegular !== undefined ? { isRegular: Boolean(args.isRegular) } : {}),
+              ...(args.isDefaulter !== undefined ? { isDefaulter: Boolean(args.isDefaulter) } : {}),
+            },
+          }
+        }
+
         if (returnType === 'edit_client') {
+          const isExplicitStatusTarget = args.fieldToUpdate === 'active' || args.fieldToUpdate === 'inactive'
+          const safeActive = isExplicitStatusTarget ? args.active : undefined
+          let safeUpdates = args.updates && typeof args.updates === 'object' ? { ...args.updates } : null
+          if (safeUpdates && args.fieldToUpdate && !isExplicitStatusTarget) {
+            delete safeUpdates.active
+          }
           return {
             type: 'edit_client',
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'name', 'payerName', 'customerName'], route?.entity),
               fieldToUpdate: args.fieldToUpdate || '',
               newValue: args.newValue || '',
-              active: args.active,
-              updates: args.updates || null,
+              active: safeActive,
+              updates: safeUpdates,
             },
           }
         }
 
         if (returnType === 'edit_payment') {
           const effNewAmount = Number(args.newAmount) || Number(args.amount) || 0
+          const resolvedEditAcc = resolveDynamicPaymentAccountId(
+            args.accountId || args.receivedBy,
+            `${rawText} ${args.changes || ''}`,
+            resolvedStaffList,
+            args.paymentMode,
+          )
           return {
             type: 'edit_payment',
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'payerName', 'name', 'customerName'], route?.entity),
               amount: effNewAmount,
               newAmount: effNewAmount,
               oldAmount: Number(args.oldAmount) || 0,
               paymentMode: args.paymentMode || '',
+              accountId: resolvedEditAcc || args.accountId || '',
+              receivedBy: args.receivedBy || '',
               paymentId: args.paymentId || '',
               changes: args.changes || rawText || '',
             },
@@ -3733,7 +5322,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'payerName', 'name', 'customerName'], route?.entity),
               amount: Number(args.amount) || 0,
               paymentId: args.paymentId || '',
               reason: args.reason || '',
@@ -3754,6 +5343,11 @@ RUNTIME CONTEXT:
               accountId,
               paymentMode: args.paymentMode || (accountId === 'bank' ? 'online' : 'cash'),
               date: args.date || istToday,
+              isRecurring: Boolean(args.isRecurring),
+              frequency: args.frequency || 'monthly',
+              nextOccurrenceDate: args.nextOccurrenceDate || istToday,
+              ...(args.startKm !== undefined ? { startKm: Number(args.startKm) } : {}),
+              ...(args.endKm !== undefined ? { endKm: Number(args.endKm) } : {}),
             },
           }
         }
@@ -3773,6 +5367,7 @@ RUNTIME CONTEXT:
               note: args.note || '',
               date: args.date || '',
               expenseId: args.expenseId || '',
+              isRecurring: Boolean(args.isRecurring),
               changes: args.changes || rawText || '',
             },
           }
@@ -3788,21 +5383,85 @@ RUNTIME CONTEXT:
               category: args.category || '',
               accountId: args.accountId || 'counter',
               expenseId: args.expenseId || '',
+              isRecurring: Boolean(args.isRecurring),
               reason: args.reason || '',
             },
           }
         }
 
+        if (returnType === 'records_view') {
+          return {
+            type: 'records_view',
+            modelUsed: activeTurnModel,
+            text: textPart?.text || '',
+            data: {
+              title: args.title || 'Results',
+              subtitle: args.subtitle || '',
+              clientId: args.clientId || '',
+              clientName: args.clientName || '',
+              clientMobile: args.clientMobile || '',
+              currentDue: args.currentDue !== undefined ? Number(args.currentDue) : undefined,
+              metrics: Array.isArray(args.metrics) ? args.metrics.slice(0, 4) : [],
+              rows: Array.isArray(args.rows) ? args.rows.slice(0, 25) : [],
+              shareText: args.shareText || '',
+            },
+          }
+        }
+
+        if (returnType === 'transactions_query') {
+          const parsedLimit = Math.min(25, Math.max(1, Number(args.limitCount) || 5))
+          return {
+            type: 'transactions_query',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              clientName: args.clientName || '',
+              limitCount: parsedLimit,
+              dateRange: args.dateRange || 'all',
+              startDate: args.startDate || '',
+              endDate: args.endDate || '',
+              txType: args.txType || 'all',
+              channel: args.channel || 'view',
+            },
+          }
+        }
+
+        if (returnType === 'stock_query') {
+          return {
+            type: 'stock_query',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              sku: args.sku || 'all',
+              movementType: args.movementType || '',
+              limit: Number(args.limit) || (args.movementType ? 5 : 0),
+              reconcile: Boolean(args.reconcile),
+              statementMonth: args.statementMonth || '',
+              exportPdf: Boolean(args.exportPdf),
+            },
+          }
+        }
+
         if (returnType === 'query_expenses') {
+          const dateFilter = args.startDate ? 'custom' : (args.dateFilter || 'today')
+          const targetDate =
+            dateFilter === 'custom'
+              ? (args.targetDate || '')
+              : dateFilter === 'today'
+                ? (args.targetDate || istToday)
+                : ''
           return {
             type: 'query_expenses',
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              dateFilter: args.dateFilter || 'today',
-              targetDate: args.targetDate || (args.dateFilter === 'yesterday' ? '' : istToday),
+              dateFilter,
+              targetDate,
+              startDate: args.startDate || '',
+              endDate: args.endDate || (args.startDate ? istToday : ''),
               category: args.category || '',
-              accountId: args.accountId || '',
+              accountId: args.accountId ? String(args.accountId).toLowerCase().trim() : '',
+              viewCategories: Boolean(args.viewCategories),
             },
           }
         }
@@ -3813,7 +5472,10 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              fromAccountId: args.fromAccountId || 'nilesh',
+              action: args.action || 'transfer',
+              accountId: args.accountId || '',
+              targetBalance: args.targetBalance !== undefined ? Number(args.targetBalance) : undefined,
+              fromAccountId: args.fromAccountId || resolvedStaffList[0]?.id || '',
               toAccountId: args.toAccountId || 'counter',
               amount: Number(args.amount) || 0,
               notes: args.notes || '',
@@ -3848,12 +5510,18 @@ RUNTIME CONTEXT:
         }
 
         if (returnType === 'discover_leads') {
+          const catList = Array.isArray(args.categories)
+            ? args.categories.map((c) => String(c || '').trim()).filter(Boolean)
+            : args.categories
+              ? [String(args.categories).trim()].filter(Boolean)
+              : []
           return {
             type: 'discover_leads',
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              corridor: args.corridor || '',
+              corridor: args.corridor || 'Vadodara',
+              categories: catList,
             },
           }
         }
@@ -3891,7 +5559,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              leadName: args.leadName || '',
+              leadName: pickEntityArg(['leadName', 'name', 'clientName'], route?.entity),
               rate: Number(args.rate) || 130,
               mobile: args.mobile || '',
               address: args.address || '',
@@ -3906,7 +5574,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              name: args.name || '',
+              name: pickEntityArg(['name', 'leadName', 'clientName'], route?.entity),
               phone: args.phone || '',
               area: args.area || '',
               businessType: args.businessType || 'Caterer',
@@ -3921,7 +5589,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              name: args.name || '',
+              name: pickEntityArg(['name', 'contactName', 'clientName'], route?.entity),
               phone: args.phone || '',
               relation: args.relation || 'Client',
               celebrationType: args.celebrationType || 'anniversary',
@@ -3938,7 +5606,8 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              contactName: args.contactName || '',
+              action: args.action || 'update',
+              contactName: pickEntityArg(['contactName', 'name', 'clientName'], route?.entity),
               fieldToUpdate: args.fieldToUpdate || 'anniversary',
               newValue: args.newValue || '',
             },
@@ -3952,6 +5621,7 @@ RUNTIME CONTEXT:
             text: textPart?.text || '',
             data: {
               period: args.period || 'today',
+              contactName: pickEntityArg(['contactName', 'name', 'clientName'], route?.entity),
             },
           }
         }
@@ -3962,7 +5632,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              contactName: args.contactName || '',
+              contactName: pickEntityArg(['contactName', 'name', 'clientName'], route?.entity),
               type: args.type || 'birthday',
               customMessage: args.customMessage || '',
             },
@@ -4004,7 +5674,7 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'payerName', 'name', 'customerName'], route?.entity),
               phone: args.phone || '',
               channel: args.channel || 'whatsapp',
             },
@@ -4017,10 +5687,26 @@ RUNTIME CONTEXT:
             modelUsed: modelName,
             text: textPart?.text || '',
             data: {
-              clientName: args.clientName || '',
+              clientName: pickEntityArg(['clientName', 'staffName', 'accountName', 'name', 'payerName'], route?.entity),
+              targetType: args.targetType || 'client',
+              month: args.month || istToday.slice(0, 7),
               phone: args.phone || '',
               dateRange: args.dateRange || 'current-month',
               channel: args.channel || 'whatsapp',
+            },
+          }
+        }
+
+        if (returnType === 'navigate_ui') {
+          return {
+            type: 'navigate_ui',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              target: args.target || 'orders',
+              clientName: pickEntityArg(['clientName', 'name'], route?.entity),
+              accountId: args.accountId || '',
+              settingsSubTab: args.settingsSubTab || '',
             },
           }
         }
@@ -4036,19 +5722,263 @@ RUNTIME CONTEXT:
           }
         }
 
+        if (returnType === 'record_staff_advance') {
+          return {
+            type: 'record_staff_advance',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              staffName: args.staffName || '',
+              amount: Number(args.amount) || 0,
+              sourceAccountId: args.sourceAccountId || '',
+              note: args.note || '',
+              date: args.date || istToday,
+              linkedExpenseId: args.linkedExpenseId || '',
+              reclassifyExpense: Boolean(args.reclassifyExpense),
+            },
+          }
+        }
+
+        if (returnType === 'edit_staff_advance') {
+          return {
+            type: 'edit_staff_advance',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              staffName: args.staffName || '',
+              transactionId: args.transactionId || '',
+              oldAmount: Number(args.oldAmount) || 0,
+              amount: args.amount !== undefined ? Number(args.amount) : undefined,
+              sourceAccountId: args.sourceAccountId || '',
+              date: args.date || '',
+              note: args.note !== undefined ? args.note : undefined,
+            },
+          }
+        }
+
+        if (returnType === 'cancel_staff_advance') {
+          return {
+            type: 'cancel_staff_advance',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              staffName: args.staffName || '',
+              amount: Number(args.amount) || 0,
+              transactionId: args.transactionId || '',
+              reason: args.reason || '',
+            },
+          }
+        }
+
+        if (returnType === 'settle_staff_salary') {
+          return {
+            type: 'settle_staff_salary',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              action: args.action || 'settle',
+              staffName: args.staffName || '',
+              month: args.month || istToday.slice(0, 7),
+              settlementId: args.settlementId || '',
+              restoreAmount: Number(args.restoreAmount) || 0,
+              baseSalary: args.baseSalary !== undefined ? Number(args.baseSalary) : undefined,
+              incentives: args.incentives !== undefined ? Number(args.incentives) : undefined,
+              overtime: args.overtime !== undefined ? Number(args.overtime) : undefined,
+              advancesDeducted: args.advancesDeducted !== undefined ? Number(args.advancesDeducted) : undefined,
+              otherDeductions: args.otherDeductions !== undefined ? Number(args.otherDeductions) : undefined,
+              sourceAccountId: args.sourceAccountId || '',
+              note: args.note !== undefined ? args.note : undefined,
+              confirmSettlement: Boolean(args.confirmSettlement),
+            },
+          }
+        }
+
+        if (returnType === 'update_staff_task') {
+          return {
+            type: 'update_staff_task',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              action: args.action || 'stage',
+              staffName: args.staffName || '',
+              taskText: args.taskText || '',
+              taskId: args.taskId || '',
+              stage: args.stage || 'complete',
+              newText: args.newText || '',
+              newDueDate: args.newDueDate || '',
+              assignedTo: args.assignedTo || '',
+            },
+          }
+        }
+
+        if (returnType === 'manage_staff') {
+          return {
+            type: 'manage_staff',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              action: args.action || 'list',
+              staffName: args.staffName || '',
+              mobile: args.mobile || '',
+              role: args.role || '',
+              baseSalary: args.baseSalary !== undefined ? Number(args.baseSalary) || 0 : undefined,
+              active: args.active !== undefined ? Boolean(args.active) : undefined,
+            },
+          }
+        }
+
+        if (returnType === 'edit_transfer') {
+          return {
+            type: 'edit_transfer',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              transferId: args.transferId || '',
+              amount: Number(args.amount) || 0,
+              oldAmount: Number(args.oldAmount) || 0,
+              fromAccountId: args.fromAccountId || '',
+              toAccountId: args.toAccountId || '',
+              notes: args.notes || '',
+              date: args.date || '',
+            },
+          }
+        }
+
+        if (returnType === 'cancel_stock_entry') {
+          return {
+            type: 'cancel_stock_entry',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              entryId: args.entryId || '',
+              sku: args.sku || '',
+              qty: Number(args.qty) || 0,
+              reason: args.reason || '',
+            },
+          }
+        }
+
+        if (returnType === 'manage_ai_memory') {
+          return {
+            type: 'manage_ai_memory',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              action: args.action || 'list',
+              rule: args.rule || '',
+              category: args.category || 'general_rule',
+              memoryId: args.memoryId || '',
+            },
+          }
+        }
+
+        if (returnType === 'update_lead') {
+          return {
+            type: 'update_lead',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              action: args.action || 'update',
+              leadName: pickEntityArg(['leadName', 'name', 'clientName'], route?.entity),
+              status: args.status || '',
+              phone: args.phone || '',
+              area: args.area || '',
+              notes: args.notes || '',
+              customMessage: args.customMessage || '',
+            },
+          }
+        }
+
+        if (returnType === 'vendor_bill') {
+          return {
+            type: 'vendor_bill',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              vendorName: pickEntityArg(['vendorName', 'supplierName', 'name'], route?.entity),
+              billNumber: args.billNumber || 'N/A',
+              billDate: args.billDate || istToday,
+              items: Array.isArray(args.items) ? args.items : [],
+              totalAmount: Number(args.totalAmount) || 0,
+              notes: args.notes || '',
+            },
+          }
+        }
+
+        if (returnType === 'edit_order' || returnType === 'order_edit') {
+          const updatesObj = args.updates && typeof args.updates === 'object' ? { ...args.updates } : {}
+          const extractedMap = extractMapLinkFromText(
+            [updatesObj.mapLink, updatesObj.location, updatesObj.address, args.newValue, args.changes, rawText]
+              .filter(Boolean)
+              .join(' '),
+          )
+          if (extractedMap && !updatesObj.mapLink) {
+            updatesObj.mapLink = extractedMap
+          }
+          return {
+            type: returnType,
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              ...args,
+              clientName: pickEntityArg(['clientName', 'name', 'customerName'], route?.entity),
+              updates: updatesObj,
+            },
+          }
+        }
+
+        if (returnType === 'submit_ai_feedback') {
+          return {
+            type: 'submit_ai_feedback',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              actionType: args.actionType || (args.message ? 'log_feedback' : 'open_form'),
+              message: args.message || '',
+              category: args.category || 'general',
+              rating: args.rating || 'positive',
+            },
+          }
+        }
+
         return {
           type: returnType,
           modelUsed: modelName,
           text: textPart?.text || '',
           data: args,
         }
+        }
+        const toolResult = resolveToolResult()
+        const primaryArgs = funcCallParts[0]?.functionCall?.args || {}
+        const fallbackArgFollowUps = funcCallParts.find((p) => Array.isArray(p.functionCall?.args?.followUps))?.functionCall?.args?.followUps
+        const rawToolFollowUps = Array.isArray(primaryArgs.followUps) ? primaryArgs.followUps : (fallbackArgFollowUps || [])
+        const parsedTextMeta = extractTextAndFollowUps(toolResult?.text || '')
+        const followUps = sanitizeFollowUps(rawToolFollowUps.length > 0 ? rawToolFollowUps : parsedTextMeta.followUps)
+        if (toolResult && toolResult.data && typeof toolResult.data === 'object' && 'followUps' in toolResult.data) {
+          const { followUps: _dropFollowUps, ...cleanData } = toolResult.data
+          toolResult.data = cleanData
+        }
+        const routeModeTag = route?.domain ? 'scoped_domain' : 'full_agent'
+        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL' }
+        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL')
+        return {
+          ...toolResult,
+          text: parsedTextMeta.text,
+          followUps,
+          tokenUsage: finalUsage,
+        }
       } else {
-        const plainText = textPart?.text || ''
+        const parsedChatMeta = extractTextAndFollowUps(textPart?.text || '')
+        const routeModeTag = route?.domain === 'CHAT' ? 'micro_chat' : (route?.domain ? 'scoped_domain' : 'full_agent')
+        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'CHAT' }
+        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'CHAT')
         return {
           type: 'chat_reply',
-          modelUsed: modelName,
-          text: plainText,
+          modelUsed: activeTurnModel,
+          text: parsedChatMeta.text,
+          followUps: parsedChatMeta.followUps,
           data: {},
+          tokenUsage: finalUsage,
         }
       }
     }
@@ -4150,7 +6080,10 @@ exports.hourlyDeliveryReminders = onSchedule(
         if (ordersToRemind.length === 1) {
           const data = ordersToRemind[0]
           const deliveryTime = data.time || data.deliveryTime
-          summaryMessage = `Upcoming Delivery: Order for ${data.clientName || data.name || 'Customer'} is scheduled for ${deliveryTime} today. Qty: ${data.qty || data.quantity}`
+          const contactSuffix = data.deliveryContactPerson
+            ? ` (Contact: ${sanitizeSmsField(data.deliveryContactPerson)})`
+            : ''
+          summaryMessage = `Upcoming Delivery: Order for ${data.clientName || data.name || 'Customer'}${contactSuffix} is scheduled for ${deliveryTime} today. Qty: ${data.qty || data.quantity}`
         } else {
           summaryMessage = `Upcoming Deliveries: You have ${ordersToRemind.length} orders due soon. Check the app for details.`
         }
@@ -4191,8 +6124,8 @@ The message should feel personal and warm, not robotic or automated.
 Output only the plain SMS text, no quotes or formatting.`
 
   try {
-    const resp = await generativeModel.generateContent(prompt)
-    const text = resp.response.candidates[0].content.parts[0].text.trim()
+    const resp = await generateWithGemini({ contents: prompt })
+    const text = (resp.candidates?.[0]?.content?.parts?.[0]?.text || resp.text || '').trim()
     return text
   } catch (error) {
     logger.error('Error generating defaulter SMS AI template:', error)
@@ -4216,8 +6149,8 @@ async function generateWeeklySmsTemplate() {
   Avoid complex formatting. Just the plain text of the SMS template.`;
 
   try {
-    const resp = await generativeModel.generateContent(prompt);
-    const text = resp.response.candidates[0].content.parts[0].text.trim();
+    const resp = await generateWithGemini({ contents: prompt });
+    const text = (resp.candidates?.[0]?.content?.parts?.[0]?.text || resp.text || '').trim();
     return text;
   } catch (error) {
     logger.error("Error generating weekly AI template:", error);
@@ -4311,7 +6244,10 @@ exports.sendOrderDeliveredSmsToClient = onDocumentWritten('orders/{docId}', asyn
 
     // Construct the template
     // "Thank You [Client Name] your order with Anjani water is delivered, Stay hydrated."
-    const message = `Thank You ${clientName} your order with Anjani water is delivered, Stay hydrated.`
+    const rawContactPerson = resolved.deliveryContactPerson ? sanitizeSmsField(resolved.deliveryContactPerson) : ''
+    const contactSuffix =
+      rawContactPerson && rawContactPerson !== 'N/A' ? ` (Delivery Contact: ${rawContactPerson})` : ''
+    const message = `Thank You ${clientName} your order with Anjani water is delivered${contactSuffix}, Stay hydrated.`
     
     const cleanMobile = normalizeIndianPhone(clientMobile)
     const packet = `${cleanMobile}@@@${message}`
@@ -4335,6 +6271,24 @@ exports.sendOrderDeliveredSmsToClient = onDocumentWritten('orders/{docId}', asyn
 
 
 // --- UNIFIED HOURLY SMS SCHEDULER SYSTEM ---
+
+async function recordSchedulerRun(db, configDocId, { sentCount = 0, status = 'sent', extra = {} } = {}) {
+  try {
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+    await db.collection('config').doc(configDocId).set(
+      {
+        lastRunAt: admin.firestore.FieldValue.serverTimestamp(),
+        lastRunDate: todayStr,
+        lastRunSentCount: Number(sentCount) || 0,
+        lastRunStatus: status,
+        ...extra,
+      },
+      { merge: true },
+    )
+  } catch (err) {
+    logger.warn(`Failed to record scheduler run for config/${configDocId}:`, err.message)
+  }
+}
 
 /**
  * Helper to process Regular Client SMS Reminders
@@ -4372,6 +6326,7 @@ async function processRegularClientReminders(db, currentHour, currentDayOfWeek) 
     
     if (regularSnap.empty) {
       logger.info("No regular customers found for reminder. Skipping.");
+      await recordSchedulerRun(db, 'regularReminder', { sentCount: 0, status: 'no_recipients' });
       return;
     }
 
@@ -4379,6 +6334,7 @@ async function processRegularClientReminders(db, currentHour, currentDayOfWeek) 
     const weeklyTemplate = await generateWeeklySmsTemplate();
     logger.info("Weekly AI template generated:", weeklyTemplate);
 
+    let regSentCount = 0;
     const promises = regularSnap.docs.map(async (doc) => {
       const customer = doc.data();
       const mobile = customer.mobile;
@@ -4394,6 +6350,7 @@ async function processRegularClientReminders(db, currentHour, currentDayOfWeek) 
           phone: mobile,
           message,
         });
+        regSentCount++;
         logger.info(`Weekly AI reminder sent to regular client: ${name} (${normalizeIndianPhone(mobile)})`);
       } catch (e) {
         logger.error(`Error calling AI webhook for regular client ${normalizeIndianPhone(mobile)}:`, { error: e.message });
@@ -4401,6 +6358,7 @@ async function processRegularClientReminders(db, currentHour, currentDayOfWeek) 
     });
 
     await Promise.all(promises);
+    await recordSchedulerRun(db, 'regularReminder', { sentCount: regSentCount, status: regSentCount > 0 ? 'sent' : 'failed' });
     logger.info("Finished processing weekly AI reminders for regular clients.");
   } catch (error) {
     logger.error("Error processing weekly regular client AI reminders:", error);
@@ -4497,6 +6455,10 @@ async function processDefaulterPaymentReminders(db, currentHour, currentDayOfWee
     });
 
     await Promise.all(promises);
+    await recordSchedulerRun(db, 'defaulterReminder', {
+      sentCount,
+      status: sentCount > 0 ? 'sent' : (failCount > 0 ? 'failed' : 'skipped'),
+    });
     logger.info(`Finished processing defaulter payment reminders. Sent: ${sentCount}, Failed: ${failCount}, Skipped: ${skippedCount}`);
 
     // Alert: Send SMS summary to staff/admin mobile
@@ -4646,6 +6608,10 @@ async function processStaffTasksBackgroundFollowUp(db, currentHour) {
       }
     }
 
+    await recordSchedulerRun(db, 'staffTasksFollowUp', {
+      sentCount: followedUpCount,
+      status: followedUpCount > 0 ? 'sent' : 'no_due_tasks',
+    });
     logger.info(`Staff Tasks Follow-Up completed: Sent ${followedUpCount} follow-up(s).`);
   } catch (error) {
     logger.error("Error in processStaffTasksBackgroundFollowUp:", error);
@@ -4945,8 +6911,10 @@ async function processDailyStockReportToNilesh(db, currentHour, currentDayOfWeek
         phone: STAFF_MOBILE,
         message,
       });
+      await recordSchedulerRun(db, 'stockReminder', { sentCount: 1, status: 'sent' });
       logger.info(`Stock Summary: Stock report SMS successfully sent to Nilesh for ${indiaDateStr}.`);
     } catch (err) {
+      await recordSchedulerRun(db, 'stockReminder', { sentCount: 0, status: 'failed' });
       logger.error(`Stock Summary: Failed to send stock report webhook: ${err.message}`);
     }
   } catch (error) {
@@ -5033,8 +7001,10 @@ async function processDefaulterAlertToStaff(db, currentHour, currentDayOfWeek) {
         phone: STAFF_MOBILE,
         message,
       });
+      await recordSchedulerRun(db, 'defaulterStaffAlert', { sentCount: defaultersList.length, status: 'sent' });
       logger.info("Defaulter Staff Alert: Message successfully sent to Nilesh.");
     } catch (err) {
+      await recordSchedulerRun(db, 'defaulterStaffAlert', { sentCount: 0, status: 'failed' });
       logger.error(`Defaulter Staff Alert: Failed to send SMS to Nilesh: ${err.message}`);
     }
   } catch (error) {
@@ -5097,6 +7067,7 @@ async function processDailyGreetings(db, currentHour) {
       return;
     }
 
+    let greetingsSentCount = 0;
     const promises = snapshot.docs.map(async (docSnap) => {
       const data = docSnap.data();
       const name = data.name || 'Friend';
@@ -5124,6 +7095,7 @@ async function processDailyGreetings(db, currentHour) {
             message,
           });
           updates.lastSentBirthdayYear = currentYear;
+          greetingsSentCount++;
         } catch (err) {
           logger.error(`Daily Greetings: Failed to send birthday greeting to ${name}: ${err.message}`);
         }
@@ -5140,6 +7112,7 @@ async function processDailyGreetings(db, currentHour) {
             message,
           });
           updates.lastSentAnniversaryYear = currentYear;
+          greetingsSentCount++;
         } catch (err) {
           logger.error(`Daily Greetings: Failed to send anniversary greeting to ${name}: ${err.message}`);
         }
@@ -5152,6 +7125,10 @@ async function processDailyGreetings(db, currentHour) {
     });
 
     await Promise.all(promises);
+    await recordSchedulerRun(db, 'greetingsConfig', {
+      sentCount: greetingsSentCount,
+      status: greetingsSentCount > 0 ? 'sent' : 'no_celebrations_today',
+    });
     logger.info("Daily Greetings processing completed.");
   } catch (error) {
     logger.error("Error processing daily greetings:", error);
@@ -5357,17 +7334,18 @@ async function processDynamicLeadDiscovery(
       mode: 'auto',
       baileyTargeting: true,
       corridors: [
+        'Alkapuri & Race Course',
+        'Gotri & Sevasi',
+        'Manjalpur & Makarpura',
+        'Sama & Karelibaug',
         'Ajwa Road',
         'Waghodia Road',
-        'Kapurai',
-        'Parivar Char Rasta',
-        'Mahavir Char Rasta',
       ],
       categories: [
+        'Caterers & Wedding Event Planners',
+        'Banquet Halls & Party Plots',
         'Restaurants & Dining',
         'Snacks & Farsan Outlets',
-        'Cafes & Fast Food',
-        'Dhabas & Food Points',
       ],
     };
 
@@ -5424,55 +7402,95 @@ async function processDynamicLeadDiscovery(
     }
 
     const isBaileyRadar = config.baileyTargeting !== false;
-    const corridors =
+    const isMarriageSeason = [11, 12, 1, 2, 4, 5, 6].includes(currentMonth);
+    const defaultVadodaraCorridors = [
+      'Alkapuri & Race Course',
+      'Gotri & Sevasi',
+      'Manjalpur & Makarpura',
+      'Sama & Karelibaug',
+      'Ajwa Road',
+      'Waghodia Road',
+    ];
+    const requestedCorridor =
+      runtimeConfig && typeof runtimeConfig.corridor === 'string'
+        ? runtimeConfig.corridor.trim()
+        : '';
+    const requestedCorridorLower = requestedCorridor.toLowerCase();
+
+    let corridors =
       Array.isArray(config.corridors) && config.corridors.length > 0
         ? config.corridors
-        : ['Ajwa Road', 'Waghodia Road', 'Kapurai', 'Parivar Char Rasta', 'Mahavir Char Rasta'];
-    const categories =
+        : defaultVadodaraCorridors;
+    if (requestedCorridor && requestedCorridorLower !== 'all' && requestedCorridorLower !== 'vadodara') {
+      corridors = [requestedCorridor];
+    } else if (requestedCorridorLower === 'vadodara') {
+      corridors = defaultVadodaraCorridors;
+    }
+
+    const marriageCategories = [
+      'Caterers & Wedding Event Planners',
+      'Banquet Halls & Party Plots',
+    ];
+    let categories =
       Array.isArray(config.categories) && config.categories.length > 0
         ? config.categories
-        : ['Restaurants & Dining', 'Snacks & Farsan Outlets', 'Cafes & Fast Food', 'Dhabas & Food Points'];
+        : [...marriageCategories, 'Restaurants & Dining', 'Snacks & Farsan Outlets'];
+    if (runtimeConfig && Array.isArray(runtimeConfig.categories) && runtimeConfig.categories.length > 0) {
+      categories = runtimeConfig.categories;
+    } else if (runtimeConfig && typeof runtimeConfig.categories === 'string' && runtimeConfig.categories.trim()) {
+      categories = runtimeConfig.categories
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
+    } else if (isMarriageSeason) {
+      // Prioritize Caterers & Banquet Halls first during marriage season
+      categories = Array.from(new Set([...marriageCategories, ...categories]));
+    }
 
-    const seasonName = isBaileyRadar ? 'Bailey Water Key Corridor Radar' : 'Routine Business Coverage';
+    const seasonName = isMarriageSeason
+      ? 'Marriage Season Caterers & Banquet Halls Radar (Vadodara)'
+      : isBaileyRadar
+        ? 'Bailey & Anjani Key Corridor Radar'
+        : 'Routine Business Coverage';
     const corridorsStr = corridors.join(', ');
     const categoriesStr = categories.join(', ');
 
     logger.info(`Dynamic Lead Discovery: Starting ${seasonName} (Target: ${targetCount} leads in ${corridorsStr})...`);
 
     const prompt = `
-Search Google for real, verified businesses in categories: "${categoriesStr}" located strictly in or around these corridors: ${corridorsStr} in Vadodara, Gujarat, India.
-These outlets are key commercial buyers of Bailey Packaged Drinking Water (250ml, 500ml, 1L, 2L bottles and 20L jars).
+Search Google for real, verified businesses in categories: "${categoriesStr}" located strictly in or around these areas: ${corridorsStr} in Vadodara, Gujarat, India.
+${isMarriageSeason ? 'PRIORITIZE Wedding/Marriage Caterers, Banquet Halls, and Party Plots in Vadodara that book bulk water boxes for events.\n' : ''}These outlets are key commercial buyers of Anjani 200ml event boxes and Bailey Packaged Drinking Water (250ml, 500ml, 1L, 2L bottles and 20L jars).
 Extract their verified 10-digit Indian mobile numbers (do NOT include landline numbers starting with 0265 or +91-265).
 Return ONLY a raw JSON array containing up to ${targetCount} objects with the keys:
-'name': Business or restaurant name,
+'name': Business, caterer, banquet hall, or venue name,
 'mobile': clean 10-digit mobile number as a string,
-'business_type': category (e.g. 'Restaurant', 'Snacks Outlet', 'Dhaba', 'Cafe'),
-'area': specific corridor or junction (must be one of ${corridorsStr}),
-'notes': brief note mentioning suitability for Bailey Water,
+'business_type': category (e.g. 'Caterer', 'Banquet Hall', 'Party Plot', 'Restaurant'),
+'area': specific Vadodara area or corridor (e.g. from ${corridorsStr}),
+'notes': brief note mentioning suitability for marriage/event water supply or Bailey Water,
 'relevance_score': number 1-10.
 Do not include markdown codeblocks like \`\`\`json or backticks. Just the raw JSON array.`;
 
     let aiResponseText = '';
     try {
-      const result = await generativeModel.generateContent({
+      const result = await generateWithGemini({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        tools: [{ googleSearchRetrieval: {} }],
+        tools: [{ googleSearch: {} }],
         generationConfig: {
           maxOutputTokens: 2000,
           temperature: 0.1,
         },
       });
-      aiResponseText = result.response?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      aiResponseText = result.candidates?.[0]?.content?.parts?.[0]?.text || result.text || '';
     } catch (toolErr) {
-      logger.warn('Google Search Retrieval tool failed, falling back to direct generativeModel:', toolErr);
-      const fallbackResult = await generativeModel.generateContent({
+      logger.warn('Google Search tool failed, falling back to direct generateWithGemini:', toolErr);
+      const fallbackResult = await generateWithGemini({
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         generationConfig: {
           maxOutputTokens: 2000,
           temperature: 0.2,
         },
       });
-      aiResponseText = fallbackResult.response?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      aiResponseText = fallbackResult.candidates?.[0]?.content?.parts?.[0]?.text || fallbackResult.text || '';
     }
 
     let leads = [];
@@ -5682,14 +7700,15 @@ You MUST respond ONLY with a valid JSON object (enclosed in \`\`\`json ... \`\`\
 
   let parsed = null
   try {
-    const res = await generativeModel.generateContent({
+    const res = await generateWithGemini({
+      model: 'gemini-2.5-flash',
       contents: [{ role: 'user', parts }],
       generationConfig: {
         maxOutputTokens: 4000,
         temperature: 0.1,
       },
     })
-    const rawText = res.response?.candidates?.[0]?.content?.parts?.[0]?.text || ''
+    const rawText = res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || ''
     let clean = rawText.replace(/^```json\s*|\s*```$/g, '').trim()
     try {
       parsed = JSON.parse(clean)
@@ -5988,5 +8007,38 @@ exports.onFeedbackCorrectionDeployed = onDocumentUpdated('ai_feedbacks/{docId}',
     logger.info(`onFeedbackCorrectionDeployed: Sending post-correction notification for ${event.params.docId}`)
     await sendNotificationToAdmins(pushBody, title, pushBody, 'ai-code-deployed')
   }
+})
+
+/**
+ * Trigger 5: onDocumentWritten('customers/{customerId}')
+ * Keeps `mobiles[]`, `searchTokens[]`, and compressed `system_shards/customers_*` in sync
+ * for 10,000+ client scalability with idempotent loop prevention.
+ */
+exports.onCustomerWritten = onDocumentWritten('customers/{customerId}', async (event) => {
+  const customerId = event.params.customerId
+  const afterSnap = event.data?.after
+  const afterData = afterSnap?.exists ? afterSnap.data() : null
+  const db = admin.firestore()
+
+  if (afterData && afterSnap?.ref) {
+    const idxFields = buildClientSearchIndexFields(afterData)
+    if (
+      !sameStringArray(afterData.mobiles, idxFields.mobiles) ||
+      !sameStringArray(afterData.searchTokens, idxFields.searchTokens)
+    ) {
+      await afterSnap.ref
+        .update({
+          mobiles: idxFields.mobiles,
+          searchTokens: idxFields.searchTokens,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        })
+        .catch(() => {})
+    }
+  }
+
+  await upsertCustomerInShard(db, customerId, afterData)
+  cachedKnownCustomerDirectory = null
+  cachedKnownCustomerNames = null
+  cachedKnownCustomersTime = 0
 })
 

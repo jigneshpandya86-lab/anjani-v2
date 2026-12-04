@@ -2,11 +2,13 @@ import { describe, it, expect } from 'vitest'
 import {
   getPhoneticKey,
   findMatchingClient,
+  findMatchingClients,
   findBestExistingClientMatch,
   similarityRatio,
   levenshteinDistance,
   extractNameTokens,
   computeCandidateCoverage,
+  detectSurnameOnlySubstitution,
 } from '../utils/clientMatchingUtils'
 
 describe('clientMatchingUtils', () => {
@@ -261,6 +263,56 @@ describe('clientMatchingUtils', () => {
       expect(covArnab).toBeGreaterThan(covSanjay)
       expect(covArnab).toBeCloseTo(1.0, 1)
       expect(covSanjay).toBeCloseTo(0.5, 1)
+    })
+
+    it('matches clients dynamically via partial contactPerson and alternateMobile', () => {
+      const sampleClients = [
+        {
+          id: 'cli-101',
+          name: 'Maruti Caterers',
+          displayName: 'NimeshbhaiDave (Maruti Caterers)',
+          contactPerson: 'NimeshbhaiDave',
+          mobile: '7433016805',
+          alternateMobile: '9825109988',
+        },
+      ]
+
+      const byContact = findMatchingClient('Nimeshbhai', sampleClients)
+      expect(byContact?.client?.id).toBe('cli-101')
+
+      const byAltMobile = findMatchingClient('Unknown Header', sampleClients, { mobile: '+91 9825109988' })
+      expect(byAltMobile?.client?.id).toBe('cli-101')
+      expect(byAltMobile?.matchType).toBe('mobile')
+    })
+
+    it('never substitutes a different given name merely because of a shared surname (Jay Patel vs Himanshu Patel)', () => {
+      const patelClients = [
+        { id: 'c-hp', name: 'Himanshu Patel', mobile: '8128726952' },
+        { id: 'c-jb', name: 'Jaybhai', mobile: '8866447401' },
+      ]
+
+      expect(getPhoneticKey('Jay Patel')).not.toBe(getPhoneticKey('Himanshu Patel'))
+      expect(findMatchingClient('Jay Patel', patelClients)).toBeNull()
+
+      expect(
+        detectSurnameOnlySubstitution('Jay patel trinetra party plot 50 Box now', 'Himanshu Patel')
+      ).toBe('Jay Patel')
+      expect(
+        detectSurnameOnlySubstitution('Book 50 boxes for Himanshu Patel', 'Himanshu Patel')
+      ).toBeNull()
+    })
+
+    it('prioritizes official name match over contactPerson-only match and returns all matches via findMatchingClients', () => {
+      const vedantClients = [
+        { id: 'c-palm', name: 'Palm360', displayName: 'Palm360 - Vedant Shah', contactPerson: 'Vedant Shah', mobile: '8511403528' },
+        { id: 'c-vedant', name: 'Vedant Shah', displayName: 'Vedant Shah - Tirth Anand', contactPerson: 'Tirth Anand', mobile: '7878887838' },
+      ]
+
+      const primary = findMatchingClient('Vedant Shah', vedantClients)
+      expect(primary?.client?.id).toBe('c-vedant')
+
+      const all = findMatchingClients('Vedant Shah', vedantClients)
+      expect(all.map((c) => c.id)).toEqual(['c-vedant', 'c-palm'])
     })
   })
 })

@@ -221,6 +221,11 @@ All water products are defined centrally in `src/constants/skus.js`:
    - Explores and lists active B2B prospect leads discovered by AI radar (`query_leads`).
    - Triggers on-demand AI radar scanning (`discover_leads` calling `triggerBaileyLeadDiscovery`) to onboard new verified leads across Vadodara corridors.
 
+9. **AI Feedback Lifecycle & Living URS (`docs/Anjani-AI-URS.md`):**
+   - Whenever Firestore `ai_feedbacks` entries are reviewed and marked `completed`, **smartly update `docs/Anjani-AI-URS.md`** with every AI-related feedback item (add/update rows under the appropriate theme section, update counts, and capture reusable architectural guardrails).
+   - Keep runtime `SKILL.md` (`src/skills/anjani-operations/SKILL.md` & `functions/skills/anjani-operations/SKILL.md`) compact, dynamically grounded, and free of static hard-wiring — never dump feedback history into `SKILL.md`.
+   - Purely UI/ERP-shell feedback items resolved on frontend tabs should be removed from Firestore `ai_feedbacks` after completion rather than polluting `Anjani-AI-URS.md`.
+
 ---
 
 ## Commands & Verification Workflow

@@ -12,9 +12,13 @@ import {
 } from '../utils/pdf'
 
 describe('PDF Utilities & Generators', () => {
-  it('escapes PDF special characters and sanitizes text', () => {
+  it('escapes PDF special characters and sanitizes text without dangling backslashes', () => {
     expect(escapePdfText('Test (Parens) \\ Backslash')).toBe('Test \\(Parens\\) \\\\ Backslash')
     expect(san('Price: ₹150 (inclusive)')).toBe('Price: Rs.150 \\(inclusive\\)')
+    // Slicing right after '(' must truncate BEFORE escaping so no trailing '\' escapes the closing ')'
+    const sliced = san('Balance: Rs.1,000 Dr (DUE)', 22)
+    expect(sliced).toBe('Balance: Rs.1,000 Dr \\(')
+    expect(sliced.endsWith('\\(')).toBe(true)
   })
 
   it('formats numbers into Indian numbering system', () => {
@@ -22,11 +26,29 @@ describe('PDF Utilities & Generators', () => {
     expect(fmt(0)).toBe('0')
   })
 
-  it('resolves timestamps from Firestore objects, strings, numbers, and null', () => {
+  it('resolves timestamps from Firestore objects, ISO/Indian date strings, numbers, and invalid inputs', () => {
     expect(resolveTimestamp(null)).toBeNull()
+    expect(resolveTimestamp('not-a-date')).toBeNull()
     const fromSecs = resolveTimestamp({ seconds: 1700000000 })
     expect(fromSecs).toBeInstanceOf(Date)
     expect(fromSecs?.getTime()).toBe(1700000000000)
+
+    const fromUnderscoreSecs = resolveTimestamp({ _seconds: 1700000000 })
+    expect(fromUnderscoreSecs?.getTime()).toBe(1700000000000)
+
+    const fromIso = resolveTimestamp('2026-12-01')
+    expect(fromIso).toBeInstanceOf(Date)
+    expect(fromIso?.getFullYear()).toBe(2026)
+    expect(fromIso?.getMonth()).toBe(11)
+    expect(fromIso?.getDate()).toBe(1)
+
+    const fromDmyDash = resolveTimestamp('29-11-2026')
+    expect(fromDmyDash?.getFullYear()).toBe(2026)
+    expect(fromDmyDash?.getMonth()).toBe(10)
+    expect(fromDmyDash?.getDate()).toBe(29)
+
+    const fromDmyDot = resolveTimestamp('29.11.2026')
+    expect(fromDmyDot?.getDate()).toBe(29)
 
     const fromDateObj = resolveTimestamp({
       toDate: () => new Date('2026-01-01T00:00:00Z'),
@@ -63,6 +85,56 @@ describe('PDF Utilities & Generators', () => {
       filename: 'custom_ledger.pdf',
     })
     expect(customFile.name).toBe('custom_ledger.pdf')
+  })
+
+  it('renders complete Dr/Cr summary, UPI ID, and raw order rows without truncation in customer statement PDF', async () => {
+    const file = buildLedgerPdf({
+      clientName: 'Maruti Caterers (Main)',
+      clientMobile: '9876543210',
+      dateRangeLabel: 'Current Month (Dec 2026)',
+      txns: [
+        { orderId: 'ORD-101', deliveryDate: '01-12-2026', totalAmount: 1300, qty: 10, sku: 'Anjani 200ml' },
+        { type: 'payment', amount: 500, method: 'upi', date: '2026-12-01', narration: 'GPay' },
+      ],
+      openingBalance: 200,
+      paymentSettings: { upiId: 'annapurnafoods@icici', payeeName: 'Annapurna Foods' },
+    })
+    const pdfText = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsText(file)
+    })
+    expect(pdfText).toContain('Vadodara, Gujarat, India')
+    expect(pdfText).not.toContain('Surat, Gujarat')
+    expect(pdfText).toContain('Order #ORD-101')
+    expect(pdfText).toContain('Paid \\(UPI\\)')
+    expect(pdfText).toContain('-Rs.500')
+    expect(pdfText).toContain('DUE / PAYABLE')
+    expect(pdfText).toContain('annapurnafoods@icici')
+    expect(pdfText).toContain('Authorized Signatory')
+  })
+
+  it('credits negative reversal rows in customer statement PDF so closing balance matches net due', async () => {
+    const file = buildLedgerPdf({
+      clientName: 'Vedant Shah',
+      dateRangeLabel: 'All Time',
+      txns: [
+        { type: 'invoice', amount: 1400, date: '2026-11-23', narration: 'Order #ORD-1' },
+        { type: 'invoice', amount: 1300, date: '2026-11-24', narration: 'Order #ORD-2' },
+        { type: 'reversal', amount: -1300, rawAmount: -1300, date: '2026-11-25', narration: 'Order Deleted (Reversal): ORD-2' },
+      ],
+      openingBalance: 0,
+    })
+    const pdfText = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsText(file)
+    })
+    expect(pdfText).toContain('Reversal')
+    expect(pdfText).toContain('Rs.1,400 Dr')
+    expect(pdfText).not.toContain('Rs.4,000 Dr')
   })
 
   it('generates an itemized invoice PDF', () => {

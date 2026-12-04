@@ -22,6 +22,7 @@ import {
 } from 'firebase/firestore'
 import { db } from '../firebase-config'
 import { DEFAULT_SKU, getSkuMeta, WATER_SKUS } from '../constants/skus'
+import { findMatchingSku } from '../utils/skuAliasUtils'
 import { consolidateRetailSales, normalizeDeliveryTime } from '../utils/salesBatchUtils'
 import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
 import {
@@ -35,6 +36,7 @@ export { normalizeOrderWriteData, normalizeOrderDoc, getOrderSortTime }
 import { ensureEnglishText, normalizeDigits } from '../utils/textUtils'
 import { normalizeCoordinate } from '../utils/locationUtils'
 import { findMatchingClient } from '../utils/clientMatchingUtils'
+import { buildClientSearchIndexFields, extractSearchTermsForRemoteQuery } from '../utils/clientIndexUtils'
 import { detectRuleConflict } from '../utils/aiMemoryUtils'
 import {
   DEFAULT_STAFF,
@@ -43,8 +45,10 @@ import {
   addStaffMember as addStaffMemberApi,
   deleteStaffMember as deleteStaffMemberApi,
   recordStaffAdvance as recordStaffAdvanceApi,
+  updateStaffTransaction as updateStaffTransactionApi,
   deleteStaffTransaction as deleteStaffTransactionApi,
   settleStaffSalary as settleStaffSalaryApi,
+  updateSalarySettlement as updateSalarySettlementApi,
   deleteSalarySettlement as deleteSalarySettlementApi,
   restoreExcessAdvance as restoreExcessAdvanceApi,
 } from '../services/staffSalaryService'
@@ -53,6 +57,65 @@ import {
   sendTaskFollowUpSms,
   checkIsDayTime,
 } from '../services/taskService'
+
+const digitsOnly = (value) =>
+  Array.from(normalizeDigits(String(value || '')))
+    .filter((ch) => ch >= '0' && ch <= '9')
+    .join('')
+
+/**
+ * Verifies how much active invoiced balance remains in `payments` for a given order
+ * before posting a reversal or decrementing `customers/{id}.outstanding`.
+ * Prevents double-reversal when an order's invoice was already deleted or never posted.
+ */
+async function resolveReversibleOrderInvoiceAmount({
+  clientId,
+  orderId,
+  docId,
+  expectedAmount,
+}) {
+  const targetAmt = Math.max(0, Number(expectedAmount) || 0)
+  if (!clientId || targetAmt <= 0) return 0
+
+  const matchKeys = [orderId, docId]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+  if (matchKeys.length === 0) return targetAmt
+
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'payments'), where('clientId', '==', clientId)),
+    )
+    if (!snap || (typeof snap.forEach !== 'function' && !Array.isArray(snap.docs))) {
+      return targetAmt
+    }
+
+    let invoiced = 0
+    let reversed = 0
+    const inspectRow = (raw) => {
+      const p = typeof raw?.data === 'function' ? raw.data() : raw
+      if (!p) return
+      const pOrderId = String(p.orderId || '').trim()
+      const pNarr = String(p.narration || p.note || '')
+      const matches = matchKeys.some(
+        (key) => (pOrderId && pOrderId === key) || (pNarr && pNarr.includes(key)),
+      )
+      if (!matches) return
+      const amt = Math.abs(Number(p.amount) || 0)
+      if (p.type === 'invoice') invoiced += amt
+      else if (p.type === 'reversal') reversed += amt
+    }
+
+    if (typeof snap.forEach === 'function') snap.forEach(inspectRow)
+    else snap.docs.forEach(inspectRow)
+
+    const remaining = Math.max(0, invoiced - reversed)
+    return Math.min(targetAmt, remaining)
+  } catch (err) {
+    console.warn('[OrderReversal] Failed checking existing order invoices:', err)
+    return targetAmt
+  }
+}
 
 let stockUnsubscribe = null
 let stockSubscriberCount = 0
@@ -73,9 +136,84 @@ let salarySettlementsUnsubscribe = null
 let salarySettlementsSubscriberCount = 0
 let jobsUnsubscribe = null
 let jobsSubscriberCount = 0
+let expensesDataUnsubscribe = null
+let expensesDataSubscriberCount = 0
+
+export const DEFAULT_EXPENSE_CATEGORIES = [
+  'Salary',
+  'Rent',
+  'Electricity',
+  'Fuel / Transport',
+  'Maintenance',
+  'Raw Material',
+  'Packaging',
+  'Miscellaneous',
+]
 const STOCK_SUMMARY_DOC = doc(db, 'meta', 'stockSummary')
 const ACCOUNTS_SUMMARY_DOC = doc(db, 'meta', 'accountsSummary')
-const RECENT_STOCK_ENTRIES_LIMIT = 50
+const RECENT_STOCK_ENTRIES_LIMIT = 300
+let liveStockEntriesCache = []
+let olderStockEntriesCache = []
+
+const getStockSortTime = (value) => {
+  if (!value) return 0
+  if (value?.toMillis) return value.toMillis()
+  if (value?.seconds) return value.seconds * 1000
+  if (value instanceof Date) return value.getTime()
+  if (typeof value === 'string') {
+    const ddmmyyyy = value.match(/^(\d{2})-(\d{2})-(\d{4})$/)
+    if (ddmmyyyy) {
+      const [, dd, mm, yyyy] = ddmmyyyy
+      return new Date(`${yyyy}-${mm}-${dd}T00:00:00`).getTime()
+    }
+    return new Date(value).getTime()
+  }
+  return 0
+}
+
+const normalizeStockEntry = (raw) => {
+  const hasLegacyProducedDelivered =
+    raw.produced !== undefined || raw.delivered !== undefined
+  const hasDirectQty =
+    raw.qty !== undefined || raw.boxes !== undefined || raw.quantity !== undefined
+
+  if (hasLegacyProducedDelivered && !hasDirectQty) {
+    const producedCount = Number(raw.produced) || 0
+    const deliveredCount = Number(raw.delivered) || 0
+    const title = raw.customer || raw.clientName || 'Legacy Entry'
+    return {
+      ...raw,
+      narration:
+        raw.narration || `${title} - Produced ${producedCount} Delivered ${deliveredCount}`,
+      produced: producedCount,
+      delivered: deliveredCount,
+      qty: producedCount - deliveredCount,
+      type: 'old_job',
+      date: raw.date,
+    }
+  }
+
+  return {
+    ...raw,
+    narration: raw.narration || raw.note || '',
+    qty: Number(raw.qty || raw.boxes || raw.quantity) || 0,
+    sku: raw.sku || 'Anjani 200ml',
+    rate: Number(raw.rate) || 0,
+    date: raw.date || raw.createdAt,
+    type: raw.type || 'entry',
+  }
+}
+
+const mergeAndSortStockEntries = (liveEntries, olderEntries) => {
+  const byId = new Map()
+  olderEntries.forEach((e) => { if (e?.id) byId.set(e.id, e) })
+  liveEntries.forEach((e) => { if (e?.id) byId.set(e.id, e) })
+  return Array.from(byId.values()).sort((a, b) => {
+    const primaryDiff = getStockSortTime(b.date) - getStockSortTime(a.date)
+    if (primaryDiff !== 0) return primaryDiff
+    return getStockSortTime(b.createdAt) - getStockSortTime(a.createdAt)
+  })
+}
 
 const getOrderClientName = async (order, clients = []) => {
   const normalizeName = (value) => {
@@ -115,8 +253,11 @@ const getOrderClientName = async (order, clients = []) => {
   return customerSnap.exists() ? normalizeName(customerSnap.data()?.name) : ''
 }
 
-const formatOrderNarration = (prefix, orderRef, clientName) => {
-  return clientName ? `${prefix}: ${orderRef} • ${clientName}` : `${prefix}: ${orderRef}`
+const formatOrderNarration = (prefix, orderRef, clientName, totalQty = 0) => {
+  const qtyTag = Number(totalQty) > 0 ? ` (${Number(totalQty)} Box)` : ''
+  return clientName
+    ? `${prefix}: ${orderRef}${qtyTag} • ${clientName}`
+    : `${prefix}: ${orderRef}${qtyTag}`
 }
 
 const buildClientShortId = (clientDocId) => {
@@ -132,14 +273,40 @@ const getLegacyLocationCleanupPatch = () => ({
   locationName: deleteField(),
 })
 
+const normalizeClientDoc = (id, raw = {}) => ({
+  id,
+  ...raw,
+  name: raw.name || 'Unnamed',
+  outstanding: raw.outstanding || 0,
+  rate: Number(raw.rate) || 0,
+  location: String(
+    raw.location ||
+      raw.googleLocation ||
+      raw.locationName ||
+      raw.mapLink ||
+      raw.googleMap ||
+      '',
+  ).trim(),
+  mapLink: String(raw.mapLink || raw.googleMap || '').trim(),
+  locationLat: normalizeCoordinate(raw.locationLat ?? raw.lat),
+  locationLng: normalizeCoordinate(raw.locationLng ?? raw.lng),
+})
+
 export const useClientStore = create((set, get) => ({
   userRole: null,
   clients: [],
+  hasMoreClients: false,
+  loadingMoreClients: false,
+  searchingClientsRemote: false,
+  _lastClientDoc: null,
   orders: [],
   hasMoreOrders: true,
   loadingOlderOrders: false,
   _lastOrderDoc: null,
   stockEntries: [],
+  hasMoreStock: true,
+  loadingMoreStock: false,
+  _lastStockDoc: null,
   stockTotal: 0,
   stockSummary: {},
   leads: [],
@@ -161,6 +328,14 @@ export const useClientStore = create((set, get) => ({
   aiMemoriesLoading: false,
   aiFeedbacks: [],
   aiFeedbacksLoading: false,
+  placedAiDrafts: {},
+  markAiDraftPlaced: (draftMsgId, orderObj) =>
+    set((state) => ({
+      placedAiDrafts: {
+        ...(state.placedAiDrafts || {}),
+        [draftMsgId]: orderObj,
+      },
+    })),
   accountsList: DEFAULT_ACCOUNTS,
   accountsSummary: {
     nilesh: 0,
@@ -177,6 +352,19 @@ export const useClientStore = create((set, get) => ({
   salarySettlementsLoading: false,
   jobs: [],
   jobsLoading: false,
+  expenses: [],
+  expensesLoading: true,
+  expensesLoaded: false,
+  recurringExpenses: [],
+  recurringExpensesLoading: true,
+  recurringExpensesLoaded: false,
+  expenseCategories: [],
+  expenseCategoriesLoading: true,
+  expenseCategoriesLoaded: false,
+  expenseFinanceOrders: [],
+  expenseFinancePayments: [],
+  expenseFinanceLoading: true,
+  expenseFinanceLoaded: false,
 
   fetchUserRole: async (uid) => {
     if (!uid) {
@@ -243,68 +431,22 @@ export const useClientStore = create((set, get) => ({
     stockSubscriberCount += 1
 
     if (!stockUnsubscribe) {
-      const q = query(collection(db, 'stock'), orderBy('createdAt', 'desc'), limit(100))
+      const q = query(
+        collection(db, 'stock'),
+        orderBy('createdAt', 'desc'),
+        limit(RECENT_STOCK_ENTRIES_LIMIT),
+      )
       stockUnsubscribe = onSnapshot(q, (snapshot) => {
-        const getTime = (value) => {
-          if (!value) return 0
-          if (value?.toMillis) return value.toMillis()
-          if (value?.seconds) return value.seconds * 1000
-          if (value instanceof Date) return value.getTime()
-          if (typeof value === 'string') {
-            const ddmmyyyy = value.match(/^(\d{2})-(\d{2})-(\d{4})$/)
-            if (ddmmyyyy) {
-              const [, dd, mm, yyyy] = ddmmyyyy
-              return new Date(`${yyyy}-${mm}-${dd}T00:00:00`).getTime()
-            }
-            return new Date(value).getTime()
-          }
-          return 0
-        }
-
-        const normalize = (raw) => {
-          const hasLegacyProducedDelivered =
-            raw.produced !== undefined || raw.delivered !== undefined
-          const hasDirectQty =
-            raw.qty !== undefined || raw.boxes !== undefined || raw.quantity !== undefined
-
-          // Legacy rows from previous system may only store produced/delivered.
-          if (hasLegacyProducedDelivered && !hasDirectQty) {
-            const producedCount = Number(raw.produced) || 0
-            const deliveredCount = Number(raw.delivered) || 0
-            const title = raw.customer || raw.clientName || 'Legacy Entry'
-            const netQty = producedCount - deliveredCount
-            return {
-              ...raw,
-              narration:
-                raw.narration || `${title} - Produced ${producedCount} Delivered ${deliveredCount}`,
-              produced: producedCount,
-              delivered: deliveredCount,
-              qty: netQty,
-              type: 'old_job',
-              date: raw.date, // Keep as-is (string)
-            }
-          }
-          // New inventory entry - normalize fields
-          return {
-            ...raw,
-            narration: raw.narration || raw.note || '',
-            qty: Number(raw.qty || raw.boxes || raw.quantity) || 0,
-            sku: raw.sku || 'Anjani 200ml',
-            rate: Number(raw.rate) || 0,
-            date: raw.date || raw.createdAt,
-            type: raw.type || 'entry',
-          }
-        }
-        const stockEntries = snapshot.docs
-          .map((doc) => normalize({ id: doc.id, ...doc.data() }))
-          .sort((a, b) => {
-            const primaryDiff = getTime(b.date) - getTime(a.date)
-            if (primaryDiff !== 0) return primaryDiff
-
-            return getTime(b.createdAt) - getTime(a.createdAt)
-          })
-          .slice(0, RECENT_STOCK_ENTRIES_LIMIT)
-        set({ stockEntries })
+        liveStockEntriesCache = snapshot.docs.map((d) =>
+          normalizeStockEntry({ id: d.id, ...d.data() }),
+        )
+        const lastDoc = snapshot.docs[snapshot.docs.length - 1] || null
+        const merged = mergeAndSortStockEntries(liveStockEntriesCache, olderStockEntriesCache)
+        set((state) => ({
+          stockEntries: merged,
+          _lastStockDoc: state._lastStockDoc || lastDoc,
+          hasMoreStock: state.hasMoreStock && snapshot.docs.length === RECENT_STOCK_ENTRIES_LIMIT,
+        }))
       })
     }
 
@@ -314,6 +456,79 @@ export const useClientStore = create((set, get) => ({
         stockUnsubscribe()
         stockUnsubscribe = null
       }
+    }
+  },
+
+  fetchStockRange: async (targetStartDate) => {
+    const state = get()
+    if (!targetStartDate || state.loadingMoreStock || !state.hasMoreStock) return
+
+    const toDateKey = (val) => {
+      const ms = getStockSortTime(val)
+      if (!ms || Number.isNaN(ms)) return ''
+      const d = new Date(ms)
+      const y = d.getFullYear()
+      const m = String(d.getMonth() + 1).padStart(2, '0')
+      const day = String(d.getDate()).padStart(2, '0')
+      return `${y}-${m}-${day}`
+    }
+
+    const currentEntries = state.stockEntries || []
+    const earliestLoaded = currentEntries
+      .map((e) => toDateKey(e.date || e.createdAt))
+      .filter(Boolean)
+      .sort()[0]
+
+    if (earliestLoaded && earliestLoaded <= targetStartDate) return
+
+    let cursor = state._lastStockDoc
+    if (!cursor) return
+
+    set({ loadingMoreStock: true })
+    try {
+      let pagesFetched = 0
+      let hasMore = true
+      let reachedTarget = false
+
+      while (cursor && hasMore && !reachedTarget && pagesFetched < 10) {
+        const q = query(
+          collection(db, 'stock'),
+          orderBy('createdAt', 'desc'),
+          startAfter(cursor),
+          limit(RECENT_STOCK_ENTRIES_LIMIT),
+        )
+        const snap = await getDocs(q)
+        pagesFetched += 1
+        if (snap.empty) {
+          hasMore = false
+          break
+        }
+
+        const pageEntries = snap.docs.map((d) =>
+          normalizeStockEntry({ id: d.id, ...d.data() }),
+        )
+        olderStockEntriesCache = [...olderStockEntriesCache, ...pageEntries]
+        cursor = snap.docs[snap.docs.length - 1]
+        hasMore = snap.docs.length === RECENT_STOCK_ENTRIES_LIMIT
+
+        const pageEarliest = pageEntries
+          .map((e) => toDateKey(e.date || e.createdAt))
+          .filter(Boolean)
+          .sort()[0]
+        if (pageEarliest && pageEarliest <= targetStartDate) {
+          reachedTarget = true
+        }
+      }
+
+      set({
+        stockEntries: mergeAndSortStockEntries(liveStockEntriesCache, olderStockEntriesCache),
+        _lastStockDoc: cursor,
+        hasMoreStock: hasMore,
+        loadingMoreStock: false,
+      })
+    } catch (err) {
+      console.warn('Failed to fetch historical stock range:', err)
+      set({ loadingMoreStock: false })
     }
   },
 
@@ -870,6 +1085,7 @@ export const useClientStore = create((set, get) => ({
     const skuLabel = meta?.label || 'Anjani 200ml'
 
     await deleteDoc(stockRef)
+    olderStockEntriesCache = olderStockEntriesCache.filter((e) => e.id !== id)
     await setDoc(
       STOCK_SUMMARY_DOC,
       {
@@ -1346,12 +1562,20 @@ export const useClientStore = create((set, get) => ({
     return await recordStaffAdvanceApi(payload)
   },
 
+  updateStaffTransaction: async (id, updates) => {
+    return await updateStaffTransactionApi(id, updates)
+  },
+
   deleteStaffTransaction: async (id) => {
     return await deleteStaffTransactionApi(id)
   },
 
   settleStaffSalary: async (payload) => {
     return await settleStaffSalaryApi(payload)
+  },
+
+  updateSalarySettlement: async (settlementId, updates) => {
+    return await updateSalarySettlementApi(settlementId, updates)
   },
 
   deleteSalarySettlement: async (settlementId, employeeId) => {
@@ -1394,6 +1618,117 @@ export const useClientStore = create((set, get) => ({
     }
   },
 
+  /** Ref-counted, cache-retaining real-time subscriptions for Expenses & P&L so tab switching renders in 0ms. */
+  fetchExpensesData: () => {
+    expensesDataSubscriberCount += 1
+    if (!expensesDataUnsubscribe) {
+      const state = get()
+      if (!state.expensesLoaded) set({ expensesLoading: true })
+      if (!state.recurringExpensesLoaded) set({ recurringExpensesLoading: true })
+      if (!state.expenseCategoriesLoaded) set({ expenseCategoriesLoading: true })
+      if (!state.expenseFinanceLoaded) set({ expenseFinanceLoading: true })
+
+      const unsubExpenses = onSnapshot(
+        query(collection(db, 'expenses'), orderBy('date', 'desc'), limit(500)),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }))
+          set({ expenses: list, expensesLoading: false, expensesLoaded: true })
+        },
+        (err) => {
+          console.error('Error loading expenses:', err)
+          set({ expensesLoading: false })
+        },
+      )
+
+      const unsubRecurring = onSnapshot(
+        query(collection(db, 'recurringExpenses'), orderBy('createdAt', 'desc')),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }))
+          set({
+            recurringExpenses: list,
+            recurringExpensesLoading: false,
+            recurringExpensesLoaded: true,
+          })
+        },
+        (err) => {
+          console.error('Error loading recurring templates:', err)
+          set({ recurringExpensesLoading: false })
+        },
+      )
+
+      const unsubFinanceOrders = onSnapshot(
+        collection(db, 'orders'),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }))
+          set({ expenseFinanceOrders: list })
+        },
+        (err) => console.error('Error fetching orders:', err),
+      )
+
+      const unsubFinancePayments = onSnapshot(
+        collection(db, 'payments'),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }))
+          set({
+            expenseFinancePayments: list,
+            expenseFinanceLoading: false,
+            expenseFinanceLoaded: true,
+          })
+        },
+        (err) => {
+          console.error('Error fetching payments:', err)
+          set({ expenseFinanceLoading: false })
+        },
+      )
+
+      const catDocRef = doc(db, 'config', 'expenseCategories')
+      const unsubCategories = onSnapshot(
+        catDocRef,
+        async (snapshot) => {
+          if (snapshot.exists()) {
+            set({
+              expenseCategories: snapshot.data().categories || [],
+              expenseCategoriesLoading: false,
+              expenseCategoriesLoaded: true,
+            })
+          } else {
+            try {
+              await setDoc(catDocRef, { categories: DEFAULT_EXPENSE_CATEGORIES })
+              set({
+                expenseCategories: DEFAULT_EXPENSE_CATEGORIES,
+                expenseCategoriesLoading: false,
+                expenseCategoriesLoaded: true,
+              })
+            } catch (err) {
+              console.error('Error initializing categories:', err)
+              set({ expenseCategoriesLoading: false })
+            }
+          }
+        },
+        (err) => {
+          console.error('Error loading expense categories:', err)
+          set({ expenseCategoriesLoading: false })
+        },
+      )
+
+      expensesDataUnsubscribe = () => {
+        unsubExpenses()
+        unsubRecurring()
+        unsubFinanceOrders()
+        unsubFinancePayments()
+        unsubCategories()
+      }
+    }
+
+    return () => {
+      expensesDataSubscriberCount = Math.max(0, expensesDataSubscriberCount - 1)
+      if (expensesDataSubscriberCount === 0 && expensesDataUnsubscribe) {
+        expensesDataUnsubscribe()
+        expensesDataUnsubscribe = null
+      }
+    }
+  },
+
   addStaffJob: async (taskData) => {
     return await createStaffTaskInDb(taskData)
   },
@@ -1426,6 +1761,7 @@ export const useClientStore = create((set, get) => ({
       displayName: ensureEnglishText(data.displayName || rawName).trim(),
       contactPerson: ensureEnglishText(data.contactPerson || '').trim(),
       mobile: normalizeDigits(data.mobile || data.phone || '').replace(/\D/g, '').trim(),
+      alternateMobile: digitsOnly(data.alternateMobile),
       address: ensureEnglishText(data.address || '').trim(),
       rate: Number(data.rate) || 0,
       skuRates: data.skuRates || {},
@@ -1433,15 +1769,21 @@ export const useClientStore = create((set, get) => ({
       mapLink: String(data.mapLink || '').trim(),
       locationLat: normalizeCoordinate(data.locationLat),
       locationLng: normalizeCoordinate(data.locationLng),
+      notes: ensureEnglishText(data.notes || '').trim(),
       active: true,
       outstanding: Number(data.outstanding) || 0,
       isRegular: Boolean(data.isRegular),
       isDefaulter: Boolean(data.isDefaulter),
       createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     }
+    const indexFields = buildClientSearchIndexFields(cleanPayload)
+    cleanPayload.mobiles = indexFields.mobiles
+    cleanPayload.searchTokens = indexFields.searchTokens
     // Remove any undefined or invalid keys
     const sanitized = JSON.parse(JSON.stringify(cleanPayload))
     sanitized.createdAt = serverTimestamp()
+    sanitized.updatedAt = serverTimestamp()
 
     const docRef = await addDoc(collection(db, 'customers'), sanitized)
     await updateDoc(docRef, {
@@ -1459,6 +1801,8 @@ export const useClientStore = create((set, get) => ({
           sanitized[k] = ensureEnglishText(v)
         } else if (k === 'mobile' || k === 'phone') {
           sanitized[k] = normalizeDigits(v).replace(/\D/g, '')
+        } else if (k === 'alternateMobile') {
+          sanitized[k] = digitsOnly(v)
         } else if (v && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date) && typeof v.toMillis !== 'function') {
           const sub = {}
           Object.entries(v).forEach(([subK, subV]) => {
@@ -1472,6 +1816,20 @@ export const useClientStore = create((set, get) => ({
         }
       }
     })
+    const touchesSearchMeta =
+      sanitized.name !== undefined ||
+      sanitized.displayName !== undefined ||
+      sanitized.contactPerson !== undefined ||
+      sanitized.mobile !== undefined ||
+      sanitized.phone !== undefined ||
+      sanitized.alternateMobile !== undefined
+    if (touchesSearchMeta) {
+      const existingClient = (get().clients || []).find((c) => c && c.id === id) || {}
+      const idxFields = buildClientSearchIndexFields({ ...existingClient, ...sanitized })
+      sanitized.mobiles = idxFields.mobiles
+      sanitized.searchTokens = idxFields.searchTokens
+    }
+    sanitized.updatedAt = serverTimestamp()
     await updateDoc(doc(db, 'customers', id), sanitized)
   },
 
@@ -1494,10 +1852,10 @@ export const useClientStore = create((set, get) => ({
       const itQty = Number(data.qty) || 0
       const itRate = Number(data.rate) || 0
       const itSku = data.sku || DEFAULT_SKU
-      const itMeta = getSkuMeta(itSku)
+      const itMeta = findMatchingSku(itSku).sku || getSkuMeta(itSku)
       items = [
         {
-          sku: itSku,
+          sku: itMeta.label,
           qty: itQty,
           rate: itRate,
           amount: itQty * itRate,
@@ -1600,14 +1958,24 @@ export const useClientStore = create((set, get) => ({
           const englishClientName = isRetail ? 'Retail' : ensureEnglishText(rawName)
           const englishAddress = isRetail ? '' : ensureEnglishText(sale.address || '')
           const cleanMobile = isRetail ? '' : normalizeDigits(sale.mobile || '').replace(/\D/g, '')
+          const idxFields = buildClientSearchIndexFields({
+            name: englishClientName,
+            mobile: cleanMobile,
+          })
 
           const newDoc = await addDoc(collection(db, 'customers'), {
             name: englishClientName,
             mobile: cleanMobile,
+            mobiles: idxFields.mobiles,
+            searchTokens: idxFields.searchTokens,
             address: englishAddress,
+            ...(sale.mapLink ? { mapLink: sale.mapLink } : {}),
+            ...(typeof sale.locationLat === 'number' && !Number.isNaN(sale.locationLat) ? { locationLat: sale.locationLat } : {}),
+            ...(typeof sale.locationLng === 'number' && !Number.isNaN(sale.locationLng) ? { locationLng: sale.locationLng } : {}),
             outstanding: 0,
             active: true,
             createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           })
           clientDocId = newDoc.id
           clientName = englishClientName
@@ -1670,6 +2038,34 @@ export const useClientStore = create((set, get) => ({
       const effectiveDate = sale.date || sale.deliveryDate || dateStr
       const effectiveDeliveryTime = normalizeDeliveryTime(sale.deliveryTime || sale.time || timeStr)
       const effectiveTime = effectiveDeliveryTime
+      const effectiveMapLink = sale.mapLink || client?.mapLink || ''
+      const effectiveLat =
+        typeof sale.locationLat === 'number' && !Number.isNaN(sale.locationLat)
+          ? sale.locationLat
+          : (typeof client?.locationLat === 'number' ? client.locationLat : null)
+      const effectiveLng =
+        typeof sale.locationLng === 'number' && !Number.isNaN(sale.locationLng)
+          ? sale.locationLng
+          : (typeof client?.locationLng === 'number' ? client.locationLng : null)
+      const effectiveDeliveryContact = sale.deliveryContactPerson || client?.contactPerson || ''
+
+      if (clientDocId && effectiveMapLink && !client?.mapLink) {
+        try {
+          await updateDoc(doc(db, 'customers', clientDocId), {
+            mapLink: effectiveMapLink,
+            ...(effectiveLat !== null ? { locationLat: effectiveLat } : {}),
+            ...(effectiveLng !== null ? { locationLng: effectiveLng } : {}),
+          })
+          if (client) {
+            client.mapLink = effectiveMapLink
+            if (effectiveLat !== null) client.locationLat = effectiveLat
+            if (effectiveLng !== null) client.locationLng = effectiveLng
+          }
+        } catch (_err) {
+          // ignore
+        }
+      }
+
       const combinedNotes = [
         sale.notes,
         effectiveDeliveryTime && !sale.notes?.includes(effectiveDeliveryTime) ? `Time: ${effectiveDeliveryTime}` : '',
@@ -1684,6 +2080,10 @@ export const useClientStore = create((set, get) => ({
         mobile: client?.mobile || sale.mobile || '',
         address: effectiveAddress,
         location: effectiveLocation,
+        mapLink: effectiveMapLink,
+        locationLat: effectiveLat,
+        locationLng: effectiveLng,
+        deliveryContactPerson: effectiveDeliveryContact,
         items,
         totalQty: saleTotalQty,
         totalAmount: saleTotalAmount,
@@ -1888,32 +2288,126 @@ export const useClientStore = create((set, get) => ({
     await deleteDoc(paymentRef)
   },
 
-  fetchClients: () => {
-    const q = query(collection(db, 'customers'), orderBy('name'), limit(200))
+  fetchClients: (initialLimit = 200) => {
+    const q = query(collection(db, 'customers'), orderBy('name'), limit(initialLimit))
     return onSnapshot(q, (snapshot) => {
-      const clients = snapshot.docs.map((doc) => {
-        const raw = doc.data()
+      const liveDocs = snapshot.docs.map((doc) => normalizeClientDoc(doc.id, doc.data()))
+      const lastDoc = snapshot.docs[snapshot.docs.length - 1] || null
+
+      set((state) => {
+        const liveIds = new Set(liveDocs.map((d) => d.id))
+        const retainedExtras = (state.clients || []).filter((c) => c && !liveIds.has(c.id))
         return {
-          id: doc.id,
-          ...raw,
-          name: raw.name || 'Unnamed',
-          outstanding: raw.outstanding || 0,
-          rate: Number(raw.rate) || 0,
-          location: String(
-            raw.location ||
-              raw.googleLocation ||
-              raw.locationName ||
-              raw.mapLink ||
-              raw.googleMap ||
-              '',
-          ).trim(),
-          mapLink: String(raw.mapLink || raw.googleMap || '').trim(),
-          locationLat: normalizeCoordinate(raw.locationLat ?? raw.lat),
-          locationLng: normalizeCoordinate(raw.locationLng ?? raw.lng),
+          clients: [...liveDocs, ...retainedExtras],
+          hasMoreClients: snapshot.docs.length === initialLimit,
+          _lastClientDoc: lastDoc,
         }
       })
-      set({ clients })
     })
+  },
+
+  loadMoreClients: async (batchSize = 200) => {
+    const { _lastClientDoc, loadingMoreClients, hasMoreClients } = get()
+    if (loadingMoreClients || !hasMoreClients || !_lastClientDoc) return []
+
+    set({ loadingMoreClients: true })
+    try {
+      const q = query(
+        collection(db, 'customers'),
+        orderBy('name'),
+        startAfter(_lastClientDoc),
+        limit(batchSize),
+      )
+      const snapshot = await getDocs(q)
+      if (!snapshot || snapshot.empty) {
+        set({ hasMoreClients: false, loadingMoreClients: false })
+        return []
+      }
+      const nextDocs = snapshot.docs.map((d) => normalizeClientDoc(d.id, d.data()))
+      const lastDoc = snapshot.docs[snapshot.docs.length - 1]
+      set((state) => {
+        const existingMap = new Map((state.clients || []).map((c) => [c.id, c]))
+        nextDocs.forEach((doc) => existingMap.set(doc.id, doc))
+        return {
+          clients: Array.from(existingMap.values()),
+          hasMoreClients: snapshot.docs.length === batchSize,
+          _lastClientDoc: lastDoc,
+          loadingMoreClients: false,
+        }
+      })
+      return nextDocs
+    } catch (err) {
+      console.warn('loadMoreClients failed:', err)
+      set({ loadingMoreClients: false })
+      return []
+    }
+  },
+
+  searchClientsRemote: async (rawTerm = '') => {
+    const { mobiles, tokens, namePrefix } = extractSearchTermsForRemoteQuery(rawTerm)
+    if (mobiles.length === 0 && tokens.length === 0 && !namePrefix) return []
+
+    set({ searchingClientsRemote: true })
+    try {
+      const queries = []
+      if (mobiles.length > 0) {
+        queries.push(
+          query(collection(db, 'customers'), where('mobiles', 'array-contains', mobiles[0]), limit(10)),
+        )
+      }
+      if (tokens.length > 0) {
+        queries.push(
+          query(
+            collection(db, 'customers'),
+            where('searchTokens', 'array-contains-any', tokens.slice(0, 10)),
+            limit(25),
+          ),
+        )
+      }
+      if (namePrefix) {
+        queries.push(
+          query(
+            collection(db, 'customers'),
+            orderBy('name'),
+            where('name', '>=', namePrefix),
+            where('name', '<=', `${namePrefix}\uf8ff`),
+            limit(25),
+          ),
+        )
+      }
+
+      const settled = await Promise.allSettled(queries.map((q) => getDocs(q)))
+      const fetched = []
+      const seenIds = new Set()
+      for (const res of settled) {
+        if (res.status === 'fulfilled' && res.value && !res.value.empty) {
+          res.value.docs.forEach((d) => {
+            if (!seenIds.has(d.id)) {
+              seenIds.add(d.id)
+              fetched.push(normalizeClientDoc(d.id, d.data()))
+            }
+          })
+        }
+      }
+
+      if (fetched.length > 0) {
+        set((state) => {
+          const mergedMap = new Map((state.clients || []).map((c) => [c.id, c]))
+          fetched.forEach((doc) => mergedMap.set(doc.id, doc))
+          return {
+            clients: Array.from(mergedMap.values()),
+            searchingClientsRemote: false,
+          }
+        })
+      } else {
+        set({ searchingClientsRemote: false })
+      }
+      return fetched
+    } catch (err) {
+      console.warn('searchClientsRemote failed:', err)
+      set({ searchingClientsRemote: false })
+      return []
+    }
   },
 
   generateLegacyClientIds: async () => {
@@ -2074,6 +2568,34 @@ export const useClientStore = create((set, get) => ({
     const orderSnap = await getDoc(orderRef)
     const remoteExisting = orderSnap.exists() ? { id, ...orderSnap.data() } : null
     const existing = localExisting || remoteExisting
+    if (
+      existing &&
+      !Array.isArray(data?.items) &&
+      (normalizedData.sku !== undefined || normalizedData.qty !== undefined || normalizedData.rate !== undefined) &&
+      (!Array.isArray(existing.items) || existing.items.length <= 1)
+    ) {
+      const prevItem = Array.isArray(existing.items) && existing.items.length === 1 ? existing.items[0] : null
+      const rawSyncedSku = normalizedData.sku || prevItem?.sku || existing.sku || DEFAULT_SKU
+      const syncedMeta = findMatchingSku(rawSyncedSku).sku || getSkuMeta(rawSyncedSku)
+      const syncedQty = Number(normalizedData.qty ?? normalizedData.totalQty ?? prevItem?.qty ?? existing.qty ?? existing.totalQty) || 0
+      const syncedRate = Number(normalizedData.rate ?? prevItem?.rate ?? existing.rate) || 0
+      const syncedAmount = syncedQty * syncedRate
+      const syncedUnit = normalizedData.sku !== undefined ? syncedMeta.unit : (prevItem?.unit || syncedMeta.unit)
+      normalizedData.sku = syncedMeta.label
+      normalizedData.qty = syncedQty
+      normalizedData.totalQty = syncedQty
+      normalizedData.rate = syncedRate
+      normalizedData.totalAmount = syncedAmount
+      normalizedData.items = [
+        {
+          sku: syncedMeta.label,
+          qty: syncedQty,
+          rate: syncedRate,
+          amount: syncedAmount,
+          unit: syncedUnit,
+        },
+      ]
+    }
     const previousStatus = remoteExisting?.status || localExisting?.status || ''
     const shouldMarkDelivered = normalizedData.status === 'Delivered'
     const shouldUnmarkDelivered =
@@ -2102,10 +2624,12 @@ export const useClientStore = create((set, get) => ({
       ]
 
       const clientName = await getOrderClientName(existing, get().clients)
+      const totalDeliveredQty = items.reduce((s, it) => s + Math.max(0, Number(it.qty) || 0), 0)
       const deliveredNarration = formatOrderNarration(
         'Order Delivered',
         existing.orderId || id,
         clientName,
+        totalDeliveredQty,
       )
 
       let totalStockDelta = 0
@@ -2270,13 +2794,19 @@ export const useClientStore = create((set, get) => ({
         })
       }
 
-      // Reverse invoice and customer outstanding
+      // Reverse invoice and customer outstanding only if an active invoice exists
       const reversalClientId = existing.clientId || existing.customerId || ''
-      if (reversalClientId && totalReversalAmount > 0) {
+      const reversibleAmount = await resolveReversibleOrderInvoiceAmount({
+        clientId: reversalClientId,
+        orderId: existing.orderId,
+        docId: id,
+        expectedAmount: totalReversalAmount,
+      })
+      if (reversalClientId && reversibleAmount > 0) {
         await addDoc(collection(db, 'payments'), {
           clientId: reversalClientId,
           clientName: existing.clientName || '',
-          amount: -totalReversalAmount,
+          amount: -reversibleAmount,
           type: 'reversal',
           method: 'SYSTEM',
           narration: reversalNarration,
@@ -2285,7 +2815,7 @@ export const useClientStore = create((set, get) => ({
           orderId: existing.orderId || id,
         })
         await updateDoc(doc(db, 'customers', reversalClientId), {
-          outstanding: increment(-totalReversalAmount),
+          outstanding: increment(-reversibleAmount),
         })
       }
     }
@@ -2371,19 +2901,26 @@ export const useClientStore = create((set, get) => ({
           }
 
           const reversalClientId = existing.clientId || existing.customerId || ''
-          if (reversalClientId && totalReversalAmount > 0) {
+          const reversibleAmount = await resolveReversibleOrderInvoiceAmount({
+            clientId: reversalClientId,
+            orderId: existing.orderId,
+            docId: id,
+            expectedAmount: totalReversalAmount,
+          })
+          if (reversalClientId && reversibleAmount > 0) {
             await addDoc(collection(db, 'payments'), {
               clientId: reversalClientId,
               clientName: existing.clientName || '',
-              amount: -totalReversalAmount,
+              amount: -reversibleAmount,
               type: 'reversal',
               method: 'SYSTEM',
               narration: reversalNarration,
+              orderId: existing.orderId || id,
               date: new Date(),
               createdAt: serverTimestamp(),
             })
             await updateDoc(doc(db, 'customers', reversalClientId), {
-              outstanding: increment(-totalReversalAmount),
+              outstanding: increment(-reversibleAmount),
             })
           }
         }

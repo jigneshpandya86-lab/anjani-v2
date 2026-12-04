@@ -1,16 +1,11 @@
 import React, { useState, useMemo } from 'react'
-import {
-  collection,
-  query,
-  where,
-  getDocs,
-  limit,
-} from 'firebase/firestore'
+import { where } from 'firebase/firestore'
 import { db } from '../firebase-config'
 import { useClientStore } from '../store/clientStore'
 import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
 import { formatPaymentNarration } from '../utils/orderUtils'
 import { buildAccountsLedgerPdf, shareOrDownloadPdf, resolveTimestamp } from '../utils/pdf'
+import { fetchPaginatedDocs } from '../utils/ledgerData'
 import toast from 'react-hot-toast'
 import {
   X,
@@ -132,7 +127,9 @@ export default function AccountsLedgerReportModal({
     try {
       const { startDate, endDate, label: dateRangeLabel } = computeDateRange()
 
-      // Determine which accounts to fetch
+      // Determine which accounts to fetch dynamically from DEFAULT_ACCOUNTS
+      const custodyAccounts = DEFAULT_ACCOUNTS.filter((a) => a.type === 'custody')
+      const custodyAccountIds = custodyAccounts.map((a) => a.id)
       let targetAccountIds = []
       let accountTitle = 'All Accounts & Staff'
       let accountType = 'Consolidated'
@@ -142,9 +139,9 @@ export default function AccountsLedgerReportModal({
         accountTitle = 'All Accounts & Staff'
         accountType = 'Consolidated Master Ledger'
       } else if (selectedAccount === 'staff_custody') {
-        targetAccountIds = ['nilesh', 'hiteshbhai']
+        targetAccountIds = custodyAccountIds
         accountTitle = 'Delivery Staff Cash Custody'
-        accountType = 'Nilesh + Hiteshbhai'
+        accountType = custodyAccounts.map((a) => a.name).join(' + ') || 'Staff Cash Custody'
       } else {
         targetAccountIds = [selectedAccount]
         const meta = getAccountMeta(selectedAccount)
@@ -152,46 +149,33 @@ export default function AccountsLedgerReportModal({
         accountType = meta.description || (meta.type === 'custody' ? 'Staff Cash Custody' : 'Company Account')
       }
 
-      // Fetch collections
-      const fetchPayments = async () => {
+      // Fetch collections (paginated so no newer entries are dropped)
+      const fetchPayments = () => {
         if (selectedAccount === 'all') {
-          const snap = await getDocs(query(collection(db, 'payments'), limit(500)))
-          return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          return fetchPaginatedDocs(db, 'payments')
         }
         if (selectedAccount === 'staff_custody') {
-          const snap = await getDocs(
-            query(collection(db, 'payments'), where('accountId', 'in', ['nilesh', 'hiteshbhai']), limit(500)),
-          )
-          return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          if (custodyAccountIds.length === 0) return Promise.resolve([])
+          return fetchPaginatedDocs(db, 'payments', [where('accountId', 'in', custodyAccountIds)])
         }
-        const snap = await getDocs(
-          query(collection(db, 'payments'), where('accountId', '==', selectedAccount), limit(500)),
-        )
-        return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        return fetchPaginatedDocs(db, 'payments', [where('accountId', '==', selectedAccount)])
       }
 
-      // Fetch expenses
-      const fetchExpenses = async () => {
+      // Fetch expenses (paginated)
+      const fetchExpenses = () => {
         if (selectedAccount === 'all') {
-          const snap = await getDocs(query(collection(db, 'expenses'), limit(500)))
-          return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          return fetchPaginatedDocs(db, 'expenses')
         }
         if (selectedAccount === 'staff_custody') {
-          const snap = await getDocs(
-            query(collection(db, 'expenses'), where('accountId', 'in', ['nilesh', 'hiteshbhai']), limit(500)),
-          )
-          return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          if (custodyAccountIds.length === 0) return Promise.resolve([])
+          return fetchPaginatedDocs(db, 'expenses', [where('accountId', 'in', custodyAccountIds)])
         }
-        const snap = await getDocs(
-          query(collection(db, 'expenses'), where('accountId', '==', selectedAccount), limit(500)),
-        )
-        return snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        return fetchPaginatedDocs(db, 'expenses', [where('accountId', '==', selectedAccount)])
       }
 
-      // Fetch transfers
+      // Fetch transfers (paginated)
       const fetchTransfers = async () => {
-        const snap = await getDocs(query(collection(db, 'account_transfers'), limit(500)))
-        const allTransfers = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+        const allTransfers = await fetchPaginatedDocs(db, 'account_transfers')
 
         if (selectedAccount === 'all') {
           return allTransfers
@@ -199,8 +183,8 @@ export default function AccountsLedgerReportModal({
         if (selectedAccount === 'staff_custody') {
           return allTransfers.filter(
             (t) =>
-              ['nilesh', 'hiteshbhai'].includes(t.fromAccountId) ||
-              ['nilesh', 'hiteshbhai'].includes(t.toAccountId),
+              custodyAccountIds.includes(t.fromAccountId) ||
+              custodyAccountIds.includes(t.toAccountId),
           )
         }
         return allTransfers.filter(
@@ -281,7 +265,7 @@ export default function AccountsLedgerReportModal({
             id: 'tr_' + tr.id,
             type: 'transfer',
             direction: 'out',
-            title: `${fromMeta.shortLabel} → ${toMeta.shortLabel}`,
+            title: `${fromMeta.shortLabel} -> ${toMeta.shortLabel}`,
             note: tr.notes || 'Internal Account Transfer',
             amount: amt,
             timestamp: ts,

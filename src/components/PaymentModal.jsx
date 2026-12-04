@@ -4,6 +4,7 @@ import { IndianRupee, Save, CreditCard, Banknote } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { DEFAULT_ACCOUNTS } from '../constants/accounts'
 import { formatPaymentNarration } from '../utils/orderUtils'
+import ClientSelectField from './ClientSelectField'
 
 const getToday = () => new Date().toISOString().slice(0, 10)
 const getCurrentTime = () =>
@@ -84,28 +85,15 @@ export default function PaymentModal({ client, onClose, initialValues = {} }) {
       </div>
 
       {!client?.id && (
-        <div>
-          <label
-            htmlFor="client-select"
-            className="block text-xs font-bold text-gray-500 uppercase mb-2"
-          >
-            Client
-          </label>
-          <select
-            id="client-select"
-            className="w-full px-4 py-2.5 bg-white border border-gray-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-[#ff9900] outline-none"
-            value={selectedClientId}
-            onChange={(e) => setSelectedClientId(e.target.value)}
-            required
-          >
-            <option value="">Select a client</option>
-            {clients.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        <ClientSelectField
+          selectId="client-select"
+          label="Client"
+          labelClassName="block text-xs font-bold text-gray-500 uppercase mb-2"
+          selectClassName="w-full px-4 py-2.5 bg-white border border-gray-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-[#ff9900] outline-none"
+          placeholderOption="Select a client"
+          value={selectedClientId}
+          onChange={setSelectedClientId}
+        />
       )}
 
       <div className="bg-gray-50 p-3 rounded-xl flex justify-between items-center border border-gray-100">

@@ -2,15 +2,10 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react'
 import {
   collection,
   addDoc,
-  onSnapshot,
-  query,
   doc,
   updateDoc,
   deleteDoc,
   serverTimestamp,
-  orderBy,
-  limit,
-  setDoc,
   Timestamp,
   deleteField,
 } from 'firebase/firestore'
@@ -38,30 +33,27 @@ import toast from 'react-hot-toast'
 import { useClientStore } from '../store/clientStore'
 import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
 
-// Default categories if config doesn't exist
-const DEFAULT_CATEGORIES = [
-  'Salary',
-  'Rent',
-  'Electricity',
-  'Fuel / Transport',
-  'Maintenance',
-  'Raw Material',
-  'Packaging',
-  'Miscellaneous',
-]
+const EMPTY_LIST = []
 
 export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseAddForm }) {
   const recordExpenseAccountDebit = useClientStore((state) => state.recordExpenseAccountDebit)
   const recordExpenseAccountCredit = useClientStore((state) => state.recordExpenseAccountCredit)
-
-  const [expenses, setExpenses] = useState([])
-  const [orders, setOrders] = useState([])
-  const [payments, setPayments] = useState([])
-  const [categories, setCategories] = useState([])
-  
-  const [loadingExpenses, setLoadingExpenses] = useState(true)
-  const [loadingFinance, setLoadingFinance] = useState(true)
-  const [loadingCategories, setLoadingCategories] = useState(true)
+  const expenses = useClientStore((state) => state.expenses) ?? EMPTY_LIST
+  const orders = useClientStore((state) => state.expenseFinanceOrders) ?? EMPTY_LIST
+  const payments = useClientStore((state) => state.expenseFinancePayments) ?? EMPTY_LIST
+  const categories = useClientStore((state) => state.expenseCategories) ?? EMPTY_LIST
+  const recurringTemplates = useClientStore((state) => state.recurringExpenses) ?? EMPTY_LIST
+  const loadingExpenses = useClientStore((state) => state.expensesLoading && !state.expensesLoaded)
+  const loadingFinance = useClientStore(
+    (state) => state.expenseFinanceLoading && !state.expenseFinanceLoaded,
+  )
+  const loadingCategories = useClientStore(
+    (state) => state.expenseCategoriesLoading && !state.expenseCategoriesLoaded,
+  )
+  const loadingTemplates = useClientStore(
+    (state) => state.recurringExpensesLoading && !state.recurringExpensesLoaded,
+  )
+  const fetchExpensesData = useClientStore((state) => state.fetchExpensesData)
 
   // Form states
   const [amount, setAmount] = useState('')
@@ -73,9 +65,6 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
   const [showDatePicker, setShowDatePicker] = useState(false)
   const [accountFilter, setAccountFilter] = useState('all')
 
-  // Recurring Template state
-  const [recurringTemplates, setRecurringTemplates] = useState([])
-  const [loadingTemplates, setLoadingTemplates] = useState(true)
   const [subTab, setSubTab] = useState('logs') // 'logs' or 'recurring'
 
   // Modal form additions for recurring/km
@@ -145,111 +134,13 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
     }
   }, [category])
 
-  // 1. Subscribe to Expenses
+  // Ensure centralized store subscriptions are active (instant 0ms render when cached by App.jsx)
   useEffect(() => {
-    const q = query(collection(db, 'expenses'), orderBy('date', 'desc'), limit(500))
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }))
-        setExpenses(list)
-        setLoadingExpenses(false)
-      },
-      (err) => {
-        console.error('Error loading expenses:', err)
-        toast.error('Failed to load expenses')
-        setLoadingExpenses(false)
-      }
-    )
-    return () => unsubscribe()
-  }, [])
-
-  // Subscribe to Recurring Templates
-  useEffect(() => {
-    const q = query(collection(db, 'recurringExpenses'), orderBy('createdAt', 'desc'))
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }))
-        setRecurringTemplates(list)
-        setLoadingTemplates(false)
-      },
-      (err) => {
-        console.error('Error loading recurring templates:', err)
-        setLoadingTemplates(false)
-      }
-    )
-    return () => unsubscribe()
-  }, [])
-
-  // 2. Subscribe to Orders & Payments for Running Profit calculation
-  useEffect(() => {
-    // Listen to orders
-    const unsubscribeOrders = onSnapshot(
-      collection(db, 'orders'),
-      (snapshot) => {
-        const list = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }))
-        setOrders(list)
-      },
-      (err) => console.error('Error fetching orders:', err)
-    )
-
-    // Listen to payments
-    const unsubscribePayments = onSnapshot(
-      collection(db, 'payments'),
-      (snapshot) => {
-        const list = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }))
-        setPayments(list)
-        setLoadingFinance(false)
-      },
-      (err) => console.error('Error fetching payments:', err)
-    )
-
-    return () => {
-      unsubscribeOrders()
-      unsubscribePayments()
+    if (typeof fetchExpensesData === 'function') {
+      return fetchExpensesData()
     }
-  }, [])
-
-  // 3. Subscribe to Categories
-  useEffect(() => {
-    const docRef = doc(db, 'config', 'expenseCategories')
-    const unsubscribe = onSnapshot(
-      docRef,
-      async (snapshot) => {
-        if (snapshot.exists()) {
-          setCategories(snapshot.data().categories || [])
-          setLoadingCategories(false)
-        } else {
-          // Initialize default categories if doc does not exist
-          try {
-            await setDoc(docRef, { categories: DEFAULT_CATEGORIES })
-            setCategories(DEFAULT_CATEGORIES)
-          } catch (err) {
-            console.error('Error initializing categories:', err)
-          }
-          setLoadingCategories(false)
-        }
-      },
-      (err) => {
-        console.error('Error loading expense categories:', err)
-        setLoadingCategories(false)
-      }
-    )
-    return () => unsubscribe()
-  }, [])
+    return undefined
+  }, [fetchExpensesData])
 
   // Set default category when categories list loads
   useEffect(() => {

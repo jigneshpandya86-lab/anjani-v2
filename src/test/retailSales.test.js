@@ -5,6 +5,7 @@ import {
   consolidateRetailSales,
   normalizeDateString,
   normalizeDeliveryTime,
+  extractDeliveryTimeFromText,
   parseLocalSalesText,
   parseStructuredFormOrder,
 } from '../utils/salesBatchUtils'
@@ -567,5 +568,93 @@ Add:- Gangotri Party plot, Sama
     expect(rescued[0].items[0].sku).toBe('Anjani 200ml')
     expect(rescued[0].items[0].rate).toBe(128)
     expect(rescued[0].isConsolidatedRetail).toBeFalsy()
+  })
+
+  it('attributes venue-only drops from a WhatsApp chat screenshot to the matched header sender while preserving addresses', () => {
+    const mockClients = [
+      {
+        id: 'cli-hdr-1',
+        name: 'Shreeji Caterers',
+        displayName: 'Kamleshbhai (Shreeji Caterers)',
+        contactPerson: 'Kamleshbhai',
+        mobile: '9825011223',
+        rate: 128,
+      },
+    ]
+    const rawSales = [
+      {
+        clientName: 'Ashapuri',
+        address: 'manjalpur',
+        deliveryDate: '2026-11-28',
+        deliveryTime: '9 AM',
+        items: [{ sku: 'Anjani 200ml', qty: 50, rate: 130 }],
+      },
+      {
+        clientName: 'P. G banquet',
+        address: '',
+        deliveryDate: '2026-11-28',
+        deliveryTime: '1 PM',
+        items: [{ sku: 'Anjani 200ml', qty: 75, rate: 130 }],
+      },
+      {
+        clientName: 'Lalita party plot',
+        isVenueOnly: true,
+        address: '',
+        deliveryDate: '2026-11-28',
+        deliveryTime: '4 PM',
+        items: [{ sku: 'Anjani 200ml', qty: 50, rate: 130 }],
+      },
+    ]
+
+    const result = consolidateRetailSales(rawSales, mockClients, [], [], {
+      senderName: 'Kamleshbhai',
+      senderMobile: '+91 98250 11223',
+    })
+
+    expect(result).toHaveLength(3)
+    expect(result.every((s) => s.clientId === 'cli-hdr-1' && s.isMatched === true)).toBe(true)
+    expect(result.every((s) => s.clientName === 'Shreeji Caterers')).toBe(true)
+    expect(result[0].address).toBe('Ashapuri, manjalpur')
+    expect(result[1].address).toBe('P. G banquet')
+    expect(result[2].address).toBe('Lalita party plot')
+  })
+
+  it('prioritizes client master rate over non-explicit catalog fallback when isExplicitRate is false', () => {
+    const masterClients = [
+      {
+        id: 'C-1768282790206',
+        name: 'Annapurna Caterers',
+        mobile: '9537819795',
+        rate: 123,
+      },
+    ]
+
+    const result = consolidateRetailSales(
+      [
+        {
+          clientName: 'Annapurna Caterers',
+          mobile: '9537819795',
+          deliveryDate: '2026-12-04',
+          deliveryTime: 'Now',
+          items: [{ sku: 'Anjani 200ml', qty: 40, rate: 127, isExplicitRate: false, unit: 'Box' }],
+          totalAmount: 5080,
+          paymentMode: 'online',
+        },
+      ],
+      masterClients,
+    )
+
+    expect(result).toHaveLength(1)
+    expect(result[0].items[0].rate).toBe(123)
+    expect(result[0].totalAmount).toBe(4920)
+    expect(result[0].deliveryTime).toMatch(/\b\d{1,2}:\d{2}\s*(?:AM|PM)\b/)
+  })
+
+  it('resolves "Now", "Abhi bhejna", and "Urgent" to current IST time in normalizeDeliveryTime & extractDeliveryTimeFromText', () => {
+    const fixedNow = new Date('2026-12-04T07:19:00.000Z') // 12:49 PM IST
+    expect(normalizeDeliveryTime('Now', fixedNow)).toBe('12:49 PM')
+    expect(normalizeDeliveryTime('abhi bhejna', fixedNow)).toBe('12:49 PM')
+    expect(extractDeliveryTimeFromText('20box 200ml\nNow', fixedNow)).toBe('12:49 PM')
+    expect(extractDeliveryTimeFromText('Urgent dispatch needed', fixedNow)).toBe('12:49 PM')
   })
 })

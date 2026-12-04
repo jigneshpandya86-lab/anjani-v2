@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import React, { useState, useEffect } from 'react'
 import { useClientStore } from '../store/clientStore'
 import toast from 'react-hot-toast'
 import {
@@ -26,12 +26,15 @@ export default function StockDashboard({ onOpenReport }) {
     stockSummary,
     deleteStockEntry,
     fetchStock,
+    fetchStockRange,
     fetchStockTotal,
     recalculateStockTotal,
     loading,
+    loadingMoreStock,
   } = useClientStore()
   const [showAdd, setShowAdd] = useState(false)
   const [skuFilter, setSkuFilter] = useState('All')
+  const [movementFilter, setMovementFilter] = useState('all')
   const [isSyncing, setIsSyncing] = useState(false)
 
   const handleRecalculate = async () => {
@@ -74,7 +77,6 @@ export default function StockDashboard({ onOpenReport }) {
       return true
     }
   })
-  const MIN_VISIBLE_ITEMS = 50
 
   const toggleSkuBreakup = () => {
     setShowSkuBreakup((prev) => {
@@ -96,6 +98,12 @@ export default function StockDashboard({ onOpenReport }) {
       if (unsubTotal) unsubTotal()
     }
   }, [fetchStock, fetchStockTotal])
+
+  useEffect(() => {
+    if (startDate && fetchStockRange) {
+      fetchStockRange(startDate)
+    }
+  }, [startDate, fetchStockRange])
 
   const toDateKey = (value) => {
     if (!value) return ''
@@ -156,6 +164,10 @@ export default function StockDashboard({ onOpenReport }) {
   const filtered = stockEntries.filter((entry) => {
     const entrySku = entry.sku || DEFAULT_SKU
     if (skuFilter !== 'All' && entrySku !== skuFilter) return false
+
+    const qty = Number(entry.qty) || 0
+    if (movementFilter === 'credit' && qty <= 0) return false
+    if (movementFilter === 'debit' && qty >= 0) return false
 
     if (!startDate && !endDate) return true
     const entryDate = toDateKey(entry.date || entry.createdAt)
@@ -411,16 +423,53 @@ export default function StockDashboard({ onOpenReport }) {
 
       {/* Ledger Entries */}
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between pt-2">
-          <h3 className="text-xs font-black uppercase tracking-wide text-gray-800 flex items-center gap-1.5">
-            <History size={14} className="text-blue-500" />
-            Movement Log
-          </h3>
+        <div className="flex items-center justify-between gap-2 pt-2 flex-wrap">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-xs font-black uppercase tracking-wide text-gray-800 flex items-center gap-1.5">
+              <History size={14} className="text-blue-500" />
+              Movement Log
+            </h3>
+            <div className="inline-flex items-center bg-gray-100 rounded-md p-0.5 border border-gray-200" role="group" aria-label="Filter stock movement type">
+              <button
+                type="button"
+                onClick={() => setMovementFilter('all')}
+                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase transition-colors cursor-pointer ${
+                  movementFilter === 'all'
+                    ? 'bg-gray-900 text-white shadow-2xs'
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => setMovementFilter(movementFilter === 'credit' ? 'all' : 'credit')}
+                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase transition-colors cursor-pointer ${
+                  movementFilter === 'credit'
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'text-emerald-700 hover:bg-emerald-50'
+                }`}
+              >
+                +Credit
+              </button>
+              <button
+                type="button"
+                onClick={() => setMovementFilter(movementFilter === 'debit' ? 'all' : 'debit')}
+                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase transition-colors cursor-pointer ${
+                  movementFilter === 'debit'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'text-rose-700 hover:bg-rose-50'
+                }`}
+              >
+                -Debit
+              </button>
+            </div>
+          </div>
           <div className="text-[10px] text-gray-400 font-extrabold uppercase">
-            {filtered.length} Entries
+            {loadingMoreStock ? 'Loading history...' : `${filtered.length} Entries`}
           </div>
         </div>
-        {filtered.slice(0, MIN_VISIBLE_ITEMS).map((entry, index) => {
+        {filtered.map((entry, index) => {
           const isIncrease = entry.qty > 0
           return (
             <div

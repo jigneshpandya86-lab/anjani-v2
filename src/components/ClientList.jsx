@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react'
+import React, { useState, useMemo, useCallback, useEffect } from 'react'
 import { useClientStore } from '../store/clientStore'
 import {
   Search,
@@ -16,10 +16,25 @@ import {
 
 export default function ClientList({ onEdit, onPay, onOrder, onLedger }) {
   const clients = useClientStore((state) => state.clients)
+  const hasMoreClients = useClientStore((state) => state.hasMoreClients)
+  const loadingMoreClients = useClientStore((state) => state.loadingMoreClients)
+  const loadMoreClients = useClientStore((state) => state.loadMoreClients)
+  const searchClientsRemote = useClientStore((state) => state.searchClientsRemote)
   const updateClient = useClientStore((state) => state.updateClient)
   const [search, setSearch] = useState('')
   const [sortByDue, setSortByDue] = useState(false)
   const [showDefaultersOnly, setShowDefaultersOnly] = useState(false)
+
+  useEffect(() => {
+    const trimmed = search.trim()
+    if (!hasMoreClients || trimmed.length < 2 || typeof searchClientsRemote !== 'function') {
+      return undefined
+    }
+    const timer = setTimeout(() => {
+      searchClientsRemote(trimmed)
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [search, hasMoreClients, searchClientsRemote])
 
   const filtered = useMemo(
     () =>
@@ -116,14 +131,15 @@ export default function ClientList({ onEdit, onPay, onOrder, onLedger }) {
                 <h3 className="font-bold text-gray-900 leading-tight">
                   {client.displayName || client.name || 'Unnamed Client'}
                 </h3>
-                {client.displayName && client.name && client.displayName.toLowerCase().trim() !== client.name.toLowerCase().trim() && (
+                {client.displayName &&
+                  client.name &&
+                  !client.displayName.toLowerCase().includes(client.name.toLowerCase().trim()) && (
                   <span className="text-[11px] text-gray-500 font-medium">({client.name})</span>
                 )}
                 {client.isRegular && (
                   <span className="px-1.5 py-0.5 text-[9px] font-extrabold uppercase rounded bg-orange-100 text-orange-700 tracking-wider">Regular</span>
                 )}
               </div>
-              <p className="text-[10px] text-gray-500 font-mono">ID: {client.shortId || 'LEGACY'}</p>
               <p className="text-[11px] text-gray-500 font-semibold">Rate: ₹{Number(client.rate || 0).toLocaleString()}</p>
             </div>
             <div className="flex gap-3">
@@ -195,6 +211,18 @@ export default function ClientList({ onEdit, onPay, onOrder, onLedger }) {
           </div>
         </div>
       ))}
+      {hasMoreClients && typeof loadMoreClients === 'function' && (
+        <div className="pt-2 flex justify-center">
+          <button
+            type="button"
+            disabled={Boolean(loadingMoreClients)}
+            onClick={() => loadMoreClients()}
+            className="px-4 py-2 text-xs font-bold bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-lg border border-gray-300 transition-colors disabled:opacity-50 cursor-pointer"
+          >
+            {loadingMoreClients ? 'Loading more clients…' : 'Load More Clients'}
+          </button>
+        </div>
+      )}
     </div>
   )
 }

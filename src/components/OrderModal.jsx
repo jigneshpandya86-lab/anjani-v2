@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react'
 import { useClientStore } from '../store/clientStore'
-import { Package, Clock, IndianRupee, Image as ImageIcon, MapPinned, Plus, Trash2 } from 'lucide-react'
+import { Package, Clock, IndianRupee, Image as ImageIcon, MapPinned, Plus, Trash2, User, Check } from 'lucide-react'
 import toast from 'react-hot-toast'
 import GoogleMapPicker from './GoogleMapPicker'
 import SkuSelect from './SkuSelect'
+import ClientSelectField from './ClientSelectField'
 import { WATER_SKUS, DEFAULT_SKU, getSkuMeta } from '../constants/skus'
 import { resolveOrderInitialData } from '../utils/orderUtils'
 import { parseGoogleMapsLocation, isValidCoordinate, normalizeCoordinate } from '../utils/locationUtils'
@@ -12,6 +13,13 @@ export default function OrderModal({ orderToEdit, onClose }) {
   const clients = useClientStore((state) => state.clients)
   const addOrder = useClientStore((state) => state.addOrder)
   const updateOrder = useClientStore((state) => state.updateOrder)
+  const placedAiDrafts = useClientStore((state) => state.placedAiDrafts || {})
+  const markAiDraftPlaced = useClientStore((state) => state.markAiDraftPlaced)
+  const existingPlacedDraft =
+    orderToEdit?._aiDraftMsgId && placedAiDrafts?.[orderToEdit._aiDraftMsgId]
+      ? placedAiDrafts[orderToEdit._aiDraftMsgId]
+      : null
+  const existingOrderId = orderToEdit?.id || existingPlacedDraft?.id || ''
 
   const [formData, setFormData] = useState(() =>
     resolveOrderInitialData(orderToEdit, clients),
@@ -62,7 +70,13 @@ export default function OrderModal({ orderToEdit, onClose }) {
     }
   }, [orderToEdit, clients])
 
-  // If clients finish loading after modal mount, backfill address/location if still empty
+  // If clients finish loading after modal mount, backfill empty rate and location fields from client master
+  const getClientSkuRate = (clientObj, skuLabel) => {
+    if (!clientObj) return 0
+    const customSkuRate = clientObj.skuRates?.[skuLabel]
+    return Number(customSkuRate !== undefined && customSkuRate !== null && customSkuRate !== '' ? customSkuRate : clientObj.rate) || 0
+  }
+
   useEffect(() => {
     if (!formData.clientId || !clients.length) return
     const selectedClient = clients.find((client) => client.id === formData.clientId)
@@ -100,12 +114,27 @@ export default function OrderModal({ orderToEdit, onClose }) {
 
       return changed ? next : prev
     })
+
+    setItems((prevItems) => {
+      let anyChanged = false
+      const updated = prevItems.map((item) => {
+        if (!item.rate || Number(item.rate) <= 0) {
+          const masterRate = getClientSkuRate(selectedClient, item.sku)
+          if (masterRate > 0) {
+            anyChanged = true
+            return { ...item, rate: String(masterRate) }
+          }
+        }
+        return item
+      })
+      return anyChanged ? updated : prevItems
+    })
   }, [clients, formData.clientId])
 
   const handleClientChange = (newClientId) => {
     const selectedClient = clients.find((c) => c.id === newClientId)
+    const oldClient = clients.find((c) => c.id === formData.clientId)
     setFormData((prev) => {
-      const oldClient = clients.find((c) => c.id === prev.clientId)
       const prevAddr = String(prev.address || '').trim()
       const oldClientAddr = String(oldClient?.address || oldClient?.location || '').trim()
       const shouldUpdateAddress = !prevAddr || (oldClient && prevAddr === oldClientAddr)
@@ -118,9 +147,17 @@ export default function OrderModal({ orderToEdit, onClose }) {
       const oldClientMap = String(oldClient?.mapLink || '').trim()
       const shouldUpdateMapLink = !prevMap || (oldClient && prevMap === oldClientMap)
 
+      const prevContact = String(prev.deliveryContactPerson || '').trim()
+      const oldClientContact = String(oldClient?.contactPerson || '').trim()
+      const shouldUpdateContact = !prevContact || (oldClient && prevContact === oldClientContact)
+
       return {
         ...prev,
         clientId: newClientId,
+        deliveryContactPerson:
+          shouldUpdateContact && selectedClient?.contactPerson
+            ? selectedClient.contactPerson
+            : prev.deliveryContactPerson,
         address: shouldUpdateAddress && (selectedClient?.address || selectedClient?.location)
           ? (selectedClient.address || selectedClient.location)
           : prev.address,
@@ -142,15 +179,49 @@ export default function OrderModal({ orderToEdit, onClose }) {
     if (selectedClient) {
       setItems((prevItems) =>
         prevItems.map((item) => {
-          if (!item.rate || Number(item.rate) <= 0) {
-            const customSkuRate = selectedClient.skuRates?.[item.sku]
-            const nextRate = Number(customSkuRate ?? selectedClient.rate) || 0
+          const oldMasterRate = oldClient ? getClientSkuRate(oldClient, item.sku) : 0
+          const shouldSyncRate =
+            !item.rate ||
+            Number(item.rate) <= 0 ||
+            (oldMasterRate > 0 && Number(item.rate) === oldMasterRate)
+          if (shouldSyncRate) {
+            const nextRate = getClientSkuRate(selectedClient, item.sku)
             return nextRate > 0 ? { ...item, rate: String(nextRate) } : item
           }
           return item
         }),
       )
     }
+  }
+
+  const handleApplyClientMasterLocation = () => {
+    const selectedClient = clients.find((c) => c.id === formData.clientId)
+    if (!selectedClient) {
+      toast.error('Please select a client first')
+      return
+    }
+    const hasCoords = isValidCoordinate(selectedClient.locationLat, selectedClient.locationLng)
+    const masterLoc = selectedClient.location || selectedClient.mapLink || ''
+    const masterMap = selectedClient.mapLink || ''
+    if (!masterLoc && !masterMap && !hasCoords) {
+      toast.error('No saved location in Client Master')
+      return
+    }
+    setFormData((prev) => ({
+      ...prev,
+      ...(masterLoc ? { location: masterLoc } : {}),
+      ...(masterMap ? { mapLink: masterMap } : {}),
+      ...(hasCoords
+        ? {
+            locationLat: Number(selectedClient.locationLat),
+            locationLng: Number(selectedClient.locationLng),
+          }
+        : {}),
+      ...(!String(prev.address || '').trim() && (selectedClient.address || selectedClient.location)
+        ? { address: selectedClient.address || selectedClient.location }
+        : {}),
+    }))
+    toast.success('Loaded location from Client Master')
   }
 
   const handleItemSkuChange = (index, newSku) => {
@@ -250,8 +321,9 @@ export default function OrderModal({ orderToEdit, onClose }) {
       const primarySku =
         validItems.length === 1 ? validItems[0].sku : validItems.map((it) => it.sku).join(', ')
 
+      const { _aiDraftMsgId: draftMsgId, ...cleanFormData } = formData
       const payload = {
-        ...formData,
+        ...cleanFormData,
         items: validItems,
         totalQty,
         totalAmount,
@@ -261,16 +333,21 @@ export default function OrderModal({ orderToEdit, onClose }) {
         address: String(formData.address || '').trim(),
         location: String(formData.location || '').trim(),
         mapLink: String(formData.mapLink || '').trim(),
+        deliveryContactPerson: String(formData.deliveryContactPerson || '').trim(),
         locationLat: normalizeCoordinate(formData.locationLat),
         locationLng: normalizeCoordinate(formData.locationLng),
         proofUrl: String(formData.proofUrl || '').trim(),
       }
 
-      if (orderToEdit && orderToEdit.id) {
-        await updateOrder(orderToEdit.id, payload)
+      const linkedDraftId = orderToEdit?._aiDraftMsgId || draftMsgId
+      if (existingOrderId) {
+        await updateOrder(existingOrderId, payload)
         toast.success('Order updated successfully')
       } else {
-        await addOrder(payload)
+        const created = await addOrder(payload)
+        if (linkedDraftId && created && typeof markAiDraftPlaced === 'function') {
+          markAiDraftPlaced(linkedDraftId, created)
+        }
         toast.success('Order created successfully')
       }
       onClose()
@@ -286,34 +363,18 @@ export default function OrderModal({ orderToEdit, onClose }) {
     <div className="space-y-4">
       <div className="text-center mb-4">
         <h2 className="text-xl font-black uppercase text-gray-800 tracking-tight">
-          {orderToEdit?.id ? 'Edit Order' : 'New Order'}
+          {existingOrderId ? 'Edit Order' : 'New Order'}
         </h2>
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
         {/* Client Selector */}
-        <div>
-          <label
-            htmlFor="client-select"
-            className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1"
-          >
-            Select Client
-          </label>
-          <select
-            id="client-select"
-            required
-            className="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 outline-none font-bold text-sm focus:ring-2 focus:ring-amz-orange focus:border-amz-orange"
-            value={formData.clientId}
-            onChange={(e) => handleClientChange(e.target.value)}
-          >
-            <option value="">-- Choose Client --</option>
-            {clients.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
+        <ClientSelectField
+          selectId="client-select"
+          label="Select Client"
+          value={formData.clientId}
+          onChange={handleClientChange}
+        />
 
         {/* Zoho-Style Line Items Grid */}
         <div className="space-y-2.5">
@@ -439,6 +500,30 @@ export default function OrderModal({ orderToEdit, onClose }) {
           </div>
         </div>
 
+        {/* Optional Delivery Contact Person */}
+        <div>
+          <label
+            htmlFor="delivery-contact-input"
+            className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1"
+          >
+            Delivery Contact Person <span className="text-gray-300 font-semibold">(Optional)</span>
+          </label>
+          <div className="relative">
+            <User className="absolute left-3 top-3 w-4 h-4 text-gray-400" />
+            <input
+              id="delivery-contact-input"
+              type="text"
+              placeholder="Receiver or site contact name"
+              maxLength={80}
+              className="w-full pl-9 pr-3 py-3 bg-gray-50 rounded-xl border border-gray-200 outline-none text-sm font-medium focus:ring-2 focus:ring-amz-orange focus:border-amz-orange"
+              value={formData.deliveryContactPerson || ''}
+              onChange={(e) =>
+                setFormData({ ...formData, deliveryContactPerson: e.target.value })
+              }
+            />
+          </div>
+        </div>
+
         {/* Date & Time */}
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -454,7 +539,9 @@ export default function OrderModal({ orderToEdit, onClose }) {
               required
               className="w-full p-3 bg-gray-50 rounded-xl border border-gray-200 outline-none text-sm font-bold"
               value={formData.date}
-              onChange={(e) => setFormData({ ...formData, date: e.target.value })}
+              onChange={(e) =>
+                setFormData({ ...formData, date: e.target.value, deliveryDate: e.target.value })
+              }
             />
           </div>
           <div>
@@ -498,14 +585,27 @@ export default function OrderModal({ orderToEdit, onClose }) {
           />
         </div>
 
-        {/* Location Picker */}
+        {/* Location Picker (optional; tick button pulls from Client Master) */}
         <div>
-          <label
-            htmlFor="location-input"
-            className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1"
-          >
-            Location
-          </label>
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <label
+              htmlFor="location-input"
+              className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1"
+            >
+              Location <span className="text-gray-300 font-semibold">(Optional)</span>
+            </label>
+            {formData.clientId && (
+              <button
+                type="button"
+                onClick={handleApplyClientMasterLocation}
+                title="Use Location from Client Master"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-bold transition-colors cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                <span>Client Location</span>
+              </button>
+            )}
+          </div>
           <div className="mt-1 mb-2">
             <GoogleMapPicker initialAddress={formData.location} onChange={handleLocationChange} />
           </div>
@@ -543,13 +643,12 @@ export default function OrderModal({ orderToEdit, onClose }) {
                   Open Google Map
                 </a>
               </div>
-              {Number.isFinite(Number(formData.locationLat)) &&
-                Number.isFinite(Number(formData.locationLng)) && (
-                  <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 shrink-0">
-                    ✓ {Number(formData.locationLat).toFixed(4)},{' '}
-                    {Number(formData.locationLng).toFixed(4)}
-                  </span>
-                )}
+              {isValidCoordinate(formData.locationLat, formData.locationLng) && (
+                <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 shrink-0">
+                  ✓ {Number(formData.locationLat).toFixed(4)},{' '}
+                  {Number(formData.locationLng).toFixed(4)}
+                </span>
+              )}
             </div>
           )}
         </div>

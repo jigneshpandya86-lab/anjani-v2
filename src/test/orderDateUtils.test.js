@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { parseNaturalDate, normalizeTimeToHHmm, resolveOrderInitialData } from '../utils/orderUtils'
+import {
+  parseNaturalDate,
+  normalizeTimeToHHmm,
+  resolveOrderInitialData,
+  getEffectiveOrderDate,
+  normalizeOrderWriteData,
+} from '../utils/orderUtils'
 
 describe('parseNaturalDate helper (Strictly NO REGEX)', () => {
   const refDate = new Date('2026-11-21T12:00:00Z') // Saturday, 21 November 2026
@@ -102,5 +108,50 @@ describe('resolveOrderInitialData with natural language time', () => {
   it('handles preferredTime property gracefully', () => {
     const data = resolveOrderInitialData({ preferredTime: '4:00 PM – 5:00 PM' })
     expect(data.time).toBe('16:00')
+  })
+
+  it('prefers updated date over stale deliveryDate in getEffectiveOrderDate and resolveOrderInitialData', () => {
+    expect(getEffectiveOrderDate({ date: '2026-11-26', deliveryDate: '2026-11-25' })).toBe('2026-11-26')
+    expect(getEffectiveOrderDate({ deliveryDate: '2026-11-27' })).toBe('2026-11-27')
+    const init = resolveOrderInitialData({ clientId: 'c1', date: '2026-11-26', deliveryDate: '2026-11-25' })
+    expect(init.date).toBe('2026-11-26')
+    expect(init.deliveryDate).toBe('2026-11-26')
+  })
+
+  it('keeps deliveryDate synced with date on order updates in normalizeOrderWriteData', () => {
+    const patchOnlyDate = normalizeOrderWriteData({ date: '2026-11-26' }, true)
+    expect(patchOnlyDate.date).toBe('2026-11-26')
+    expect(patchOnlyDate.deliveryDate).toBe('2026-11-26')
+
+    const patchMismatched = normalizeOrderWriteData({ date: '2026-11-26', deliveryDate: '2026-11-25' }, true)
+    expect(patchMismatched.date).toBe('2026-11-26')
+    expect(patchMismatched.deliveryDate).toBe('2026-11-26')
+  })
+
+  it('canonicalizes shorthand and alias SKUs in normalizeOrderWriteData for create and update', () => {
+    const created = normalizeOrderWriteData(
+      {
+        items: [
+          { sku: 'Bailey 1L', qty: 5, rate: 125 },
+          { sku: 'Bisleri 1L', qty: 3, rate: 150 },
+          { sku: 'Rushi 1L', qty: 2, rate: 110 },
+          { sku: 'petli', qty: 4, rate: 130 },
+        ],
+      },
+      false,
+    )
+    expect(created.items.map((it) => it.sku)).toEqual([
+      'Bailey 1 Liter',
+      'Bisleri 1 Liter',
+      'Rushi 1 Liter',
+      'Anjani 200ml',
+    ])
+    expect(created.sku).toBe('Bailey 1 Liter, Bisleri 1 Liter, Rushi 1 Liter, Anjani 200ml')
+
+    const updatedSingle = normalizeOrderWriteData({ sku: 'Bailey 2L' }, true)
+    expect(updatedSingle.sku).toBe('Bailey 2 Liter')
+
+    const updatedHalf = normalizeOrderWriteData({ sku: 'aadho liter' }, true)
+    expect(updatedHalf.sku).toBe('Bailey 500ml')
   })
 })

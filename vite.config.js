@@ -11,7 +11,7 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       includeAssets: [
         'favicon.svg',
         'icons.svg',
@@ -92,8 +92,8 @@ export default defineConfig({
         importScripts: ['/firebase-messaging-sw.js', '/sw-share-target.js'],
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
         cleanupOutdatedCaches: true,
-        skipWaiting: true,
-        clientsClaim: true,
+        skipWaiting: false,
+        clientsClaim: false,
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/__/, /firebase-messaging-sw\.js/, /sw-share-target\.js/, /^\/share-target/],
       },

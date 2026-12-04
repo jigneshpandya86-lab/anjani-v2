@@ -1,5 +1,6 @@
 import { WATER_SKUS, DEFAULT_SKU, getSkuMeta } from '../constants/skus'
-import { normalizeCoordinate } from './locationUtils'
+import { findMatchingSku } from './skuAliasUtils'
+import { normalizeCoordinate, parseGoogleMapsLocation } from './locationUtils'
 
 export const normalizeOrderWriteData = (data = {}, isUpdate = false) => {
   const result = { ...data }
@@ -25,14 +26,35 @@ export const normalizeOrderWriteData = (data = {}, isUpdate = false) => {
     if (data.locationLng !== undefined) {
       result.locationLng = normalizeCoordinate(data.locationLng)
     }
+    if (data.deliveryContactPerson !== undefined) {
+      result.deliveryContactPerson = String(data.deliveryContactPerson || '').trim()
+    }
   } else {
-    const rawAddr = data.address === undefined ? '' : String(data.address).trim()
-    const rawLoc = data.location === undefined ? '' : String(data.location).trim()
+    const rawAddr = data.address === undefined ? '' : String(data.address || '').trim()
+    const rawLoc = data.location === undefined ? '' : String(data.location || '').trim()
     result.address = rawAddr || rawLoc
     result.location = rawLoc || rawAddr
     result.mapLink = data.mapLink === undefined ? '' : String(data.mapLink).trim()
     result.locationLat = normalizeCoordinate(data.locationLat)
     result.locationLng = normalizeCoordinate(data.locationLng)
+    result.deliveryContactPerson = String(
+      data.deliveryContactPerson ?? data.deliveryContact ?? data.contactPerson ?? '',
+    ).trim()
+  }
+
+  // Extract embedded Google Maps URL or coordinates from mapLink / location / address
+  const mapSource = [result.mapLink, result.location, result.address].filter(Boolean).join(' ')
+  if (mapSource) {
+    const parsedMap = parseGoogleMapsLocation(mapSource)
+    if (parsedMap) {
+      if (!result.mapLink && parsedMap.mapLink) {
+        result.mapLink = parsedMap.mapLink
+      }
+      if ((result.locationLat === null || result.locationLat === undefined) && parsedMap.lat !== null && parsedMap.lng !== null) {
+        result.locationLat = normalizeCoordinate(parsedMap.lat)
+        result.locationLng = normalizeCoordinate(parsedMap.lng)
+      }
+    }
   }
 
   if (data.date !== undefined) {
@@ -58,11 +80,21 @@ export const normalizeOrderWriteData = (data = {}, isUpdate = false) => {
     }
   }
 
-  if (!result.date && data.deliveryDate) {
-    result.date = data.deliveryDate
-  }
-  if (!result.deliveryDate && result.date) {
-    result.deliveryDate = result.date
+  if (isUpdate) {
+    if (data.date !== undefined && data.deliveryDate === undefined) {
+      result.deliveryDate = result.date
+    } else if (data.deliveryDate !== undefined && data.date === undefined) {
+      result.date = result.deliveryDate
+    } else if (data.date !== undefined && data.deliveryDate !== undefined && result.date && result.deliveryDate !== result.date) {
+      result.deliveryDate = result.date
+    }
+  } else {
+    if (!result.date && data.deliveryDate) {
+      result.date = data.deliveryDate
+    }
+    if (!result.deliveryDate && result.date) {
+      result.deliveryDate = result.date
+    }
   }
   if (!result.time && (data.deliveryTime || data.preferredTime || data.preferred_time)) {
     result.time = data.deliveryTime || data.preferredTime || data.preferred_time
@@ -79,9 +111,9 @@ export const normalizeOrderWriteData = (data = {}, isUpdate = false) => {
       const itQty = Number(it.qty) || 0
       const itRate = Number(it.rate) || 0
       const itSku = it.sku || DEFAULT_SKU
-      const itMeta = getSkuMeta(itSku)
+      const itMeta = findMatchingSku(itSku).sku || getSkuMeta(itSku)
       return {
-        sku: itSku,
+        sku: itMeta.label,
         qty: itQty,
         rate: itRate,
         amount: itQty * itRate,
@@ -96,6 +128,19 @@ export const normalizeOrderWriteData = (data = {}, isUpdate = false) => {
       (result.totalQty > 0 ? Math.round((result.totalAmount / result.totalQty) * 100) / 100 : 0)
     result.sku =
       result.items.length === 1 ? result.items[0].sku : result.items.map((it) => it.sku).join(', ')
+  } else if (data.sku !== undefined) {
+    const rawSku = String(data.sku || '').trim()
+    if (!rawSku) {
+      result.sku = DEFAULT_SKU
+    } else if (!rawSku.includes(',')) {
+      const meta = findMatchingSku(rawSku).sku || getSkuMeta(rawSku)
+      result.sku = meta.label
+    } else {
+      result.sku = rawSku
+        .split(',')
+        .map((part) => (findMatchingSku(part.trim()).sku || getSkuMeta(part.trim())).label)
+        .join(', ')
+    }
   }
 
   return result
@@ -185,9 +230,48 @@ export const normalizeOrderDoc = (raw = {}) => {
       raw.googleMap ||
       '',
     mapLink: raw.mapLink || raw.googleMap || '',
+    deliveryContactPerson: String(
+      raw.deliveryContactPerson || raw.deliveryContact || raw.contactPerson || '',
+    ).trim(),
     locationLat: normalizeCoordinate(raw.locationLat ?? raw.lat),
     locationLng: normalizeCoordinate(raw.locationLng ?? raw.lng),
   }
+}
+
+export const getEffectiveOrderDate = (order) => {
+  if (!order) return ''
+  const raw = order.date || order.orderDate || order.deliveryDate || ''
+  if (!raw) return ''
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (
+      trimmed.length >= 10 &&
+      trimmed[4] === '-' &&
+      trimmed[7] === '-' &&
+      Number.isFinite(Number(trimmed.slice(0, 4))) &&
+      Number.isFinite(Number(trimmed.slice(5, 7))) &&
+      Number.isFinite(Number(trimmed.slice(8, 10)))
+    ) {
+      return trimmed.slice(0, 10)
+    }
+    const parsedNat = parseNaturalDate(trimmed)
+    if (parsedNat) return parsedNat
+    const parsed = new Date(trimmed)
+    if (!Number.isNaN(parsed.getTime())) {
+      return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`
+    }
+    return trimmed
+  }
+  const d =
+    typeof raw.toDate === 'function'
+      ? raw.toDate()
+      : Number.isFinite(raw.seconds)
+        ? new Date(raw.seconds * 1000)
+        : raw instanceof Date
+          ? raw
+          : new Date(raw)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 export const getOrderSortTime = (o) => {
@@ -222,6 +306,7 @@ export const resolveOrderInitialData = (orderToEdit, clients = []) => {
       address: '',
       location: '',
       mapLink: '',
+      deliveryContactPerson: '',
       locationLat: null,
       locationLng: null,
       proofUrl: '',
@@ -281,15 +366,25 @@ export const resolveOrderInitialData = (orderToEdit, clients = []) => {
 
   const resolvedTime = normalizeTimeToHHmm(rawTime, localTime)
 
+  const resolvedDate = orderToEdit.date || orderToEdit.orderDate || orderToEdit.deliveryDate || localDate
+  const resolvedDeliveryContactPerson = String(
+    orderToEdit.deliveryContactPerson ||
+    orderToEdit.deliveryContact ||
+    orderToEdit.contactPerson ||
+    selectedClient?.contactPerson ||
+    ''
+  ).trim()
+
   return {
     clientId,
-    date: orderToEdit.date || orderToEdit.deliveryDate || orderToEdit.orderDate || localDate,
+    date: resolvedDate,
     time: resolvedTime,
     deliveryTime: orderToEdit.deliveryTime || resolvedTime,
-    deliveryDate: orderToEdit.deliveryDate || orderToEdit.date || orderToEdit.orderDate || localDate,
+    deliveryDate: resolvedDate,
     address: resolvedAddress,
     location: resolvedLocation,
     mapLink: resolvedMapLink,
+    deliveryContactPerson: resolvedDeliveryContactPerson,
     locationLat: lat,
     locationLng: lng,
     proofUrl: orderToEdit.proofUrl || '',
@@ -637,5 +732,35 @@ export function normalizeTimeToHHmm(rawTime, fallback = '') {
   }
 
   return fallback
+}
+
+/**
+ * Extracts total boxes/units across modern multi-SKU (`items[]`) and legacy (`totalQty`, `qty`, `boxes`, `quantity`) order documents.
+ */
+export function getOrderBoxes(order) {
+  if (!order) return 0
+  const directQty = Number(order.totalQty ?? order.qty ?? order.boxes ?? order.quantity)
+  if (directQty > 0) return directQty
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    return order.items.reduce((sum, it) => sum + (Number(it.qty) || 0), 0)
+  }
+  return 0
+}
+
+/**
+ * Extracts total amount across modern (`totalAmount`, `items[]`) and legacy (`amount`, `boxes * rate`) order documents.
+ */
+export function getOrderTotalAmount(order) {
+  if (!order) return 0
+  const direct = Number(order.totalAmount ?? order.amount)
+  if (direct > 0) return direct
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    const itemsSum = order.items.reduce(
+      (sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0),
+      0,
+    )
+    if (itemsSum > 0) return itemsSum
+  }
+  return getOrderBoxes(order) * (Number(order.rate) || 0)
 }
 

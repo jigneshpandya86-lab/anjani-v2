@@ -41,6 +41,10 @@ export const buildSimpleInvoicePdfFile = ({
 
   const grandTotal =
     Number(order.totalAmount) || items.reduce((sum, it) => sum + it.amount, 0)
+  const totalBoxes = items.reduce((sum, it) => sum + (Number(it.qty) || 0), 0)
+  const totalUnitLabel = items.every((it) => it.unit === 'Boxes')
+    ? totalBoxes === 1 ? 'Box' : 'Boxes'
+    : totalBoxes === 1 ? 'Unit' : 'Units'
   const orderId = order.orderId || order.id || 'NA'
   const issuedAt = new Date().toLocaleString('en-IN')
   const invoiceDateTime = `${order.date || '-'} ${order.time || ''}`.trim()
@@ -171,8 +175,8 @@ export const buildSimpleInvoicePdfFile = ({
     '1 w',
     `350 ${totalBoxY} 205 36 re S`,
     '0 0 0 rg',
-    textAt(362, totalBoxY + 13, 10, 'Total'),
-    boldAt(440, totalBoxY + 13, 12, `INR ${grandTotal.toLocaleString('en-IN')}`),
+    textAt(358, totalBoxY + 13, 9, `Total (${totalBoxes} ${totalUnitLabel})`),
+    boldAt(458, totalBoxY + 13, 11, `INR ${grandTotal.toLocaleString('en-IN')}`),
 
     // FOOTER
     '0.7 0.7 0.7 RG',

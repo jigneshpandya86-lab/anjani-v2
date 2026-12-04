@@ -16,6 +16,7 @@ import {
   Sun,
   CalendarDays,
   Phone,
+  PhoneCall,
   MapPin,
   Navigation,
   Droplets,
@@ -29,9 +30,9 @@ import {
 } from 'lucide-react'
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage'
 import { app } from '../firebase-config'
-import { WATER_SKUS, DEFAULT_SKU, getSkuMeta } from '../constants/skus'
+import { DEFAULT_SKU, getSkuMeta } from '../constants/skus'
 import { getNormalizedOrderStatus, normalizeTimeToHHmm } from '../utils/orderUtils'
-import { isValidCoordinate, isValidMapLink } from '../utils/locationUtils'
+import { extractGoogleMapsUrl, isValidCoordinate, isValidMapLink } from '../utils/locationUtils'
 import { checkIsDayTime } from '../services/taskService'
 import { sendBackgroundSms } from '../services/leadSmsService'
 
@@ -47,7 +48,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
   const userRole = useClientStore((state) => state.userRole)
   const [filter, setFilter] = useState('OpenConfirm')
   const [dateFilter, setDateFilter] = useState('All')
-  const [skuFilter, setSkuFilter] = useState('All')
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedMonth, setSelectedMonth] = useState('')
   const [showPeriodPicker, setShowPeriodPicker] = useState(false)
@@ -216,6 +216,10 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
         order.address || order.deliveryAddress || order.location || order.locationName || ''
       ).trim()
       if (directAddr) {
+        const embeddedUrl = extractGoogleMapsUrl(directAddr)
+        if (isValidMapLink(embeddedUrl)) {
+          return embeddedUrl
+        }
         return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directAddr)}`
       }
       // 4. Fall back to client master location
@@ -228,6 +232,10 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
       }
       const addr = getDisplayAddress(order)
       if (addr) {
+        const embeddedAddrUrl = extractGoogleMapsUrl(addr)
+        if (isValidMapLink(embeddedAddrUrl)) {
+          return embeddedAddrUrl
+        }
         return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`
       }
       return null
@@ -313,10 +321,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
               : normStatus === filter
           const matchesDate = doesMatchDateFilter(o)
           const orderItems = o.items || []
-          const matchesSku =
-            skuFilter === 'All' ||
-            (o.sku || DEFAULT_SKU) === skuFilter ||
-            orderItems.some((it) => (it.sku || DEFAULT_SKU) === skuFilter)
           const searchLower = searchQuery.toLowerCase()
           const qtyText = String(o.totalQty ?? o.qty ?? o.boxes ?? o.quantity ?? '')
           const skuText = String(o.sku || '').toLowerCase()
@@ -328,7 +332,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
             qtyText.includes(searchLower) ||
             skuText.includes(searchLower) ||
             itemsText.includes(searchLower)
-          return matchesStatus && matchesDate && matchesSku && matchesSearch
+          return matchesStatus && matchesDate && matchesSearch
         })
         .sort((a, b) => {
           const [aPrio, aDate, aTime] = getOrderSortKey(a)
@@ -376,7 +380,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
     [
       orders,
       filter,
-      skuFilter,
       searchQuery,
       getDisplayName,
       getDisplayMobile,
@@ -430,7 +433,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
         addressSection += `\n*Map Link:* ${mapsUrl}`
       }
 
-      const msg = `🚚 *NEW DELIVERY ASSIGNMENT*\n\n*ID:* ${order.orderId || 'N/A'}\n*Client:* ${getDisplayName(order)}\n*Mobile:* ${getDisplayMobile(order)}\n*Date:* ${order.date || 'TBD'} at ${order.time || 'TBD'}\n\n*Items to Deliver:*\n${itemsListText}*Total Qty:* ${totalQty} Boxes/Cases\n*Total Value:* ₹${totalAmount.toLocaleString('en-IN')}\n\n${addressSection}`
+      const contactPerson = String(order.deliveryContactPerson || '').trim()
+      const contactLine = contactPerson ? `*Delivery Contact:* ${contactPerson}\n` : ''
+      const msg = `🚚 *NEW DELIVERY ASSIGNMENT*\n\n*ID:* ${order.orderId || 'N/A'}\n*Client:* ${getDisplayName(order)}\n${contactLine}*Mobile:* ${getDisplayMobile(order)}\n*Date:* ${order.date || 'TBD'} at ${order.time || 'TBD'}\n\n*Items to Deliver:*\n${itemsListText}*Total Qty:* ${totalQty} Boxes/Cases\n*Total Value:* ₹${totalAmount.toLocaleString('en-IN')}\n\n${addressSection}`
       window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank')
     },
     [getDisplayName, getDisplayMobile, getDisplayAddress, getMapsUrl, clients],
@@ -546,6 +551,36 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
     [getDisplayMobile],
   )
 
+  const getDeliveryContactPhone = useCallback((order) => {
+    const direct = String(
+      order?.deliveryContactPhone || order?.deliveryContactMobile || order?.contactMobile || ''
+    ).trim()
+    const directDigits = Array.from(direct).filter((ch) => ch >= '0' && ch <= '9').join('')
+    if (directDigits.length >= 10) return directDigits.slice(-10)
+
+    const contactText = String(order?.deliveryContactPerson || '').trim()
+    if (!contactText) return ''
+    const digits = Array.from(contactText).filter((ch) => ch >= '0' && ch <= '9').join('')
+    if (digits.length >= 10) return digits.slice(-10)
+    return ''
+  }, [])
+
+  const callDeliveryContact = useCallback(
+    (order) => {
+      const contactPhone = getDeliveryContactPhone(order)
+      if (!contactPhone) {
+        toast.error(
+          order?.deliveryContactPerson
+            ? `Mobile number not found for ${order.deliveryContactPerson}`
+            : 'Delivery contact number not found'
+        )
+        return
+      }
+      window.open(`tel:${contactPhone}`, '_self')
+    },
+    [getDeliveryContactPhone],
+  )
+
   const handleDelete = useCallback(
     async (order) => {
       const label = order.orderId || order.id
@@ -639,34 +674,47 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
       <div className="w-full max-w-full min-w-0 flex gap-1.5 overflow-x-auto pb-2 scrollbar-hide items-center">
         {[
           { key: 'OpenConfirm', label: 'Open / Confirm', count: openConfirmCount },
+          { key: 'Delivered', label: 'Delivered' },
+          { key: 'Roster', kind: 'action', label: 'Roster', onClick: shareDispatchPlan },
           { key: 'Pending', label: 'Open' },
           { key: 'Confirmed', label: 'Confirmed' },
-          { key: 'Delivered', label: 'Delivered' },
           { key: 'All', label: 'All' },
-        ].map(({ key, label, count }) => (
-          <button
-            key={key}
-            onClick={() => setFilter(key)}
-            className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-[0.18em] whitespace-nowrap transition-all inline-flex items-center gap-1.5 ${
-              filter === key
-                ? 'bg-[#131921] text-[#ff9900]'
-                : 'bg-white text-gray-400 border border-gray-200'
-            }`}
-          >
-            <span>{label}</span>
-            {count !== undefined && count > 0 && (
-              <span
-                className={`px-1.5 py-0.5 rounded-full text-[8px] font-black leading-none ${
-                  filter === key
-                    ? 'bg-[#ff9900] text-gray-900'
-                    : 'bg-amber-100 text-amber-800'
-                }`}
-              >
-                {count}
-              </span>
-            )}
-          </button>
-        ))}
+        ].map(({ key, kind, label, count, onClick }) =>
+          kind === 'action' ? (
+            <button
+              key={key}
+              type="button"
+              onClick={onClick}
+              className="bg-[#25D366] text-white px-2.5 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider whitespace-nowrap flex items-center gap-1 shadow-sm active:scale-95 shrink-0"
+            >
+              <Smartphone size={12} /> {label}
+            </button>
+          ) : (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilter(key)}
+              className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-[0.18em] whitespace-nowrap transition-all inline-flex items-center gap-1.5 shrink-0 ${
+                filter === key
+                  ? 'bg-[#131921] text-[#ff9900]'
+                  : 'bg-white text-gray-400 border border-gray-200'
+              }`}
+            >
+              <span>{label}</span>
+              {count !== undefined && count > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[8px] font-black leading-none ${
+                    filter === key
+                      ? 'bg-[#ff9900] text-gray-900'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {count}
+                </span>
+              )}
+            </button>
+          ),
+        )}
 
         <span className="h-5 w-px bg-gray-200 shrink-0" />
 
@@ -724,13 +772,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     : 'Month'}
           </span>
           <ChevronDown size={10} className={`transition-transform duration-200 ${showPeriodPicker ? 'rotate-180' : ''}`} />
-        </button>
-
-        <button
-          onClick={shareDispatchPlan}
-          className="bg-[#25D366] text-white px-2.5 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider whitespace-nowrap flex items-center gap-1 shadow-sm active:scale-95"
-        >
-          <Smartphone size={12} /> Roster
         </button>
       </div>
 
@@ -836,44 +877,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
         </div>
       )}
 
-      {/* SKU Filter Bar */}
-      <div className="w-full max-w-full min-w-0 flex items-center gap-1.5 overflow-x-auto pb-1.5 scrollbar-hide">
-        <span className="text-[9px] font-black uppercase text-gray-400 tracking-wider shrink-0">
-          SKU:
-        </span>
-        <button
-          type="button"
-          onClick={() => setSkuFilter('All')}
-          className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-wide shrink-0 border transition-all ${
-            skuFilter === 'All'
-              ? 'bg-[#131921] text-[#ff9900] border-[#131921]'
-              : 'bg-white text-gray-500 border-gray-200 hover:bg-gray-50'
-          }`}
-        >
-          All SKUs
-        </button>
-        {WATER_SKUS.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => setSkuFilter(s.label)}
-            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-wide shrink-0 border transition-all ${
-              skuFilter === s.label
-                ? s.brand === 'Bailey'
-                  ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
-                  : s.brand === 'Bisleri'
-                  ? 'bg-teal-700 text-white border-teal-700 shadow-xs'
-                  : s.brand === 'Rushi'
-                  ? 'bg-amber-700 text-white border-amber-700 shadow-xs'
-                  : 'bg-blue-700 text-white border-blue-700 shadow-xs'
-                : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
-            }`}
-          >
-            {s.label}
-          </button>
-        ))}
-      </div>
-
       {filteredOrders.length === 0 ? (
         <div className="bg-white p-10 rounded-3xl text-center border-2 border-dashed border-gray-100 text-gray-400 font-bold italic space-y-3">
           <p>
@@ -946,6 +949,11 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                 <h3 className="font-black text-gray-900 text-lg mt-2 leading-none">
                   {getDisplayName(order)}
                 </h3>
+                {order.deliveryContactPerson && (
+                  <p className="text-[11px] font-semibold text-gray-500 mt-1">
+                    👤 Contact: {order.deliveryContactPerson}
+                  </p>
+                )}
               </div>
               <div className="text-right">
                 <p className="text-xl font-black text-[#ff9900]">
@@ -998,36 +1006,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     </span>
                   )
                 })()}
-              </div>
-              <div className="flex items-center gap-2">
-                {userRole === 'admin' && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onRecordPayment?.(order)
-                    }}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-700 border border-emerald-200 text-[9px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs"
-                    title="Record payment"
-                  >
-                    <HandCoins size={12} />
-                    Pay
-                  </button>
-                )}
-                {/* Allow Nilesh and delivery staff as well as admin to take invoice PDF copies */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onShareInvoice?.(order)
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-700 border border-indigo-200 text-[10px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs"
-                  title="Invoice PDF / WhatsApp"
-                  aria-label="Invoice PDF"
-                >
-                  <FileText size={14} />
-                  PDF
-                </button>
               </div>
             </div>
 
@@ -1082,39 +1060,43 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
               className="flex flex-wrap justify-between items-center gap-2 pt-1 border-t border-gray-50"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="w-full min-w-0 flex items-center gap-1 flex-nowrap overflow-x-auto scrollbar-hide">
                 <button
                   onClick={() => shareOrder(order)}
-                  className="bg-[#25D366]/10 text-[#25D366] p-2 rounded-xl"
+                  className="bg-[#25D366]/10 text-[#25D366] p-1.5 rounded-xl shrink-0"
                   title="Share details"
                 >
-                  <Smartphone size={16} />
+                  <Smartphone size={14} />
                 </button>
                 {order.status !== 'Delivered' && (
                   <button
                     onClick={() => callClient(order)}
-                    className="bg-green-50 text-green-600 p-2 rounded-xl"
+                    className="bg-green-50 text-green-600 p-1.5 rounded-xl shrink-0"
                     title="Call client"
+                    aria-label="Call client"
                   >
-                    <Phone size={16} />
+                    <Phone size={14} />
                   </button>
                 )}
-                {/* 1-tap invoice PDF copy for staff and admin */}
-                <button
-                  type="button"
-                  onClick={() => onShareInvoice?.(order)}
-                  className="bg-indigo-50 hover:bg-indigo-100 text-indigo-600 p-2 rounded-xl active:scale-95 transition-all cursor-pointer shadow-2xs"
-                  title="Invoice PDF / WhatsApp"
-                  aria-label="Invoice PDF"
-                >
-                  <FileText size={16} />
-                </button>
+                {order.status !== 'Delivered' &&
+                  Boolean(String(order.deliveryContactPerson || '').trim() || getDeliveryContactPhone(order)) && (
+                  <button
+                    type="button"
+                    onClick={() => callDeliveryContact(order)}
+                    className="bg-sky-50 hover:bg-sky-100 text-sky-700 px-1.5 py-1 rounded-xl active:scale-95 transition-all cursor-pointer shadow-2xs inline-flex items-center gap-1 shrink-0"
+                    title={`Call delivery contact${order.deliveryContactPerson ? `: ${order.deliveryContactPerson}` : ''}`}
+                    aria-label="Call delivery contact"
+                  >
+                    <PhoneCall size={12} />
+                    <span className="text-[9px] font-black leading-none">Contact</span>
+                  </button>
+                )}
                 {userRole === 'admin' && (
                   <>
                     <button
                       onClick={() => attachDeliveryProof(order.id)}
                       disabled={uploadingProofOrderId === order.id}
-                      className={`${order.proofUrl ? 'bg-blue-100 text-blue-600' : 'bg-amber-50 text-amber-600'} p-2 rounded-xl`}
+                      className={`${order.proofUrl ? 'bg-blue-100 text-blue-600' : 'bg-amber-50 text-amber-600'} p-1.5 rounded-xl shrink-0`}
                       title={
                         order.proofUrl
                           ? 'Replace delivery proof photo'
@@ -1122,9 +1104,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                       }
                     >
                       {uploadingProofOrderId === order.id ? (
-                        <Loader2 size={16} className="animate-spin" />
+                        <Loader2 size={14} className="animate-spin" />
                       ) : (
-                        <Paperclip size={16} />
+                        <Paperclip size={14} />
                       )}
                     </button>
                     <input
@@ -1138,24 +1120,52 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     />
                     <button
                       onClick={() => onEdit(order)}
-                      className="bg-blue-50 text-blue-500 p-2 rounded-xl"
+                      className="bg-blue-50 text-blue-500 p-1.5 rounded-xl shrink-0"
                     >
-                      <Edit2 size={16} />
+                      <Edit2 size={14} />
                     </button>
                     <button
                       onClick={() => onCopy(order)}
-                      className="bg-gray-100 text-gray-500 p-2 rounded-xl"
+                      className="bg-gray-100 text-gray-500 p-1.5 rounded-xl shrink-0"
                     >
-                      <Copy size={16} />
+                      <Copy size={14} />
                     </button>
                     <button
                       onClick={() => handleDelete(order)}
-                      className="bg-red-50 text-red-500 p-2 rounded-xl"
+                      className="bg-red-50 text-red-500 p-1.5 rounded-xl shrink-0"
+                      title="Delete order"
+                      aria-label="Delete order"
                     >
-                      <Trash2 size={16} />
+                      <Trash2 size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onRecordPayment?.(order)
+                      }}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-700 border border-emerald-200 text-[9px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
+                      title="Record payment"
+                    >
+                      <HandCoins size={11} />
+                      Pay
                     </button>
                   </>
                 )}
+                {/* Allow Nilesh and delivery staff as well as admin to take invoice PDF copies */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onShareInvoice?.(order)
+                  }}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-700 border border-indigo-200 text-[9px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
+                  title="Invoice PDF / WhatsApp"
+                  aria-label="Invoice PDF"
+                >
+                  <FileText size={11} />
+                  PDF
+                </button>
               </div>
 
               {/* Status Action / Indicator */}

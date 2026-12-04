@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
-import toast, { Toaster, ToastBar } from 'react-hot-toast'
+import toast, { Toaster, ToastBar, useToasterStore } from 'react-hot-toast'
 import { useClientStore } from './store/clientStore'
 import {
   ShoppingCart,
@@ -26,8 +26,6 @@ import {
   Sparkles,
   Wallet,
   Droplets,
-  IndianRupee,
-  ArrowRightLeft,
   UserCheck,
   Bot,
   RefreshCw,
@@ -66,6 +64,7 @@ import CustomerLedgerReportModal from './components/CustomerLedgerReportModal'
 import NetworkStatusBar from './components/NetworkStatusBar'
 import { parseShareTargetUrl, getLatestSharedRecord } from './utils/shareTargetUtils'
 import { processAiBillImage } from './utils/aiImageHelper'
+import { subscribePwaUpdate, applyPendingPwaUpdate } from './utils/pwaUpdate'
 import { parseGoogleMapsLocation, extractGoogleMapsUrl, normalizeCoordinate } from './utils/locationUtils'
 import {
   isMobileOrNative,
@@ -110,6 +109,46 @@ const getInitialTab = () => {
   return 'orders'
 }
 
+export function AutoDismissToastGuard() {
+  const { toasts } = useToasterStore()
+  const timersRef = useRef(new Map())
+
+  useEffect(() => {
+    const activeIds = new Set()
+    for (const t of toasts) {
+      if (!t || !t.visible || t.type === 'loading') continue
+      activeIds.add(t.id)
+      if (!timersRef.current.has(t.id)) {
+        const timeoutMs = Math.min(Math.max(Number(t.duration) || 2500, 1500), 4000)
+        const handle = setTimeout(() => {
+          timersRef.current.delete(t.id)
+          toast.dismiss(t.id)
+        }, timeoutMs)
+        timersRef.current.set(t.id, handle)
+      }
+    }
+
+    for (const [id, handle] of timersRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        clearTimeout(handle)
+        timersRef.current.delete(id)
+      }
+    }
+  }, [toasts])
+
+  useEffect(() => {
+    const map = timersRef.current
+    return () => {
+      for (const handle of map.values()) {
+        clearTimeout(handle)
+      }
+      map.clear()
+    }
+  }, [])
+
+  return null
+}
+
 function App() {
   const NOTIFICATION_READ_STORAGE_PREFIX = 'anjani-notification-read-v1'
   const [activeTab, setActiveTabState] = useState(getInitialTab)
@@ -150,6 +189,9 @@ function App() {
   )
   const [pendingLeadAction, setPendingLeadAction] = useState(null)
   const [incomingSharedLead, setIncomingSharedLead] = useState(null)
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false)
+
+  useEffect(() => subscribePwaUpdate(setPwaUpdateAvailable), [])
   // ─────────────────────────────────────────
   // AUTH — DO NOT MODIFY WITHOUT TEAM REVIEW
   // ─────────────────────────────────────────
@@ -162,6 +204,7 @@ function App() {
     fetchStockTotal,
     fetchPaymentSettings,
     fetchAiSettings,
+    fetchExpensesData,
     aiDrawerOpen,
     setAiDrawerOpen,
     orders,
@@ -641,7 +684,7 @@ function App() {
     if (!user) return undefined // AUTH: do not remove — prevents data fetch for unauthenticated users
 
     const unsubOrders = fetchOrders()
-    let unsubClients, unsubStock, unsubStockTotal
+    let unsubClients, unsubStock, unsubStockTotal, unsubExpenseData
     fetchPaymentSettings()
     fetchAiSettings()
 
@@ -649,6 +692,9 @@ function App() {
       unsubClients = fetchClients()
       unsubStock = fetchStock()
       unsubStockTotal = fetchStockTotal()
+      if (typeof fetchExpensesData === 'function') {
+        unsubExpenseData = fetchExpensesData()
+      }
     }
 
     return () => {
@@ -656,8 +702,9 @@ function App() {
       if (unsubClients) unsubClients()
       if (unsubStock) unsubStock()
       if (unsubStockTotal) unsubStockTotal()
+      if (unsubExpenseData) unsubExpenseData()
     }
-  }, [fetchClients, fetchOrders, fetchStock, fetchStockTotal, fetchPaymentSettings, fetchAiSettings, user, userRole])
+  }, [fetchClients, fetchOrders, fetchStock, fetchStockTotal, fetchPaymentSettings, fetchAiSettings, fetchExpensesData, user, userRole])
 
   // AUTH: signs out the current user and clears session
   const handleLogout = async () => {
@@ -1118,6 +1165,42 @@ function App() {
     return userRole === 'admin' || isAdmin
   })
 
+  const handleAiOpenPaymentModal = (prefill, { closeDrawer = false } = {}) => {
+    if (prefill?.clientId) {
+      const client = clients.find((c) => c.id === prefill.clientId)
+      setPayClient(client || {})
+    } else if (prefill?.clientName) {
+      const client = clients.find(
+        (c) => c.name?.toLowerCase() === prefill.clientName.toLowerCase(),
+      )
+      setPayClient(client || { name: prefill.clientName })
+    } else if (prefill && typeof prefill === 'object' && prefill.id) {
+      setPayClient(prefill)
+    } else {
+      setPayClient({})
+    }
+    setPaymentPrefill(prefill || null)
+    if (closeDrawer) setAiDrawerOpen(false)
+  }
+
+  const handleAiOpenModal = (target, payload = {}, { closeDrawer = false } = {}) => {
+    if (target === 'new_expense_modal') {
+      setActiveTab('expenses')
+      setAddExpenseOpen(true)
+    } else if (target === 'customer_ledger_modal') {
+      setLedgerClientId(payload?.client?.id || clients[0]?.id || '')
+      setLedgerModalOpen(true)
+    } else if (target === 'accounts_ledger_modal') {
+      setAccountsLedgerModalOpen(true)
+    } else if (target === 'stock_report_modal') {
+      setStockModalOpen(true)
+    } else if (target === 'new_client_modal') {
+      setClientPrefill(payload?.prefill || null)
+      setAddClientOpen(true)
+    }
+    if (closeDrawer) setAiDrawerOpen(false)
+  }
+
   // AUTH: show loading screen while Firebase resolves the auth state on startup
   if (authLoading) {
     return (
@@ -1139,6 +1222,7 @@ function App() {
 
   return (
     <div className="min-h-screen bg-[#f8f9fa] font-sans">
+      <AutoDismissToastGuard />
       <Toaster
         position="top-center"
         toastOptions={{
@@ -1396,23 +1480,18 @@ function App() {
                 onClose={() => setActiveTab('orders')}
                 initialMode={aiInitialMode}
                 onNavigateTab={(tab) => setActiveTab(tab)}
-                onOpenPaymentModal={(prefill) => {
-                  if (prefill?.clientId) {
-                    const client = clients.find((c) => c.id === prefill.clientId)
-                    setPayClient(client || null)
-                  } else if (prefill?.clientName) {
-                    const client = clients.find(
-                      (c) => c.name?.toLowerCase() === prefill.clientName.toLowerCase()
-                    )
-                    setPayClient(client || { name: prefill.clientName })
-                  } else {
-                    setPayClient({})
-                  }
-                  setPaymentPrefill(prefill)
+                onOpenPaymentModal={(prefill) => handleAiOpenPaymentModal(prefill)}
+                onOpenAddClient={(prefill) => {
+                  setClientPrefill(prefill || null)
+                  setAddClientOpen(true)
+                }}
+                onOpenEditClient={(client) => {
+                  setEditClient(client || null)
                 }}
                 onOpenOrderModal={(order) => {
                   setEditOrder(order)
                 }}
+                onOpenModal={(target, payload) => handleAiOpenModal(target, payload)}
                 onShareInvoice={handleOrderInvoiceWhatsApp}
               />
             </div>
@@ -1510,7 +1589,7 @@ function App() {
                           await Promise.all(regs.map((r) => r.unregister()))
                         }
                       } catch (_e) {}
-                      window.location.reload(true)
+                      window.location.reload()
                     }
                   }}
                   className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-orange-50 hover:bg-orange-100 text-[#ff9900] border border-orange-200 text-xs font-bold transition-all cursor-pointer shadow-2xs"
@@ -1777,24 +1856,13 @@ function App() {
           isOpen={aiDrawerOpen}
           onClose={handleCloseAiDrawer}
           initialMode={aiInitialMode}
-          onNavigateTab={(tab) => setActiveTab(tab)}
-          onOpenPaymentModal={(prefill) => {
-            if (prefill?.clientId) {
-              const client = clients.find((c) => c.id === prefill.clientId)
-              setPayClient(client || null)
-            } else if (prefill?.clientName) {
-              const client = clients.find(
-                (c) => c.name?.toLowerCase() === prefill.clientName?.toLowerCase(),
-              )
-              setPayClient(client || null)
-            } else if (prefill && typeof prefill === 'object' && prefill.id) {
-              setPayClient(prefill)
-            } else {
-              setPayClient(null)
-            }
-            setPaymentPrefill(prefill || null)
+          onNavigateTab={(tab) => {
+            setActiveTab(tab)
             setAiDrawerOpen(false)
           }}
+          onOpenPaymentModal={(prefill) =>
+            handleAiOpenPaymentModal(prefill, { closeDrawer: true })
+          }
           onOpenAddClient={(prefill) => {
             setClientPrefill(prefill || null)
             setAddClientOpen(true)
@@ -1808,41 +1876,36 @@ function App() {
             setEditOrder(order)
             setAiDrawerOpen(false)
           }}
+          onOpenModal={(target, payload) =>
+            handleAiOpenModal(target, payload, { closeDrawer: true })
+          }
           onShareInvoice={handleOrderInvoiceWhatsApp}
         />
       )}
-
-      {/* Floating Contextual AI Assistant Trigger Button (Uniform across other pages at bottom-40, hidden on AI page) */}
-      {activeTab !== 'ai' && (
-        <button
-          type="button"
-          onClick={() => setActiveTab('ai')}
-          className="fixed right-4 bottom-40 z-[998] bg-[#131921] hover:bg-black text-[#ff9900] border border-[#ff9900]/80 h-11 w-11 sm:h-12 sm:w-12 rounded-full shadow-lg shadow-black/30 flex items-center justify-center active:scale-90 transition-all cursor-pointer group"
-          aria-label="Open Contextual AI Assistant"
-          title={
-            activeTab === 'orders'
-              ? 'AI Voice & Sales Order'
-              : activeTab === 'clients'
-                ? 'AI Add Client / Scan Card'
-                : activeTab === 'payments'
-                  ? 'AI Payment Entry / UPI Receipt'
-                  : activeTab === 'accounts'
-                    ? 'AI Staff Custody & Handover'
-                    : 'AI Assistant'
-          }
+      {pwaUpdateAvailable && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[1250] bg-[#131921] text-white border border-[#ff9900]/70 rounded-full px-3.5 py-1.5 shadow-xl flex items-center gap-2.5 text-xs"
         >
-          {activeTab === 'orders' ? (
-            <ShoppingCart size={20} className="text-[#ff9900] group-hover:rotate-6 transition-transform" />
-          ) : activeTab === 'clients' ? (
-            <UserPlus size={20} className="text-[#ff9900] group-hover:rotate-6 transition-transform" />
-          ) : activeTab === 'payments' ? (
-            <IndianRupee size={20} className="text-[#ff9900] group-hover:rotate-6 transition-transform" />
-          ) : activeTab === 'accounts' ? (
-            <ArrowRightLeft size={20} className="text-[#ff9900] group-hover:rotate-6 transition-transform" />
-          ) : (
-            <Sparkles size={20} className="text-[#ff9900] group-hover:rotate-12 transition-transform" />
-          )}
-        </button>
+          <Sparkles size={14} className="text-[#ff9900] shrink-0" />
+          <span className="font-semibold whitespace-nowrap">New app update ready</span>
+          <button
+            type="button"
+            onClick={() => applyPendingPwaUpdate()}
+            className="px-2.5 py-0.5 rounded-full bg-[#ff9900] hover:bg-orange-400 text-gray-950 font-black cursor-pointer transition-colors"
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss update notice"
+            onClick={() => setPwaUpdateAvailable(false)}
+            className="p-0.5 text-gray-400 hover:text-white cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
     </div>
   )

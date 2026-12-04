@@ -172,12 +172,14 @@ export async function deleteStaffMember(employeeId) {
  */
 export async function recordStaffAdvance({
   employeeId,
-  employeeName = 'Nilesh',
+  employeeName = '',
   amount,
   sourceAccountId = 'counter',
   date = new Date(),
   note = '',
   salaryMonth = '',
+  linkedExpenseId = '',
+  skipAccountDebit = false,
 }) {
   const numAmount = Number(amount)
   if (!employeeId) throw new Error('Employee ID is required')
@@ -190,7 +192,7 @@ export async function recordStaffAdvance({
 
   const advancePayload = {
     employeeId,
-    employeeName,
+    employeeName: employeeName || employeeId,
     type: 'advance',
     amount: numAmount,
     sourceAccountId,
@@ -199,6 +201,7 @@ export async function recordStaffAdvance({
     salaryMonth: effectiveMonth,
     status: 'active', // 'active' until deducted in a salary settlement
     settledInSalaryId: null,
+    ...(linkedExpenseId ? { linkedExpenseId: String(linkedExpenseId) } : {}),
     createdAt: serverTimestamp(),
   }
 
@@ -216,9 +219,9 @@ export async function recordStaffAdvance({
     { merge: true },
   )
 
-  // 3. Double-entry balance debit from the source account
+  // 3. Double-entry balance debit from the source account (skip when already debited by a linked expense)
   const accountToDebit = sourceAccountId === 'custody_deduction' ? employeeId : sourceAccountId
-  if (accountToDebit) {
+  if (!skipAccountDebit && accountToDebit) {
     await setDoc(
       ACCOUNTS_SUMMARY_DOC,
       {
@@ -275,6 +278,91 @@ export async function deleteStaffTransaction(transactionId) {
   }
 
   await deleteDoc(ref)
+}
+
+/**
+ * Edit/update an existing staff advance transaction and atomically reconcile
+ * employee advanceBalance and payout account balances when amount or account changes.
+ */
+export async function updateStaffTransaction(transactionId, updates = {}) {
+  if (!transactionId) throw new Error('Transaction ID is required')
+  const ref = doc(db, 'staff_transactions', transactionId)
+  const snap = await getDoc(ref)
+  if (!snap.exists()) {
+    throw new Error('Staff advance transaction not found')
+  }
+
+  const data = snap.data()
+  const { employeeId, status, type, skipAccountDebit } = data
+  const oldAmount = Number(data.amount) || 0
+  const newAmount = updates.amount !== undefined ? Number(updates.amount) : oldAmount
+  if (!newAmount || newAmount <= 0) {
+    throw new Error('Valid advance amount is required')
+  }
+
+  const oldSource = data.sourceAccountId || 'counter'
+  const newSource = updates.sourceAccountId ? String(updates.sourceAccountId).trim() : oldSource
+  const amountDiff = newAmount - oldAmount
+
+  const patch = {
+    updatedAt: serverTimestamp(),
+  }
+  if (updates.amount !== undefined) patch.amount = newAmount
+  if (updates.sourceAccountId !== undefined) patch.sourceAccountId = newSource
+  if (updates.note !== undefined) patch.note = String(updates.note || '').trim()
+  if (updates.date !== undefined) {
+    const effectiveDate = updates.date instanceof Date ? updates.date : new Date(updates.date)
+    if (!Number.isNaN(effectiveDate.getTime())) {
+      patch.date = Timestamp.fromDate(effectiveDate)
+      patch.salaryMonth =
+        updates.salaryMonth ||
+        `${effectiveDate.getFullYear()}-${String(effectiveDate.getMonth() + 1).padStart(2, '0')}`
+    }
+  } else if (updates.salaryMonth !== undefined) {
+    patch.salaryMonth = String(updates.salaryMonth)
+  }
+
+  const isActiveAdvance = (type === 'advance' || !type) && (status === 'active' || !status)
+  if (isActiveAdvance) {
+    if (amountDiff !== 0 && employeeId) {
+      await setDoc(
+        doc(db, 'staff', employeeId),
+        {
+          advanceBalance: increment(amountDiff),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      )
+    }
+
+    if (!skipAccountDebit) {
+      const oldAcc = oldSource === 'custody_deduction' ? employeeId : oldSource
+      const newAcc = newSource === 'custody_deduction' ? employeeId : newSource
+      if (oldAcc === newAcc) {
+        if (amountDiff !== 0 && newAcc) {
+          await setDoc(
+            ACCOUNTS_SUMMARY_DOC,
+            { balances: { [newAcc]: increment(-amountDiff) }, updatedAt: serverTimestamp() },
+            { merge: true },
+          )
+        }
+      } else {
+        const balanceUpdates = {}
+        if (oldAcc && oldAmount > 0) balanceUpdates[oldAcc] = increment(oldAmount)
+        if (newAcc && newAmount > 0) balanceUpdates[newAcc] = increment(-newAmount)
+        if (Object.keys(balanceUpdates).length > 0) {
+          await setDoc(
+            ACCOUNTS_SUMMARY_DOC,
+            { balances: balanceUpdates, updatedAt: serverTimestamp() },
+            { merge: true },
+          )
+        }
+      }
+    }
+  }
+
+  await updateDoc(ref, patch)
+  return { id: transactionId, ...data, ...patch }
 }
 
 /**
@@ -558,6 +646,102 @@ export async function deleteSalarySettlement(settlementId, employeeId) {
   // 6. Delete settlement record
   await deleteDoc(settlementRef)
   return true
+}
+
+/**
+ * Edit an existing monthly salary settlement record and reconcile payout account,
+ * linked expense, and staff advanceBalance atomically.
+ */
+export async function updateSalarySettlement(settlementId, updates = {}) {
+  if (!settlementId) throw new Error('Settlement ID is required')
+  const settlementRef = doc(db, 'salary_settlements', settlementId)
+  const snap = await getDoc(settlementRef)
+  if (!snap.exists()) {
+    throw new Error('Salary settlement record not found')
+  }
+
+  const data = snap.data()
+  const baseSalary = updates.baseSalary !== undefined ? Number(updates.baseSalary) || 0 : (Number(data.baseSalary) || 0)
+  const incentives = updates.incentives !== undefined ? Number(updates.incentives) || 0 : (Number(data.incentives) || 0)
+  const overtime = updates.overtime !== undefined ? Number(updates.overtime) || 0 : (Number(data.overtime) || 0)
+  const advancesDeducted = updates.advancesDeducted !== undefined ? Number(updates.advancesDeducted) || 0 : (Number(data.advancesDeducted) || 0)
+  const otherDeductions = updates.otherDeductions !== undefined ? Number(updates.otherDeductions) || 0 : (Number(data.otherDeductions) || 0)
+  const month = updates.month !== undefined ? String(updates.month || data.month) : (data.month || '')
+  const payoutAccountId = updates.payoutAccountId !== undefined ? String(updates.payoutAccountId || data.payoutAccountId || 'counter') : (data.payoutAccountId || 'counter')
+  const note = updates.note !== undefined ? String(updates.note || '').trim() : (data.note || '')
+
+  const { grossEarnings, totalDeductions, netPayable } = calculateSalaryBreakdown({
+    baseSalary,
+    incentives,
+    overtime,
+    advancesDeducted,
+    otherDeductions,
+  })
+
+  const oldNet = Number(data.netPaid) || 0
+  const oldAccount = data.payoutAccountId || 'counter'
+  const netDiff = netPayable - oldNet
+
+  if (oldAccount === payoutAccountId) {
+    if (netDiff !== 0 && payoutAccountId) {
+      await setDoc(
+        ACCOUNTS_SUMMARY_DOC,
+        { balances: { [payoutAccountId]: increment(-netDiff) }, updatedAt: serverTimestamp() },
+        { merge: true },
+      )
+    }
+  } else {
+    const balanceUpdates = {}
+    if (oldAccount && oldNet > 0) balanceUpdates[oldAccount] = increment(oldNet)
+    if (payoutAccountId && netPayable > 0) balanceUpdates[payoutAccountId] = increment(-netPayable)
+    if (Object.keys(balanceUpdates).length > 0) {
+      await setDoc(
+        ACCOUNTS_SUMMARY_DOC,
+        { balances: balanceUpdates, updatedAt: serverTimestamp() },
+        { merge: true },
+      )
+    }
+  }
+
+  const advDiff = advancesDeducted - (Number(data.advancesDeducted) || 0)
+  if (advDiff !== 0 && data.employeeId) {
+    await setDoc(
+      doc(db, 'staff', data.employeeId),
+      { advanceBalance: increment(-advDiff), updatedAt: serverTimestamp() },
+      { merge: true },
+    )
+  }
+
+  if (data.expenseId) {
+    try {
+      await updateDoc(doc(db, 'expenses', data.expenseId), {
+        amount: grossEarnings,
+        accountId: payoutAccountId,
+        narration: `Salary Payout - ${data.employeeName || data.employeeId} (${formatSalaryMonth(month)})`,
+        note: `Base: ₹${baseSalary} + Extra: ₹${incentives + overtime} - Advance: ₹${advancesDeducted}${note ? ` (${note})` : ''}`,
+        updatedAt: serverTimestamp(),
+      })
+    } catch (err) {
+      console.warn('[StaffSalary] Error updating linked salary expense:', err)
+    }
+  }
+
+  const patch = {
+    month,
+    baseSalary,
+    incentives,
+    overtime,
+    advancesDeducted,
+    otherDeductions,
+    grossEarnings,
+    totalDeductions,
+    netPaid: netPayable,
+    payoutAccountId,
+    note,
+    updatedAt: serverTimestamp(),
+  }
+  await updateDoc(settlementRef, patch)
+  return { id: settlementId, ...data, ...patch }
 }
 
 /**

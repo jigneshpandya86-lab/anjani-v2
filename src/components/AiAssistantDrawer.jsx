@@ -41,12 +41,13 @@ import {
   ThumbsDown,
 } from 'lucide-react'
 import { getFunctions, httpsCallable } from 'firebase/functions'
-import { collection, addDoc, updateDoc, doc, serverTimestamp, getDocs, query as firestoreQuery, where, orderBy, limit } from 'firebase/firestore'
+import { collection, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, Timestamp, getDocs, query as firestoreQuery, where, orderBy, limit } from 'firebase/firestore'
 import toast from 'react-hot-toast'
 import { app, db, auth } from '../firebase-config'
 import { useClientStore } from '../store/clientStore'
-import { WATER_SKUS } from '../constants/skus'
-import { getAccountMeta } from '../constants/accounts'
+import { WATER_SKUS, getSkuMeta } from '../constants/skus'
+import { findMatchingSku } from '../utils/skuAliasUtils'
+import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
 import { processAiBillImage } from '../utils/aiImageHelper'
 import {
   consolidateRetailSales,
@@ -54,10 +55,22 @@ import {
   normalizeDeliveryTime,
   extractDeliveryTimeFromText,
 } from '../utils/salesBatchUtils'
-import { findBestExistingClientMatch, findMatchingClient } from '../utils/clientMatchingUtils'
-import { ensureEnglishText, sanitizeClientForEnglish, isMerchantOrSelfName } from '../utils/textUtils'
-import { extractGoogleMapsUrl, normalizeCoordinate } from '../utils/locationUtils'
-import { getRecentSkuPrice, formatPaymentNarration, normalizeTimeToHHmm } from '../utils/orderUtils'
+import { findMatchingClient, findMatchingClients, detectSurnameOnlySubstitution } from '../utils/clientMatchingUtils'
+import {
+  extractIndianMobileNumbers,
+  selectClientPayloadForAi,
+  tryBuildFastMobileOrder,
+} from '../utils/mobileOrderFastPath'
+import { ensureEnglishText, sanitizeClientForEnglish, isMerchantOrSelfName, normalizeDigits } from '../utils/textUtils'
+import { extractGoogleMapsUrl, normalizeCoordinate, parseGoogleMapsLocation } from '../utils/locationUtils'
+import {
+  getRecentSkuPrice,
+  formatPaymentNarration,
+  normalizeTimeToHHmm,
+  getEffectiveOrderDate,
+  getOrderBoxes,
+  getOrderTotalAmount,
+} from '../utils/orderUtils'
 import {
   getMainMenuMessage,
   startChatbotFlow,
@@ -73,12 +86,98 @@ import {
   buildTaskWhatsAppUrl,
   recordTaskFollowUpHistory,
 } from '../services/taskService'
-import { sendBackgroundSms, normalizeIndianPhone } from '../services/leadSmsService'
+import {
+  sendBackgroundSms,
+  normalizeIndianPhone,
+  buildLeadWhatsAppMessage,
+  buildInitialSmsMessage,
+  getLeadPhone,
+} from '../services/leadSmsService'
 import {
   buildSimpleInvoicePdfFile,
   buildLedgerPdf,
+  buildStaffStatementPdf,
+  buildAccountsLedgerPdf,
+  buildSalarySlipPdf,
+  buildTabularReportPdf,
   shareOrDownloadPdf,
 } from '../utils/pdf'
+import {
+  resolveLedgerDateRange,
+  fetchCustomerLedgerData,
+  fetchPaginatedDocs,
+  getTxDate,
+  getLedgerTxDelta,
+} from '../utils/ledgerData'
+
+export const AI_SESSION_STORAGE_KEY = 'anjani_ai_session_v1'
+export const AI_UPLOADED_IMAGES_STORAGE_KEY = 'anjani_ai_uploaded_images_v1'
+
+const getIstTodayStr = () =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+
+const digitsOnly = (value) =>
+  Array.from(normalizeDigits(String(value || '')))
+    .filter((ch) => ch >= '0' && ch <= '9')
+    .join('')
+
+function readUploadedImagesFromSession() {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return []
+    const raw = window.sessionStorage.getItem(AI_UPLOADED_IMAGES_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((img) => img && typeof img === 'object' && img.imageRefId && img.base64)
+      .slice(-5)
+  } catch {
+    return []
+  }
+}
+
+function persistUploadedImagesToSession(imagesList) {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return
+    const list = Array.isArray(imagesList) ? imagesList.filter((img) => img && img.imageRefId && img.base64).slice(-3) : []
+    if (list.length === 0) {
+      window.sessionStorage.removeItem(AI_UPLOADED_IMAGES_STORAGE_KEY)
+      return
+    }
+    try {
+      window.sessionStorage.setItem(AI_UPLOADED_IMAGES_STORAGE_KEY, JSON.stringify(list))
+    } catch {
+      try {
+        window.sessionStorage.setItem(AI_UPLOADED_IMAGES_STORAGE_KEY, JSON.stringify(list.slice(-1)))
+      } catch {
+        // Ignore quota / privacy mode errors
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readAiSessionState() {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return null
+    const raw = window.sessionStorage.getItem(AI_SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    return {
+      ...parsed,
+      messages: Array.isArray(parsed.messages)
+        ? parsed.messages.map((m) => ({
+            ...m,
+            timestamp: m?.timestamp ? new Date(m.timestamp) : new Date(),
+          }))
+        : [],
+    }
+  } catch {
+    return null
+  }
+}
 
 export const SPEECH_LANGUAGES = [
   { code: 'en-IN', label: 'English', short: 'EN', hint: 'English (India)' },
@@ -94,6 +193,7 @@ export default function AiAssistantDrawer({
   onOpenOrderModal,
   onOpenAddClient,
   onOpenEditClient,
+  onOpenModal,
   onShareInvoice,
   initialMode,
   isPage = false,
@@ -102,6 +202,7 @@ export default function AiAssistantDrawer({
   const messagesEndRef = useRef(null)
   const messagesContainerRef = useRef(null)
   const inputRef = useRef(null)
+  const uploadedImagesRef = useRef(readUploadedImagesFromSession())
 
   const clients = useClientStore((state) => state.clients)
   const orders = useClientStore((state) => state.orders)
@@ -109,23 +210,42 @@ export default function AiAssistantDrawer({
   const stockTotal = useClientStore((state) => state.stockTotal)
   const stockEntries = useClientStore((state) => state.stockEntries)
   const addStockBatch = useClientStore((state) => state.addStockBatch)
+  const recalculateStockTotal = useClientStore((state) => state.recalculateStockTotal)
+  const deleteStockEntry = useClientStore((state) => state.deleteStockEntry)
   const createBatchSales = useClientStore((state) => state.createBatchSales)
   const createBatchAccountEntries = useClientStore((state) => state.createBatchAccountEntries)
   const updateOrder = useClientStore((state) => state.updateOrder)
+  const deleteOrder = useClientStore((state) => state.deleteOrder)
   const updateClient = useClientStore((state) => state.updateClient)
   const addClient = useClientStore((state) => state.addClient)
+  const hasMoreClients = useClientStore((state) => state.hasMoreClients)
+  const searchClientsRemote = useClientStore((state) => state.searchClientsRemote)
   const addPayment = useClientStore((state) => state.addPayment)
+  const updatePaymentAccountEntry = useClientStore((state) => state.updatePaymentAccountEntry)
   const deletePayment = useClientStore((state) => state.deletePayment)
   const addOrder = useClientStore((state) => state.addOrder)
   const addExpense = useClientStore((state) => state.addExpense)
+  const expenseCategories = useClientStore((state) => state.expenseCategories)
   const deleteAccountExpense = useClientStore((state) => state.deleteAccountExpense)
   const updateAccountExpense = useClientStore((state) => state.updateAccountExpense)
   const recordAccountTransfer = useClientStore((state) => state.recordAccountTransfer)
+  const updateAccountTransfer = useClientStore((state) => state.updateAccountTransfer)
   const deleteAccountTransfer = useClientStore((state) => state.deleteAccountTransfer)
+  const updateAccountBalanceDirect = useClientStore((state) => state.updateAccountBalanceDirect)
   const recordStaffAdvance = useClientStore((state) => state.recordStaffAdvance)
+  const updateStaffTransaction = useClientStore((state) => state.updateStaffTransaction)
+  const deleteStaffTransaction = useClientStore((state) => state.deleteStaffTransaction)
+  const settleStaffSalary = useClientStore((state) => state.settleStaffSalary)
+  const updateSalarySettlement = useClientStore((state) => state.updateSalarySettlement)
+  const deleteSalarySettlement = useClientStore((state) => state.deleteSalarySettlement)
+  const restoreExcessAdvance = useClientStore((state) => state.restoreExcessAdvance)
+  const addStaffMember = useClientStore((state) => state.addStaffMember)
+  const updateStaffProfile = useClientStore((state) => state.updateStaffProfile)
+  const deleteStaffMember = useClientStore((state) => state.deleteStaffMember)
   const staffList = useClientStore((state) => state.staffList)
   const accountsSummary = useClientStore((state) => state.accountsSummary)
   const staffTransactions = useClientStore((state) => state.staffTransactions || [])
+  const salarySettlements = useClientStore((state) => state.salarySettlements || [])
   const jobs = useClientStore((state) => state.jobs || [])
   const fetchJobs = useClientStore((state) => state.fetchJobs)
   const addStaffJob = useClientStore((state) => state.addStaffJob)
@@ -135,13 +255,107 @@ export default function AiAssistantDrawer({
   const aiPrefillPrompt = useClientStore((state) => state.aiPrefillPrompt)
   const aiPrefillFile = useClientStore((state) => state.aiPrefillFile)
   const aiMemories = useClientStore((state) => state.aiMemories)
+  const addAiMemory = useClientStore((state) => state.addAiMemory)
+  const deleteAiMemory = useClientStore((state) => state.deleteAiMemory)
   const addAiFeedback = useClientStore((state) => state.addAiFeedback)
   const fetchAiFeedbacks = useClientStore((state) => state.fetchAiFeedbacks)
   const clearAllAiFeedbacks = useClientStore((state) => state.clearAllAiFeedbacks)
   const aiFeedbacks = useClientStore((state) => state.aiFeedbacks)
   const leads = useClientStore((state) => state.leads || [])
   const updateLead = useClientStore((state) => state.updateLead)
+  const deleteLead = useClientStore((state) => state.deleteLead)
   const fetchLeads = useClientStore((state) => state.fetchLeads)
+
+  const getAvailableStaffDirectory = () =>
+    staffList && staffList.length > 0
+      ? staffList
+      : (DEFAULT_ACCOUNTS || [])
+          .filter((a) => a.type === 'custody')
+          .map((a) => ({ id: a.id, name: a.name || a.shortLabel || a.id, mobile: '' }))
+
+  const resolveStaffMemberFromText = (rawText) => {
+    const lower = String(rawText || '').toLowerCase().trim()
+    if (!lower) return null
+    const dir = getAvailableStaffDirectory()
+    return (
+      dir.find((s) => {
+        const sid = String(s.id || '').toLowerCase()
+        const sname = String(s.name || '').toLowerCase()
+        return (sid && sid === lower) || (sname && sname === lower)
+      }) ||
+      dir.find((s) => {
+        const sid = String(s.id || '').toLowerCase()
+        const sname = String(s.name || '').toLowerCase()
+        const firstToken = sname.split(/\s+/)[0]
+        return (
+          (sid && lower.includes(sid)) ||
+          (sname && lower.includes(sname)) ||
+          (firstToken && firstToken.length >= 3 && lower.includes(firstToken))
+        )
+      }) ||
+      null
+    )
+  }
+
+  // Dynamically builds all staff custody balance entries without hardcoding staff IDs
+  const getCustodyAccountEntries = (balancesMap = accountsSummary) => {
+    const summary = balancesMap || {}
+    const dir = getAvailableStaffDirectory()
+    const seen = new Set()
+    const entries = []
+
+    for (const s of dir) {
+      if (!s || s.active === false) continue
+      const id = String(s.id || '').trim()
+      if (!id || id === 'counter' || id === 'bank' || seen.has(id)) continue
+      seen.add(id)
+      const label = s.name || getAccountMeta(id).shortLabel || id
+      const bal = Number(summary[id] ?? summary[id.toLowerCase()] ?? 0)
+      entries.push({ id, label, balance: bal })
+    }
+
+    for (const [key, rawVal] of Object.entries(summary)) {
+      if (!key || key === 'counter' || key === 'bank' || seen.has(key)) continue
+      if (typeof rawVal !== 'number' && Number.isNaN(Number(rawVal))) continue
+      seen.add(key)
+      entries.push({
+        id: key,
+        label: getAccountMeta(key).shortLabel || key,
+        balance: Number(rawVal) || 0,
+      })
+    }
+
+    return entries
+  }
+
+  // Zero-regex helper to resolve payment custody account ID from explicit value or text notes
+  const resolvePaymentCustodyAccount = (rawAccountId, rawNotesText = '', method = '') => {
+    const rawLower = String(rawAccountId || '').toLowerCase().trim()
+    if (rawLower === 'bank' || rawLower === 'upi' || rawLower === 'online') return 'bank'
+    if (rawLower === 'counter') return 'counter'
+    if (rawAccountId) {
+      const explicitStaff = resolveStaffMemberFromText(rawAccountId)
+      if (explicitStaff?.id) return explicitStaff.id
+    }
+    const modeLower = String(method || '').toLowerCase().trim()
+    if (modeLower !== 'online' && modeLower !== 'upi' && rawNotesText) {
+      const staffFromNotes = resolveStaffMemberFromText(rawNotesText)
+      if (staffFromNotes?.id) return staffFromNotes.id
+    }
+    return ''
+  }
+
+  const formatAccountDisplayLabel = (accountId) => {
+    const cleanId = String(accountId || '').trim()
+    if (!cleanId) return 'Counter Cash'
+    if (cleanId === 'bank') return 'Bank / UPI'
+    if (cleanId === 'counter') return 'Counter Cash'
+    const matchedStaff = resolveStaffMemberFromText(cleanId)
+    if (matchedStaff?.name) return `${matchedStaff.name} (Staff Custody)`
+    return getAccountMeta(cleanId).name || cleanId
+  }
+  const storePlacedAiDrafts = useClientStore((state) => state.placedAiDrafts || {})
+  const markAiDraftPlaced = useClientStore((state) => state.markAiDraftPlaced)
 
   const [activeChatbotFlow, setActiveChatbotFlow] = useState(null)
 
@@ -166,7 +380,8 @@ export default function AiAssistantDrawer({
   })
   const [isReportingBadOutput, setIsReportingBadOutput] = useState(false)
 
-  const [inputMessage, setInputMessage] = useState('')
+  const [initialSessionCache] = useState(() => readAiSessionState())
+  const [inputMessage, setInputMessage] = useState(() => initialSessionCache?.inputMessage || '')
   const [selectedFile, setSelectedFile] = useState(null)
   const [filePreview, setFilePreview] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -174,14 +389,48 @@ export default function AiAssistantDrawer({
   const [isPaymentMode, setIsPaymentMode] = useState(false)
   const [isClientMode, setIsClientMode] = useState(false)
   const [isAccountsMode, setIsAccountsMode] = useState(false)
-  const [inwardedBills, setInwardedBills] = useState({})
-  const [processedSalesBatches, setProcessedSalesBatches] = useState({})
-  const [createdClients, setCreatedClients] = useState({})
-  const [recordedPayments, setRecordedPayments] = useState({})
-  const [recordedExpenses, setRecordedExpenses] = useState({})
-  const [placedOrders, setPlacedOrders] = useState({})
-  const [executedCompounds, setExecutedCompounds] = useState({})
+  const [inwardedBills, setInwardedBills] = useState(() => initialSessionCache?.inwardedBills || {})
+  const [loggedBillExpenses, setLoggedBillExpenses] = useState({})
+  const [processedSalesBatches, setProcessedSalesBatches] = useState(() => initialSessionCache?.processedSalesBatches || {})
+  const [createdClients, setCreatedClients] = useState(() => initialSessionCache?.createdClients || {})
+  const [recordedPayments, setRecordedPayments] = useState(() => initialSessionCache?.recordedPayments || {})
+  const [recordedExpenses, setRecordedExpenses] = useState(() => initialSessionCache?.recordedExpenses || {})
+  const [recordedAdvances, setRecordedAdvances] = useState(() => initialSessionCache?.recordedAdvances || {})
+  const [placedOrders, setPlacedOrders] = useState(() => initialSessionCache?.placedOrders || {})
+  const [executedCompounds, setExecutedCompounds] = useState(() => initialSessionCache?.executedCompounds || {})
   const [executingCompoundId, setExecutingCompoundId] = useState(null)
+  const inFlightActionsRef = useRef(new Set())
+  const completedActionsRef = useRef(new Set())
+  const [inFlightActions, setInFlightActions] = useState({})
+
+  // Synchronously prevents duplicate submissions from rapid double-taps before React re-renders
+  const runIdempotentAction = async (actionKey, fn, { alreadyDone = false } = {}) => {
+    if (
+      !actionKey ||
+      alreadyDone ||
+      completedActionsRef.current.has(actionKey) ||
+      inFlightActionsRef.current.has(actionKey)
+    ) {
+      return undefined
+    }
+    inFlightActionsRef.current.add(actionKey)
+    setInFlightActions((prev) => ({ ...prev, [actionKey]: true }))
+    try {
+      const res = await fn()
+      if (res !== false) {
+        completedActionsRef.current.add(actionKey)
+      }
+      return res
+    } finally {
+      inFlightActionsRef.current.delete(actionKey)
+      setInFlightActions((prev) => {
+        if (!prev[actionKey]) return prev
+        const next = { ...prev }
+        delete next[actionKey]
+        return next
+      })
+    }
+  }
   const [createdTasks, setCreatedTasks] = useState({})
   const [sentFollowUps, setSentFollowUps] = useState({})
   const [sendingFollowUpId, setSendingFollowUpId] = useState(null)
@@ -196,7 +445,54 @@ export default function AiAssistantDrawer({
   const [sentRosters, setSentRosters] = useState({})
   const [sentStatements, setSentStatements] = useState({})
 
-  const [messages, setMessages] = useState([])
+  const [messages, setMessages] = useState(() => initialSessionCache?.messages || [])
+
+  // Preserve active AI chat & typed draft across Android OS background memory discards
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return
+      const hasState = (messages && messages.length > 0) || Boolean(inputMessage)
+      if (!hasState) {
+        window.sessionStorage.removeItem(AI_SESSION_STORAGE_KEY)
+        return
+      }
+      const serializableMessages = (messages || []).slice(-30).map((m) => {
+        const nextMsg = { ...m }
+        if (typeof nextMsg.imagePreview === 'string' && nextMsg.imagePreview.length > 120000) {
+          nextMsg.imagePreview = null
+        }
+        return nextMsg
+      })
+      window.sessionStorage.setItem(
+        AI_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          inputMessage,
+          messages: serializableMessages,
+          placedOrders,
+          recordedPayments,
+          recordedExpenses,
+          recordedAdvances,
+          createdClients,
+          inwardedBills,
+          processedSalesBatches,
+          executedCompounds,
+        })
+      )
+    } catch {
+      // Ignore quota / privacy mode errors
+    }
+  }, [
+    inputMessage,
+    messages,
+    placedOrders,
+    recordedPayments,
+    recordedExpenses,
+    recordedAdvances,
+    createdClients,
+    inwardedBills,
+    processedSalesBatches,
+    executedCompounds,
+  ])
 
   const [isDictating, setIsDictating] = useState(false)
   const dictatingActiveRef = useRef(false)
@@ -297,6 +593,93 @@ export default function AiAssistantDrawer({
     }
     return null
   }, [messages])
+
+  const getPlacedOrderForMsg = (msgId) =>
+    (msgId ? (placedOrders[msgId] || storePlacedAiDrafts?.[msgId]) : null) || null
+
+  // Check if assistant message holds an interactive draft awaiting Save/Confirm
+  const isUnconfirmedDraftMsg = (msg) => {
+    if (!msg) return false
+    if (msg.type === 'order_draft_updated') {
+      return msg.data?.draftMsgId ? !getPlacedOrderForMsg(msg.data.draftMsgId) : true
+    }
+    if (!msg.data) return false
+    if (msg.type === 'order_draft') return !getPlacedOrderForMsg(msg.id)
+    if (msg.type === 'receive_payment') return !recordedPayments[msg.paymentId || msg.id]
+    if (msg.type === 'compound_action') return !executedCompounds[msg.compoundId || msg.id]
+    if (msg.type === 'create_client') return !createdClients[msg.clientId || msg.id]
+    if (msg.type === 'vendor_bill') return !inwardedBills[msg.id]
+    if (msg.type === 'retail_sales') return !processedSalesBatches[msg.id]
+    if (msg.type === 'accounts_cash') return !processedSalesBatches[msg.id] && !recordedExpenses[msg.id]
+    if (msg.type === 'record_expense') return !recordedExpenses[msg.expenseId || msg.id]
+    if (msg.type === 'staff_advance') return !recordedAdvances[msg.id]
+    return false
+  }
+
+  const IMPERATIVE_CHIP_ACTIONS = new Set([
+    'confirm_latest_payment',
+    'confirm_latest_expense',
+    'save_celebration_now',
+    'pick_phone_contact',
+    'pick_contact_celebration',
+    'pick_contact_lead',
+    'open_order_modal',
+    'open_add_client_modal',
+    'book_order',
+    'download_invoice_pdf',
+    'open_feedback_modal',
+    'manual_feedback_check',
+    'clear_all_feedback',
+    'confirm_delete_order',
+    'confirm_delete_staff',
+  ])
+
+  const IMPERATIVE_CHIP_PREFIXES = ['open_url:', 'create_order:', 'share_invoice:']
+
+  const isImperativeChip = (chip) => {
+    if (!chip) return false
+    if (chip.isPrimary === true || chip.isImperative === true) return true
+    const act = chip.action
+    if (typeof act !== 'string' || !act) return false
+    return IMPERATIVE_CHIP_ACTIONS.has(act) || IMPERATIVE_CHIP_PREFIXES.some((prefix) => act.startsWith(prefix))
+  }
+
+  // Cards with built-in interactive action bars never render duplicate floating top chips
+  const SELF_CONTAINED_ACTION_CARDS = new Set([
+    'dispatch_roster',
+    'invoice_ready',
+    'statement_ready',
+    'order_draft',
+    'receive_payment',
+    'create_client',
+    'staff_advance',
+  ])
+
+  const shouldShowAiFollowUps = (msg, lastAsstMsg) =>
+    Boolean(
+      msg &&
+      msg.sender === 'assistant' &&
+      msg === lastAsstMsg &&
+      !isUnconfirmedDraftMsg(msg) &&
+      Array.isArray(msg.followUps) &&
+      msg.followUps.length > 0
+    )
+
+  const getVisibleMessageChips = (msg, lastAsstMsg) => {
+    if (!Array.isArray(msg?.chips) || msg.chips.length === 0) return []
+    const isConfirmedDraft =
+      (msg.type === 'receive_payment' && Boolean(recordedPayments[msg.paymentId || msg.id])) ||
+      (msg.type === 'order_draft' && Boolean(getPlacedOrderForMsg(msg.id))) ||
+      (msg.type === 'create_client' && Boolean(createdClients[msg.clientId || msg.id]))
+    if (isConfirmedDraft) return []
+    if (!msg.isMainMenu && msg.data && SELF_CONTAINED_ACTION_CARDS.has(msg.type)) {
+      return []
+    }
+    if (!isUnconfirmedDraftMsg(msg) && Array.isArray(msg.followUps) && msg.followUps.length > 0 && !msg.isMainMenu && !msg.flowState) {
+      return msg.chips.filter((c) => isImperativeChip(c))
+    }
+    return msg.chips
+  }
 
   const handleReportBadOutput = async (targetMsg) => {
     if (!targetMsg || targetMsg.sender !== 'assistant') return
@@ -813,7 +1196,7 @@ export default function AiAssistantDrawer({
 
     try {
       toast.loading('Optimizing image tokens...', { id: 'compress-img' })
-      const processed = await processAiBillImage(file, 1280, 0.85)
+      const processed = await processAiBillImage(file, 1024, 0.75)
       toast.dismiss('compress-img')
       setSelectedFile(processed)
       setFilePreview(processed.dataUrl)
@@ -926,6 +1309,118 @@ export default function AiAssistantDrawer({
     inputRef.current?.focus()
   }
 
+  const buildStockSummaryPayload = ({ skuFilter = 'all', movementType = '', limitCount = 0 } = {}) => {
+    const summary = stockSummary || {}
+    const skuList = Array.isArray(WATER_SKUS) ? WATER_SKUS : []
+    const requestedSku =
+      skuFilter && String(skuFilter).toLowerCase() !== 'all'
+        ? getSkuMeta(skuFilter)?.label || skuFilter
+        : ''
+
+    const rawStockItems = skuList
+      .filter((s) => !requestedSku || s.label.toLowerCase() === requestedSku.toLowerCase())
+      .map((s) => {
+        const rawVal = summary[s.label]
+        const qty =
+          rawVal !== undefined && rawVal !== null
+            ? Number(typeof rawVal === 'object' ? rawVal.currentStock : rawVal) || 0
+            : (stockEntries || []).reduce((acc, entry) => {
+                const entryLabel = getSkuMeta(entry.sku || 'Anjani 200ml')?.label
+                return entryLabel === s.label ? acc + (Number(entry.qty) || 0) : acc
+              }, 0)
+        return {
+          sku: s.id || s.label,
+          label: s.label,
+          unit: s.unit || 'Box',
+          qty,
+          color: s.color || '#2563eb',
+        }
+      })
+
+    const nonZeroItems = !requestedSku ? rawStockItems.filter((item) => Number(item.qty) !== 0) : rawStockItems
+    const stockItems = nonZeroItems.length > 0 ? nonZeroItems : rawStockItems
+
+    const total = Number(stockTotal) || rawStockItems.reduce((sum, item) => sum + (Number(item.qty) || 0), 0)
+    const rawMove = String(movementType || '').toLowerCase().trim()
+    const normalizedMoveType = ['inward', 'outward', 'all'].includes(rawMove) && (Number(limitCount) > 0 || rawMove !== 'all') ? rawMove : ''
+    const effectiveLimit = Number(limitCount) > 0 ? Number(limitCount) : (normalizedMoveType ? 5 : 0)
+
+    let recentMovements = []
+    if (effectiveLimit > 0 || normalizedMoveType) {
+      let pool = Array.isArray(stockEntries) ? [...stockEntries] : []
+      if (requestedSku) {
+        pool = pool.filter(
+          (e) => getSkuMeta(e.sku || 'Anjani 200ml')?.label?.toLowerCase() === requestedSku.toLowerCase(),
+        )
+      }
+      if (normalizedMoveType === 'inward') {
+        const additions = pool.filter((e) => Number(e.qty) > 0 && e.type !== 'reversal')
+        pool = additions.length > 0 ? additions : pool.filter((e) => Number(e.qty) > 0)
+      } else if (normalizedMoveType === 'outward') {
+        pool = pool.filter((e) => Number(e.qty) < 0)
+      }
+      recentMovements = pool.slice(0, effectiveLimit || 5).map((e) => {
+        const rawDate = e.date?.toDate
+          ? e.date.toDate()
+          : e.createdAt?.toDate
+            ? e.createdAt.toDate()
+            : (e.date || e.createdAt)
+        let dateStr = ''
+        if (rawDate instanceof Date && !Number.isNaN(rawDate.getTime())) {
+          dateStr = rawDate.toLocaleDateString('en-IN')
+        } else if (typeof rawDate === 'string' && rawDate.trim()) {
+          dateStr = rawDate.trim()
+        }
+        return {
+          id: e.id || `${e.sku}-${dateStr}-${e.qty}`,
+          sku: getSkuMeta(e.sku || 'Anjani 200ml')?.label || e.sku || 'Anjani 200ml',
+          qty: Number(e.qty) || 0,
+          type: e.type || (Number(e.qty) > 0 ? 'addition' : 'dispatch'),
+          narration: e.narration || e.note || 'Stock entry',
+          date: dateStr || 'Recent',
+        }
+      })
+    }
+
+    let text =
+      requestedSku && stockItems.length === 1
+        ? `📦 **${stockItems[0].label} Stock**: **${stockItems[0].qty.toLocaleString('en-IN')}** ${stockItems[0].unit}`
+        : `📦 **Warehouse Stock** — Total: **${total.toLocaleString('en-IN')}** units`
+    if (effectiveLimit > 0 || normalizedMoveType) {
+      const moveTitle =
+        normalizedMoveType === 'inward'
+          ? `Last ${recentMovements.length} Inward Entries`
+          : normalizedMoveType === 'outward'
+            ? `Last ${recentMovements.length} Outward Entries`
+            : `Last ${recentMovements.length} Stock Movements`
+      if (recentMovements.length > 0) {
+        const moveLines = recentMovements
+          .map((m) => `• **${m.qty > 0 ? '+' : ''}${m.qty}** ${m.sku} — ${m.narration} (${m.date})`)
+          .join('\n')
+        text = `📦 **${moveTitle}**${requestedSku ? ` (${requestedSku})` : ''}:\n${moveLines}\n\n• **Current Total Stock**: **${total.toLocaleString('en-IN')}** units`
+      } else {
+        text = `📦 No ${normalizedMoveType || 'stock'} movement entries found${requestedSku ? ` for **${requestedSku}**` : ''}.\n\n• **Current Total Stock**: **${total.toLocaleString('en-IN')}** units`
+      }
+    }
+
+    return {
+      text,
+      type: 'stock_summary',
+      data: {
+        summary,
+        total,
+        stockItems,
+        movementType: normalizedMoveType,
+        movements: recentMovements,
+      },
+      chips: [
+        { label: '📦 Book Order', value: 'book order' },
+        { label: "📦 Today's Orders", action: 'query_orders' },
+        { label: '🚚 Inward Stock', value: 'add 100 boxes 200ml to production' },
+      ],
+    }
+  }
+
   const handleConfirmExpenseDraft = async (targetMsg = null) => {
     const expMsg =
       targetMsg ||
@@ -955,41 +1450,49 @@ export default function AiAssistantDrawer({
     const note = expData.note ? String(expData.note).trim() : category
     const date = expData.date ? new Date(expData.date) : new Date()
 
-    try {
-      const savedExp = await addExpense({
-        amount,
-        category,
-        accountId,
-        note,
-        date,
-      })
+    const result = await runIdempotentAction(
+      `expense:${expKey}`,
+      async () => {
+        try {
+          const savedExp = await addExpense({
+            amount,
+            category,
+            accountId,
+            note,
+            date,
+          })
 
-      setRecordedExpenses((prev) => ({
-        ...prev,
-        [expKey]: savedExp || expData,
-      }))
-      const acctMeta = getAccountMeta(accountId)
-      const acctLabel = acctMeta?.shortLabel || acctMeta?.name || accountId
-      toast.success(`Expense of ₹${amount.toLocaleString('en-IN')} recorded!`)
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: 'asst-' + Date.now(),
-          sender: 'assistant',
-          text: `✅ **Expense of ₹${amount.toLocaleString('en-IN')} Recorded!**\n• Category: **${category}**\n• Paid From: **${acctLabel}**\n• Note: *${note}*\n• Account balance automatically debited ✓`,
-          type: 'expense_confirmed',
-          chips: [
-            { label: 'View Accounts', action: 'view_accounts' },
-            { label: 'Today\'s Expenses', action: 'query_expenses_today' },
-          ],
-          timestamp: new Date(),
-        },
-      ])
-      return true
-    } catch (err) {
-      toast.error('Failed to record expense: ' + err.message)
-      return false
-    }
+          setRecordedExpenses((prev) => ({
+            ...prev,
+            [expKey]: savedExp || expData,
+          }))
+          const acctMeta = getAccountMeta(accountId)
+          const acctLabel = acctMeta?.shortLabel || acctMeta?.name || accountId
+          toast.success(`Expense of ₹${amount.toLocaleString('en-IN')} recorded!`)
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `✅ **Expense of ₹${amount.toLocaleString('en-IN')} Recorded!**\n• Category: **${category}**\n• Paid From: **${acctLabel}**\n• Note: *${note}*\n• Account balance automatically debited ✓`,
+              type: 'expense_confirmed',
+              ...(Array.isArray(expMsg.followUps) && expMsg.followUps.length > 0 ? { followUps: expMsg.followUps } : {}),
+              chips: [
+                { label: 'View Accounts', action: 'view_accounts' },
+                { label: 'Today\'s Expenses', action: 'query_expenses_today' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+          return true
+        } catch (err) {
+          toast.error('Failed to record expense: ' + err.message)
+          return false
+        }
+      },
+      { alreadyDone: Boolean(recordedExpenses[expKey] && recordedExpenses[expKey] !== 'superseded') },
+    )
+    return Boolean(result)
   }
 
   // Helper: Normalize date string into MM-DD for celebrations (Strictly 0 regex)
@@ -1043,7 +1546,7 @@ export default function AiAssistantDrawer({
   }
 
   // Helper: Persist celebration contact into Firestore (Phase 1 Parity)
-  const executeAddCelebration = async (celebrationData) => {
+  const executeAddCelebration = async (celebrationData, followUps = []) => {
     const { name, phone, relation, celebrationType, date, birthday, anniversary } = celebrationData || {}
     if (!name || !name.trim()) return
 
@@ -1105,7 +1608,7 @@ export default function AiAssistantDrawer({
       const waUrl = resolvedPhone ? `https://wa.me/91${resolvedPhone}?text=${encoded}` : `https://wa.me/?text=${encoded}`
 
       const chips = [
-        { label: `Send WhatsApp to ${tName}`, action: `open_url:${waUrl}` },
+        { label: `Send WhatsApp to ${tName}`, action: `open_url:${waUrl}`, isPrimary: true },
         { label: 'View Celebrations Tab', action: 'view_celebrations' },
       ]
       if (!resolvedPhone) {
@@ -1125,6 +1628,7 @@ export default function AiAssistantDrawer({
           type: 'celebration_saved',
           data: payload,
           chips,
+          ...(Array.isArray(followUps) && followUps.length > 0 ? { followUps } : {}),
           timestamp: new Date(),
         },
       ])
@@ -1136,8 +1640,8 @@ export default function AiAssistantDrawer({
   }
 
   // Helper: Update existing celebration contact (Strictly 0 regex)
-  const executeUpdateCelebration = async (updateData) => {
-    const { contactName, fieldToUpdate, newValue } = updateData || {}
+  const executeUpdateCelebration = async (updateData, followUps = []) => {
+    const { action, contactName, fieldToUpdate, newValue } = updateData || {}
     if (!contactName || !contactName.trim()) return
 
     const tName = contactName.trim().toLowerCase()
@@ -1169,6 +1673,24 @@ export default function AiAssistantDrawer({
         return
       }
 
+      if (action === 'delete') {
+        await deleteDoc(doc(db, 'celebrations', matched.id))
+        toast.success(`Removed ${matched.name} from Celebrations!`, { icon: '🗑️' })
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: `🗑️ **Celebration Removed**: Deleted **${matched.name}** from the Celebrations directory.`,
+            type: 'celebration_deleted',
+            chips: [{ label: 'View Celebrations Tab', action: 'view_celebrations' }],
+            ...(Array.isArray(followUps) && followUps.length > 0 ? { followUps } : {}),
+            timestamp: new Date(),
+          },
+        ])
+        return
+      }
+
       const updates = { updatedAt: new Date() }
       if (fieldToUpdate === 'anniversary') {
         updates.anniversary = parseCelebrationMD(newValue)
@@ -1191,6 +1713,7 @@ export default function AiAssistantDrawer({
           text: `✅ **Updated Celebrations Record for ${matched.name}**:\n• Updated Field: **${fieldToUpdate}**\n• New Value: **${updates[fieldToUpdate] || newValue}**`,
           type: 'celebration_updated',
           chips: [{ label: 'View Celebrations Tab', action: 'view_celebrations' }],
+          ...(Array.isArray(followUps) && followUps.length > 0 ? { followUps } : {}),
           timestamp: new Date(),
         },
       ])
@@ -1201,7 +1724,7 @@ export default function AiAssistantDrawer({
   }
 
   // Helper: Add prospective lead to Firestore (Phase 2 - SN2 Only, Strictly 0 regex)
-  const executeCreateLead = async (leadData) => {
+  const executeCreateLead = async (leadData, followUps = []) => {
     const { name, phone, area, businessType, notes } = leadData || {}
     if (!name || !name.trim()) return
 
@@ -1228,7 +1751,7 @@ export default function AiAssistantDrawer({
       const waUrl = cleanedPhone ? `https://wa.me/91${cleanedPhone}?text=${encodeURIComponent(leadGreeting)}` : `https://wa.me/?text=${encodeURIComponent(leadGreeting)}`
 
       const chips = [
-        { label: `Send WhatsApp to ${tName}`, action: `open_url:${waUrl}` },
+        { label: `Send WhatsApp to ${tName}`, action: `open_url:${waUrl}`, isPrimary: true },
         { label: 'View Leads Tab', action: 'view_leads' },
       ]
       if (!cleanedPhone) {
@@ -1248,6 +1771,7 @@ export default function AiAssistantDrawer({
           type: 'lead_created',
           data: payload,
           chips,
+          ...(Array.isArray(followUps) && followUps.length > 0 ? { followUps } : {}),
           timestamp: new Date(),
         },
       ])
@@ -1288,6 +1812,325 @@ export default function AiAssistantDrawer({
       }
     }
     toast.info('Please type the 10-digit mobile number or client name directly in chat.')
+  }
+
+  const downloadCustomerStatementPdf = async (stmtData) => {
+    if (!stmtData) return
+    try {
+      const { startDate, endDate, label } = resolveLedgerDateRange(
+        stmtData.dateRange || 'current-month',
+      )
+
+      if (stmtData.targetType === 'account') {
+        const accId = String(stmtData.accountId || 'counter').toLowerCase()
+        const accMeta = getAccountMeta(accId)
+        const [payDocs, expDocs, trDocs] = db
+          ? await Promise.all([
+              fetchPaginatedDocs(db, 'payments', []),
+              fetchPaginatedDocs(db, 'expenses', []),
+              fetchPaginatedDocs(db, 'account_transfers', []),
+            ])
+          : [[], [], []]
+        const txns = []
+        const inWin = (d) => {
+          const ts = d ? (d.toDate ? d.toDate() : new Date(d.seconds ? d.seconds * 1000 : (d._seconds ? d._seconds * 1000 : d))) : null
+          return ts && !Number.isNaN(ts.getTime()) && ts >= startDate && ts <= endDate ? ts : null
+        }
+        payDocs.forEach((p) => {
+          if (p.type === 'invoice' || p.type === 'reversal') return
+          const pAcc = (p.accountId || (p.method === 'upi' || p.method === 'online' ? 'bank' : 'counter')).toLowerCase()
+          if (accId !== 'all' && pAcc !== accId) return
+          const ts = inWin(p.date || p.paymentDate || p.createdAt)
+          if (!ts) return
+          const cli = (clients || []).find((c) => c.id === p.clientId)
+          txns.push({
+            type: 'collection',
+            direction: 'in',
+            amount: Math.abs(Number(p.amount) || 0),
+            title: cli?.name || p.clientName || 'Collection',
+            note: p.narration || p.note || 'Payment Received',
+            timestamp: ts.getTime(),
+            accountName: accMeta.shortLabel,
+          })
+        })
+        expDocs.forEach((e) => {
+          const eAcc = (e.accountId || 'counter').toLowerCase()
+          if (accId !== 'all' && eAcc !== accId) return
+          const ts = inWin(e.date || e.createdAt)
+          if (!ts) return
+          txns.push({
+            type: 'expense',
+            direction: 'out',
+            amount: Math.abs(Number(e.amount) || 0),
+            title: e.category || 'Expense',
+            note: e.note || 'Expense',
+            timestamp: ts.getTime(),
+            accountName: accMeta.shortLabel,
+          })
+        })
+        trDocs.forEach((t) => {
+          const ts = inWin(t.date || t.createdAt)
+          if (!ts) return
+          const isOut = t.fromAccountId === accId
+          const isIn = t.toAccountId === accId
+          if (accId !== 'all' && !isOut && !isIn) return
+          txns.push({
+            type: 'transfer',
+            direction: isIn ? 'in' : 'out',
+            amount: Math.abs(Number(t.amount) || 0),
+            title: isIn ? `From ${getAccountMeta(t.fromAccountId).shortLabel}` : `To ${getAccountMeta(t.toAccountId).shortLabel}`,
+            note: t.notes || 'Cash Transfer',
+            timestamp: ts.getTime(),
+            accountName: accMeta.shortLabel,
+          })
+        })
+        txns.sort((a, b) => a.timestamp - b.timestamp)
+        const file = buildAccountsLedgerPdf({
+          accountTitle: stmtData.clientName || accMeta.name,
+          accountType: accMeta.description || 'Cash / Custody Account',
+          dateRangeLabel: label || stmtData.dateRange || 'Current Month',
+          accountsSummary: accountsSummary?.balances || {},
+          txns,
+          openingBalance: 0,
+          filterTypeLabel: 'All Transactions',
+        })
+        await shareOrDownloadPdf(file, `Accounts Statement - ${stmtData.clientName || accMeta.name}`)
+        toast.success(`Accounts statement PDF ready for ${stmtData.clientName || accMeta.name}!`, { icon: '📊' })
+        return
+      }
+
+      if (stmtData.targetType === 'salary_slip') {
+        const empId = stmtData.employeeId || ''
+        const empObj =
+          (staffList || []).find((s) => s.id === empId) ||
+          stmtData.employee || {
+            id: empId,
+            name: stmtData.clientName,
+            mobile: stmtData.clientMobile || '',
+            role: stmtData.role || 'Staff',
+            baseSalary: Number(stmtData.baseSalary) || 0,
+          }
+        const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === empObj.id)
+        const targetMonth = stmtData.month || ''
+        const settlement =
+          (targetMonth ? empSettlements.find((s) => s.month === targetMonth) : null) ||
+          empSettlements[0] ||
+          stmtData.settlement
+        if (!settlement) {
+          toast.error(`No salary settlement found for ${empObj.name}${targetMonth ? ` (${targetMonth})` : ''}`)
+          return
+        }
+        const settledAdvances = (staffTransactions || []).filter(
+          (tx) => tx.settledInSalaryId === settlement.id
+        )
+        const file = buildSalarySlipPdf({
+          employee: empObj,
+          settlement,
+          advances: settledAdvances,
+        })
+        await shareOrDownloadPdf(file, `Salary Slip - ${empObj.name} (${settlement.month || ''})`)
+        toast.success(`Salary slip PDF ready for ${empObj.name}!`, { icon: '🧾' })
+        return
+      }
+
+      if (stmtData.targetType === 'staff') {
+        const empId = stmtData.employeeId || ''
+        const empObj =
+          (staffList || []).find((s) => s.id === empId) ||
+          stmtData.employee || {
+            id: empId,
+            name: stmtData.clientName,
+            mobile: stmtData.clientMobile || '',
+            role: stmtData.role || 'Staff',
+            baseSalary: Number(stmtData.baseSalary) || 0,
+          }
+        const empTxns = (staffTransactions || []).filter((tx) => tx.employeeId === empObj.id)
+        const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === empObj.id)
+        const file = buildStaffStatementPdf({
+          employee: empObj,
+          dateRangeLabel: label || stmtData.dateRange || 'Current Month',
+          startDate,
+          endDate,
+          advances: empTxns,
+          salarySettlements: empSettlements,
+        })
+        await shareOrDownloadPdf(file, `Staff Statement - ${stmtData.clientName}`)
+        toast.success(`Staff statement PDF ready for ${stmtData.clientName}!`, { icon: '📊' })
+        return
+      }
+
+      const matchedClient =
+        (clients || []).find((c) => c.id === stmtData.clientId) ||
+        (stmtData.clientId
+          ? {
+              id: stmtData.clientId,
+              name: stmtData.clientName,
+              outstanding: Number(stmtData.dues || 0),
+            }
+          : null)
+
+      let ledgerTxns = []
+      let openingBalance = 0
+      let loadedFromFirestore = false
+
+      if (matchedClient?.id && db) {
+        try {
+          const fetched = await fetchCustomerLedgerData({
+            db,
+            client: matchedClient,
+            startDate,
+            endDate,
+          })
+          ledgerTxns = fetched.inRangeTxns
+          openingBalance = fetched.openingBalance
+          loadedFromFirestore = true
+        } catch (fetchErr) {
+          console.warn('AI statement Firestore fetch failed, falling back to cached orders:', fetchErr)
+        }
+      }
+
+      if (!loadedFromFirestore) {
+        const nameLower = String(stmtData.clientName || '').toLowerCase()
+        ledgerTxns = (orders || [])
+          .filter(
+            (o) =>
+              (o.clientId && o.clientId === stmtData.clientId) ||
+              (nameLower && (o.clientName || '').toLowerCase().includes(nameLower)),
+          )
+          .filter((o) => String(o.status || 'Delivered').toLowerCase() === 'delivered')
+      }
+
+      const file = buildLedgerPdf({
+        clientName: stmtData.clientName,
+        clientMobile: stmtData.clientMobile || '',
+        clientAddress: stmtData.clientAddress || '',
+        clientId: stmtData.clientId || '',
+        dateRangeLabel: label || stmtData.dateRange || 'Current Month',
+        txns: ledgerTxns,
+        openingBalance,
+        paymentSettings: aiSettings?.paymentSettings,
+        filename: `statement_${String(stmtData.clientName || 'Customer').replace(/\s+/g, '_')}.pdf`,
+      })
+      await shareOrDownloadPdf(file, `Statement - ${stmtData.clientName}`)
+      toast.success(`Ledger statement PDF ready for ${stmtData.clientName}!`, { icon: '📊' })
+    } catch (err) {
+      toast.error('Failed to generate statement PDF: ' + err.message)
+    }
+  }
+
+  // Shared idempotent confirmation handler for both payment card CTA and confirm_latest_payment chip
+  const confirmPaymentDraftMsg = async (targetMsg, { includeViewLedgerChip = false } = {}) => {
+    if (!targetMsg?.data) return false
+    const payKey = targetMsg.paymentId || targetMsg.id
+    if (recordedPayments[payKey]) return false
+
+    const matchedCli =
+      clients?.find((c) => c.id === targetMsg.data.clientId) ||
+      (targetMsg.data.clientName
+        ? findMatchingClient(targetMsg.data.clientName, clients)?.client || null
+        : null)
+    const resolvedClientId = targetMsg.data.clientId || matchedCli?.id
+    const resolvedClientName =
+      targetMsg.data.clientName || matchedCli?.displayName || matchedCli?.name || 'Customer'
+    const amount = Number(targetMsg.data.amount) || 0
+    if (!resolvedClientId || amount <= 0) {
+      toast.error('Please select customer and amount before confirming')
+      return false
+    }
+
+    const res = await runIdempotentAction(
+      `pay:${payKey}`,
+      async () => {
+        try {
+          const pDate = new Date()
+          const extraNote = targetMsg.data.utr ? `UPI Ref: ${targetMsg.data.utr}` : ''
+          const narration = formatPaymentNarration(resolvedClientName, pDate, extraNote)
+          const resolvedAccountId =
+            targetMsg.data.accountId ||
+            (targetMsg.data.method === 'cash' ? 'counter' : 'bank')
+          const savedPay = await addPayment({
+            clientId: resolvedClientId,
+            clientName: resolvedClientName,
+            amount,
+            type: 'payment',
+            method: targetMsg.data.method || 'online',
+            accountId: resolvedAccountId,
+            narration,
+            note: extraNote || narration,
+            date: pDate,
+          })
+          setRecordedPayments((prev) => ({
+            ...prev,
+            [payKey]: savedPay || targetMsg.data,
+          }))
+          toast.success(`Payment of ₹${amount.toLocaleString('en-IN')} recorded successfully!`)
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `✅ **Payment Recorded & Confirmed**:\n• Customer: **${resolvedClientName}**\n• Amount: **₹${amount.toLocaleString('en-IN')}**\n• Mode: **${targetMsg.data.method || 'online'}**\n• Account: **${formatAccountDisplayLabel(resolvedAccountId)}**\nLedger updated ✓`,
+              type: 'payment_confirmed',
+              ...(Array.isArray(targetMsg.followUps) && targetMsg.followUps.length > 0
+                ? { followUps: targetMsg.followUps }
+                : {}),
+              ...(includeViewLedgerChip ? { chips: [{ label: 'View Ledger', action: 'view_ledger' }] } : {}),
+              timestamp: new Date(),
+            },
+          ])
+          return true
+        } catch (err) {
+          toast.error('Failed to record payment: ' + err.message)
+          return false
+        }
+      },
+      { alreadyDone: Boolean(recordedPayments[payKey]) },
+    )
+    return Boolean(res)
+  }
+
+  // Shared idempotent confirmation handler for AI Order Draft cards
+  const confirmOrderDraftMsg = async (targetMsg) => {
+    if (!targetMsg?.data) return false
+    if (getPlacedOrderForMsg(targetMsg.id)) return false
+
+    const res = await runIdempotentAction(
+      `order:${targetMsg.id}`,
+      async () => {
+        try {
+          const savedOrder = await addOrder({
+            clientId: targetMsg.data.clientId,
+            clientName: targetMsg.data.clientName,
+            mobile: targetMsg.data.mobile,
+            address: targetMsg.data.address || targetMsg.data.location || '',
+            location: targetMsg.data.location || targetMsg.data.address || '',
+            deliveryContactPerson: String(targetMsg.data.deliveryContactPerson || '').trim(),
+            mapLink: targetMsg.data.mapLink || '',
+            locationLat: targetMsg.data.locationLat ?? null,
+            locationLng: targetMsg.data.locationLng ?? null,
+            items: targetMsg.data.items,
+            totalQty: targetMsg.data.totalQty,
+            totalAmount: targetMsg.data.totalAmount,
+            status: 'Pending',
+            date: targetMsg.data.deliveryDate || targetMsg.data.date,
+            deliveryDate: targetMsg.data.deliveryDate || targetMsg.data.date,
+            time: normalizeTimeToHHmm(targetMsg.data.deliveryTime || targetMsg.data.time, '11:00'),
+            deliveryTime: targetMsg.data.deliveryTime || targetMsg.data.time || '11:00',
+          })
+          const placedRecord = savedOrder || targetMsg.data
+          setPlacedOrders((prev) => ({ ...prev, [targetMsg.id]: placedRecord }))
+          markAiDraftPlaced?.(targetMsg.id, placedRecord)
+          setActiveChatbotFlow((prev) => (prev?.flow === 'order' ? null : prev))
+          toast.success(`Order confirmed for ${targetMsg.data.clientName}!`)
+          return true
+        } catch (err) {
+          toast.error('Failed to place order: ' + err.message)
+          return false
+        }
+      },
+      { alreadyDone: Boolean(getPlacedOrderForMsg(targetMsg.id)) },
+    )
+    return Boolean(res)
   }
 
   const handleChipClick = async (chip) => {
@@ -1332,7 +2175,52 @@ export default function AiAssistantDrawer({
       return
     }
     if (chip.action === 'remind_staff' && chip.order) {
-      handleSend('remind nilesh for this order')
+      const firstStaff = getAvailableStaffDirectory()[0]
+      handleSend(`remind ${firstStaff?.name || 'staff'} for this order`)
+      return
+    }
+    if (chip.action === 'confirm_delete_order') {
+      const { orderId, clientName } = chip.data || {}
+      if (!orderId || typeof deleteOrder !== 'function') return
+      try {
+        await deleteOrder(orderId)
+        toast.success(`Order deleted permanently (${clientName || orderId})!`, { icon: '🗑️' })
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: `🗑️ **Order Permanently Deleted**: Removed order for **${clientName || orderId}**${' '}(stock reversed if previously delivered).`,
+            type: 'order_deleted',
+            chips: [{ label: 'View Orders', action: 'view_orders' }],
+            timestamp: new Date(),
+          },
+        ])
+      } catch (err) {
+        toast.error('Failed to delete order: ' + err.message)
+      }
+      return
+    }
+    if (chip.action === 'confirm_delete_staff') {
+      const { employeeId, staffName } = chip.data || {}
+      if (!employeeId || typeof deleteStaffMember !== 'function') return
+      try {
+        await deleteStaffMember(employeeId)
+        toast.success(`Removed staff member ${staffName || employeeId}!`, { icon: '🗑️' })
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: `🗑️ **Staff Member Removed**: Deleted **${staffName || employeeId}** from the Active Staff Directory.`,
+            type: 'staff_deleted',
+            chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+            timestamp: new Date(),
+          },
+        ])
+      } catch (err) {
+        toast.error('Failed to remove staff member: ' + err.message)
+      }
       return
     }
     if (chip.action === 'mark_delivered' && chip.order) {
@@ -1478,8 +2366,17 @@ export default function AiAssistantDrawer({
       }
       return
     }
-    if (chip.action === 'view_clients') {
+    if (chip.action === 'view_clients' || chip.action === 'view_client') {
       if (onNavigateTab) {
+        onNavigateTab('clients')
+        onClose?.()
+      }
+      return
+    }
+    if (chip.action === 'open_add_client_modal') {
+      if (onOpenAddClient) {
+        onOpenAddClient(chip.data || {})
+      } else if (onNavigateTab) {
         onNavigateTab('clients')
         onClose?.()
       }
@@ -1595,24 +2492,7 @@ export default function AiAssistantDrawer({
         }
       }
       if (stmtMsg?.data) {
-        try {
-          const clientOrders = (orders || []).filter((o) => (o.clientId === stmtMsg.data.clientId) || (o.clientName || '').toLowerCase().includes((stmtMsg.data.clientName || '').toLowerCase()))
-          const file = buildLedgerPdf({
-            clientName: stmtMsg.data.clientName,
-            clientMobile: stmtMsg.data.clientMobile || '',
-            clientAddress: stmtMsg.data.clientAddress || '',
-            clientId: stmtMsg.data.clientId || '',
-            dateRangeLabel: stmtMsg.data.dateRange || 'Current Month',
-            txns: clientOrders,
-            openingBalance: 0,
-            paymentSettings: aiSettings?.paymentSettings,
-            filename: `statement_${stmtMsg.data.clientName.replace(/\s+/g, '_')}.pdf`,
-          })
-          shareOrDownloadPdf(file, `Statement - ${stmtMsg.data.clientName}`)
-          toast.success(`Statement PDF ready for ${stmtMsg.data.clientName}!`, { icon: '📊' })
-        } catch (err) {
-          toast.error('Failed to generate statement PDF: ' + err.message)
-        }
+        downloadCustomerStatementPdf(stmtMsg.data)
       }
       return
     }
@@ -1629,7 +2509,10 @@ export default function AiAssistantDrawer({
       if (stmtMsg?.data) {
         const cleanPhone = normalizeIndianPhone(stmtMsg.data.clientMobile)
         const duesStr = Number(stmtMsg.data.dues || 0).toLocaleString('en-IN')
-        const stmtText = `📊 *ACCOUNT STATEMENT - ANJANI WATER*\n*Customer:* ${stmtMsg.data.clientName}\n*Period:* ${stmtMsg.data.dateRange || 'Current Month'}\n*Current Balance Due:* ₹${duesStr}\n\n*Payment UPI:* anjaniwater@okicici\nThank you for your prompt clearance!`
+        const stmtText =
+          stmtMsg.data.targetType === 'staff'
+            ? `📊 *STAFF ADVANCE & SALARY STATEMENT - ANJANI WATER*\n*Staff:* ${stmtMsg.data.clientName}\n*Period:* ${stmtMsg.data.dateRange || 'Current Month'}\n*Active Advance Balance:* ₹${duesStr}\n\nGenerated via Anjani ERP.`
+            : `📊 *ACCOUNT STATEMENT - ANJANI WATER*\n*Customer:* ${stmtMsg.data.clientName}\n*Period:* ${stmtMsg.data.dateRange || 'Current Month'}\n*Current Balance Due:* ₹${duesStr}\n\n*Payment UPI:* anjaniwater@okicici\nThank you for your prompt clearance!`
         const targetUrl = cleanPhone
           ? `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(stmtText)}`
           : `https://wa.me/?text=${encodeURIComponent(stmtText)}`
@@ -1723,51 +2606,7 @@ export default function AiAssistantDrawer({
         }
       }
       if (unconfirmedDraft) {
-        const matchedCli = clients?.find((c) => c.id === unconfirmedDraft.data.clientId) || (unconfirmedDraft.data.clientName ? findBestExistingClientMatch(unconfirmedDraft.data.clientName, clients) : null)
-        const resolvedClientId = matchedCli?.id || unconfirmedDraft.data.clientId
-        const resolvedClientName = matchedCli?.displayName || matchedCli?.name || unconfirmedDraft.data.clientName || 'Customer'
-        const amount = Number(unconfirmedDraft.data.amount) || 0
-        if (resolvedClientId && amount > 0) {
-          try {
-            const pDate = new Date()
-            const extraNote = unconfirmedDraft.data.utr ? `UPI Ref: ${unconfirmedDraft.data.utr}` : ''
-            const narration = formatPaymentNarration(resolvedClientName, pDate, extraNote)
-            const savedPay = await addPayment({
-              clientId: resolvedClientId,
-              clientName: resolvedClientName,
-              amount,
-              type: 'payment',
-              method: unconfirmedDraft.data.method || 'online',
-              accountId:
-                unconfirmedDraft.data.accountId ||
-                (unconfirmedDraft.data.method === 'cash' ? 'counter' : 'bank'),
-              narration,
-              note: extraNote || narration,
-              date: pDate,
-            })
-            const payKey = unconfirmedDraft.paymentId || unconfirmedDraft.id
-            setRecordedPayments((prev) => ({
-              ...prev,
-              [payKey]: savedPay || unconfirmedDraft.data,
-            }))
-            toast.success(`Payment of ₹${amount.toLocaleString('en-IN')} recorded successfully!`)
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: 'asst-' + Date.now(),
-                sender: 'assistant',
-                text: `✅ **Payment Recorded & Confirmed**:\n• Customer: **${resolvedClientName}**\n• Amount: **₹${amount.toLocaleString('en-IN')}**\n• Mode: **${unconfirmedDraft.data.method || 'online'}**\n• Account: **${unconfirmedDraft.data.method === 'cash' ? 'Counter Cash' : 'Bank'}**\nLedger updated ✓`,
-                type: 'payment_confirmed',
-                chips: [{ label: 'View Ledger', action: 'view_ledger' }],
-                timestamp: new Date(),
-              },
-            ])
-          } catch (err) {
-            toast.error('Failed to record payment: ' + err.message)
-          }
-        } else {
-          toast.error('Please select customer and amount before confirming')
-        }
+        await confirmPaymentDraftMsg(unconfirmedDraft, { includeViewLedgerChip: true })
       } else {
         toast.info('No pending payment draft to confirm.')
       }
@@ -1832,12 +2671,7 @@ export default function AiAssistantDrawer({
       return
     }
     if (chip.action === 'query_stock') {
-      const summary = stockSummary || {}
-      const lines = WATER_SKUS.map((sku) => {
-        const qty = summary[sku]?.currentStock ?? 0
-        return `• **${sku}**: **${qty}** ${qty === 1 ? 'unit' : 'units'}`
-      }).join('\n')
-
+      const stockPayload = buildStockSummaryPayload()
       setMessages((prev) => [
         ...prev,
         {
@@ -1849,9 +2683,7 @@ export default function AiAssistantDrawer({
         {
           id: 'asst-' + (Date.now() + 1),
           sender: 'assistant',
-          text: `📊 **Live Warehouse Stock Summary**:\n${lines}\n\n• **Total Units**: **${stockTotal ?? 0}**`,
-          type: 'stock_summary',
-          data: { summary, total: stockTotal },
+          ...stockPayload,
           timestamp: new Date(),
         },
       ])
@@ -1952,86 +2784,101 @@ export default function AiAssistantDrawer({
 
     // 4. If confirming save
     if ((chip.action === 'save' || chip.action === 'save_and_whatsapp') && activeChatbotFlow) {
-      setLoading(true)
-      try {
-        const flowDataWithAction = {
-          ...activeChatbotFlow.data,
-          ...(chip.sendSms !== undefined ? { sendSms: chip.sendSms } : {}),
-        }
-        const storeMethods = {
-          addExpense,
-          addOrder,
-          addPayment,
-          recordAccountTransfer,
-          recordStaffAdvance,
-          addStaffJob,
-          sendStaffJobFollowUp,
-          jobs,
-        }
-        const saveRes = await executeFlowSave(
-          activeChatbotFlow.flow,
-          flowDataWithAction,
-          storeMethods
-        )
-
-        // If WhatsApp requested for staff task
-        if (chip.action === 'save_and_whatsapp' && activeChatbotFlow.flow === FLOW_TYPES.STAFF_TASK) {
-          const staffName = activeChatbotFlow.data.assignedStaffName || 'Staff'
-          const staffPhone = activeChatbotFlow.data.staffPhone
-          const taskMsg = buildNewTaskAssignmentMessage({
-            staffName,
-            taskText: activeChatbotFlow.data.text,
-            dueDateStr: activeChatbotFlow.data.targetLabel || 'Today',
-          })
-          const waUrl = buildTaskWhatsAppUrl({
-            staffPhone,
-            message: taskMsg,
-          })
-          if (waUrl) {
-            window.open(waUrl, '_blank')
+      const flowLockKey = `flow:${activeChatbotFlow.flow}:${activeChatbotFlow.step || 'confirm'}:${activeChatbotFlow.data?.clientId || activeChatbotFlow.data?.text || 'active'}`
+      await runIdempotentAction(flowLockKey, async () => {
+        setLoading(true)
+        try {
+          const flowDataWithAction = {
+            ...activeChatbotFlow.data,
+            ...(chip.sendSms !== undefined ? { sendSms: chip.sendSms } : {}),
           }
-          if (saveRes.result?.id) {
-            await recordTaskFollowUpHistory({
-              taskId: saveRes.result.id,
+          const storeMethods = {
+            addExpense,
+            addOrder,
+            addPayment,
+            recordAccountTransfer,
+            recordStaffAdvance,
+            addStaffJob,
+            sendStaffJobFollowUp,
+            jobs,
+          }
+          const saveRes = await executeFlowSave(
+            activeChatbotFlow.flow,
+            flowDataWithAction,
+            storeMethods
+          )
+
+          if (activeChatbotFlow.flow === FLOW_TYPES.ORDER && saveRes?.result) {
+            const matchingDraft = [...(messages || [])]
+              .reverse()
+              .find((m) => m.type === 'order_draft' && !getPlacedOrderForMsg(m.id))
+            if (matchingDraft?.id) {
+              setPlacedOrders((prev) => ({ ...prev, [matchingDraft.id]: saveRes.result }))
+              markAiDraftPlaced?.(matchingDraft.id, saveRes.result)
+            }
+          }
+
+          // If WhatsApp requested for staff task
+          if (chip.action === 'save_and_whatsapp' && activeChatbotFlow.flow === FLOW_TYPES.STAFF_TASK) {
+            const staffName = activeChatbotFlow.data.assignedStaffName || 'Staff'
+            const staffPhone = activeChatbotFlow.data.staffPhone
+            const taskMsg = buildNewTaskAssignmentMessage({
               staffName,
-              message: taskMsg,
-              channel: 'whatsapp',
-              followUpCount: 0,
+              taskText: activeChatbotFlow.data.text,
+              dueDateStr: activeChatbotFlow.data.targetLabel || 'Today',
             })
+            const waUrl = buildTaskWhatsAppUrl({
+              staffPhone,
+              message: taskMsg,
+            })
+            if (waUrl) {
+              window.open(waUrl, '_blank')
+            }
+            if (saveRes.result?.id) {
+              await recordTaskFollowUpHistory({
+                taskId: saveRes.result.id,
+                staffName,
+                message: taskMsg,
+                channel: 'whatsapp',
+                followUpCount: 0,
+              })
+            }
           }
-        }
 
-        setActiveChatbotFlow(null)
-        const menu = getMainMenuMessage()
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: 'usr-' + Date.now(),
-            sender: 'user',
-            text: chip.action === 'save_and_whatsapp' ? '💬 WhatsApp & Save' : '✅ Confirmed',
-            timestamp: new Date(),
-          },
-          {
-            id: 'asst-' + (Date.now() + 1),
-            sender: 'assistant',
-            text: `${saveRes.text}\n\n---\n${menu.text}`,
-            chips: menu.chips,
-            isMainMenu: true,
-            timestamp: new Date(),
-          },
-        ])
-        toast.success(
-          chip.action === 'save_and_whatsapp'
-            ? 'Task saved & WhatsApp opened!'
-            : 'Saved to business records!',
-          { icon: '✅' }
-        )
-      } catch (err) {
-        console.error('Flow save error:', err)
-        toast.error('Failed to save: ' + err.message)
-      } finally {
-        setLoading(false)
-      }
+          setActiveChatbotFlow(null)
+          const menu = getMainMenuMessage()
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'usr-' + Date.now(),
+              sender: 'user',
+              text: chip.action === 'save_and_whatsapp' ? '💬 WhatsApp & Save' : '✅ Confirmed',
+              timestamp: new Date(),
+            },
+            {
+              id: 'asst-' + (Date.now() + 1),
+              sender: 'assistant',
+              text: `${saveRes.text}\n\n---\n${menu.text}`,
+              chips: menu.chips,
+              isMainMenu: true,
+              timestamp: new Date(),
+            },
+          ])
+          toast.success(
+            chip.action === 'save_and_whatsapp'
+              ? 'Task saved & WhatsApp opened!'
+              : 'Saved to business records!',
+            { icon: '✅' }
+          )
+          return true
+        } catch (err) {
+          console.error('Flow save error:', err)
+          toast.error('Failed to save: ' + err.message)
+          return false
+        } finally {
+          setLoading(false)
+        }
+      })
       return
     }
 
@@ -2092,46 +2939,62 @@ export default function AiAssistantDrawer({
     }
 
     if (chip.action === 'book_order') {
+      const matchingDraft = [...(messages || [])]
+        .reverse()
+        .find((m) => m.type === 'order_draft' && !getPlacedOrderForMsg(m.id))
       const orderData = chip.data || activeChatbotFlow?.data
       if (orderData) {
-        setLoading(true)
-        try {
-          const storeMethods = {
-            addExpense,
-            addOrder,
-            addPayment,
-            recordAccountTransfer,
-            recordStaffAdvance,
-            addStaffJob,
-            sendStaffJobFollowUp,
-            jobs,
-          }
-          const saveRes = await executeFlowSave('order', orderData, storeMethods)
-          setActiveChatbotFlow(null)
-          const menu = getMainMenuMessage()
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: 'usr-' + Date.now(),
-              sender: 'user',
-              text: '✅ Confirm & Book Order',
-              timestamp: new Date(),
-            },
-            {
-              id: 'asst-' + (Date.now() + 1),
-              sender: 'assistant',
-              text: `${saveRes.text}\n\n---\n${menu.text}`,
-              chips: menu.chips,
-              isMainMenu: true,
-              timestamp: new Date(),
-            },
-          ])
-          toast.success('Order booked and saved!', { icon: '✅' })
-        } catch (err) {
-          toast.error('Failed to book order: ' + err.message)
-        } finally {
-          setLoading(false)
-        }
+        const lockKey = matchingDraft?.id ? `order:${matchingDraft.id}` : `book_order:${orderData.clientId || orderData.clientName || 'draft'}`
+        await runIdempotentAction(
+          lockKey,
+          async () => {
+            setLoading(true)
+            try {
+              const storeMethods = {
+                addExpense,
+                addOrder,
+                addPayment,
+                recordAccountTransfer,
+                recordStaffAdvance,
+                addStaffJob,
+                sendStaffJobFollowUp,
+                jobs,
+              }
+              const saveRes = await executeFlowSave('order', orderData, storeMethods)
+              if (saveRes?.result && matchingDraft?.id) {
+                setPlacedOrders((prev) => ({ ...prev, [matchingDraft.id]: saveRes.result }))
+                markAiDraftPlaced?.(matchingDraft.id, saveRes.result)
+              }
+              setActiveChatbotFlow(null)
+              const menu = getMainMenuMessage()
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'usr-' + Date.now(),
+                  sender: 'user',
+                  text: '✅ Confirm & Book Order',
+                  timestamp: new Date(),
+                },
+                {
+                  id: 'asst-' + (Date.now() + 1),
+                  sender: 'assistant',
+                  text: `${saveRes.text}\n\n---\n${menu.text}`,
+                  chips: menu.chips,
+                  isMainMenu: true,
+                  timestamp: new Date(),
+                },
+              ])
+              toast.success('Order booked and saved!', { icon: '✅' })
+              return true
+            } catch (err) {
+              toast.error('Failed to book order: ' + err.message)
+              return false
+            } finally {
+              setLoading(false)
+            }
+          },
+          { alreadyDone: Boolean(matchingDraft?.id && getPlacedOrderForMsg(matchingDraft.id)) },
+        )
         return
       }
     }
@@ -2330,7 +3193,7 @@ export default function AiAssistantDrawer({
           }
         }
         if (unconfirmedDraft) {
-          const matchedCli = clients?.find((c) => c.id === unconfirmedDraft.data.clientId) || (unconfirmedDraft.data.clientName ? findBestExistingClientMatch(unconfirmedDraft.data.clientName, clients) : null)
+          const matchedCli = clients?.find((c) => c.id === unconfirmedDraft.data.clientId) || (unconfirmedDraft.data.clientName ? findMatchingClient(unconfirmedDraft.data.clientName, clients)?.client || null : null)
           const resolvedClientId = matchedCli?.id || unconfirmedDraft.data.clientId
           const resolvedName = matchedCli?.displayName || matchedCli?.name || unconfirmedDraft.data.clientName || 'Customer'
           const amount = Number(unconfirmedDraft.data.amount) || 0
@@ -2367,6 +3230,7 @@ export default function AiAssistantDrawer({
                   sender: 'assistant',
                   text: `✅ **Payment Confirmed & Recorded**:\n• Customer: **${resolvedName}**\n• Amount: **₹${amount.toLocaleString('en-IN')}**\n• Mode: **${unconfirmedDraft.data.method || 'online'}**\n• Account: **${unconfirmedDraft.data.method === 'cash' ? 'Counter Cash' : 'Bank'}**\nLedger updated ✓`,
                   type: 'payment_confirmed',
+                  ...(Array.isArray(unconfirmedDraft.followUps) && unconfirmedDraft.followUps.length > 0 ? { followUps: unconfirmedDraft.followUps } : {}),
                   chips: [{ label: 'View Ledger', action: 'view_ledger' }],
                   timestamp: new Date(),
                 },
@@ -2406,6 +3270,34 @@ export default function AiAssistantDrawer({
     ].filter(Boolean)
 
     const userMessageId = 'msg-' + Date.now()
+    let uploadedImageMeta = null
+    if (filePayload && !filePayload.isAudio && filePayload.base64) {
+      const maxExistingIdx = uploadedImagesRef.current.reduce((maxVal, img) => {
+        const refId = String(img?.imageRefId || '')
+        if (refId.startsWith('img-')) {
+          const parsedNum = parseInt(refId.slice(4), 10)
+          if (Number.isFinite(parsedNum) && parsedNum > maxVal) return parsedNum
+        }
+        return maxVal
+      }, 0)
+      const nextIdx = maxExistingIdx + 1
+      const imageRefId = `img-${nextIdx}`
+      const fileName = filePayload.fileName || `image-${nextIdx}.jpg`
+      uploadedImageMeta = { imageRefId, fileName }
+      uploadedImagesRef.current = [
+        ...uploadedImagesRef.current.slice(-4),
+        {
+          imageRefId,
+          msgId: userMessageId,
+          fileName,
+          base64: filePayload.base64,
+          mimeType: filePayload.mimeType || 'image/jpeg',
+          extractedSummary: '',
+          timestamp: Date.now(),
+        },
+      ]
+      persistUploadedImagesToSession(uploadedImagesRef.current)
+    }
     const newMessages = [
       ...messages,
       {
@@ -2421,6 +3313,7 @@ export default function AiAssistantDrawer({
                 : 'Uploaded document for scanning 📄'
             : ''),
         imagePreview: filePayload?.dataUrl || null,
+        ...(uploadedImageMeta ? { uploadedImageMeta } : {}),
         timestamp: new Date(),
       },
     ]
@@ -2434,18 +3327,62 @@ export default function AiAssistantDrawer({
     setIsClientMode(false)
     setIsAccountsMode(false)
 
+    // Instant 0-Token Fast-Path for clean Mobile-Number Order Pastes (< 5ms, no AI call)
+    if (!filePayload && !isPayment && !isClient && !isAccounts && !options?.bypassLocalRouter && query) {
+      const istTodayFast = getIstTodayStr()
+      const nowFast = new Date()
+      const istTomorrowFast = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+        new Date(nowFast.getTime() + 86400000),
+      )
+      const istDayAfterFast = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+        new Date(nowFast.getTime() + 2 * 86400000),
+      )
+      let fastMobileOrder = tryBuildFastMobileOrder({
+        text: query,
+        clients,
+        istToday: istTodayFast,
+        istTomorrow: istTomorrowFast,
+        istDayAfter: istDayAfterFast,
+      })
+      if (!fastMobileOrder && hasMoreClients && typeof searchClientsRemote === 'function') {
+        const extractedMobiles = extractIndianMobileNumbers(query)
+        if (extractedMobiles.length === 1) {
+          const remoteMatchedClients = await searchClientsRemote(extractedMobiles[0])
+          if (Array.isArray(remoteMatchedClients) && remoteMatchedClients.length > 0) {
+            fastMobileOrder = tryBuildFastMobileOrder({
+              text: query,
+              clients: remoteMatchedClients,
+              istToday: istTodayFast,
+              istTomorrow: istTomorrowFast,
+              istDayAfter: istDayAfterFast,
+            })
+          }
+        }
+      }
+      if (fastMobileOrder) {
+        setActiveChatbotFlow(fastMobileOrder.flowState)
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: `📦 **Drafted Order for ${fastMobileOrder.draftOrder.clientName}**`,
+            type: 'order_draft',
+            data: fastMobileOrder.draftOrder,
+            flowState: fastMobileOrder.flowState,
+            followUps: fastMobileOrder.followUps,
+            timestamp: new Date(),
+          },
+        ])
+        return
+      }
+    }
+
     // Call Cloud AI Function (Multimodal OCR or free-form NLP)
     setLoading(true)
     try {
-      if (auth) {
-        if (typeof auth.authStateReady === 'function') {
-          await auth.authStateReady().catch(() => {})
-        }
-        if (auth.currentUser) {
-          try {
-            await auth.currentUser.getIdToken()
-          } catch (_e) {}
-        }
+      if (auth && !auth.currentUser && typeof auth.authStateReady === 'function') {
+        await auth.authStateReady().catch(() => {})
       }
 
       const functions = getFunctions(app, 'asia-south1')
@@ -2503,40 +3440,86 @@ export default function AiAssistantDrawer({
         }
       }
 
+      const { knownClients: payloadClients, knownClientsMode } = selectClientPayloadForAi({
+        clients,
+        filePayload,
+        apiMode,
+        promptText,
+        messages,
+      })
+
       const aiRequestPayload = {
         isVoiceMode: !!options?.isVoiceMode,
         memories: aiMemories.filter((m) => m && m.active !== false),
-        knownClients: (clients || [])
-          .flatMap((c) => {
-            const list = [c?.name, c?.displayName]
-            const cleanMobile = (c?.mobile || c?.phone || '').replace(/\D/g, '').slice(-10)
-            if (cleanMobile && cleanMobile.length === 10) {
-              if (c?.name) list.push(`${c.name} (${cleanMobile})`)
-              if (c?.displayName && c.displayName !== c.name) list.push(`${c.displayName} (${cleanMobile})`)
-            }
-            if (c?.displayName) {
-              const stripped = c.displayName.replace(/\s*\([^)]*\)/g, '').trim()
-              if (stripped) list.push(stripped)
-              const paren = (c.displayName.match(/\(([^)]+)\)/)?.[1] || '').trim()
-              if (paren) list.push(paren)
-            }
-            return list
-          })
-          .filter(Boolean)
-          .filter((v, i, a) => a.indexOf(v) === i)
-          .slice(0, 250),
+        knownClients: payloadClients,
+        knownClientsMode,
+        knownSkus: (WATER_SKUS || []).map((s) => ({
+          id: s.id,
+          label: s.label,
+          unit: s.unit,
+          piecesPerBox: s.piecesPerBox,
+          ...(s.defaultRate ? { defaultRate: s.defaultRate } : {}),
+        })),
+        knownAccounts: (DEFAULT_ACCOUNTS || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          shortLabel: a.shortLabel,
+          type: a.type,
+          description: a.description,
+        })),
+        knownExpenseCategories: Array.isArray(expenseCategories) ? expenseCategories : [],
+        staffDirectory: (staffList || []).map((st) => ({
+          id: st.id || String(st.name || '').toLowerCase().replace(/\s+/g, '_'),
+          name: st.name || st.id || '',
+          mobile: st.mobile || st.phone || '',
+          role: st.role || 'staff',
+        })),
         text: promptText,
         imageBase64: filePayload?.base64 || null,
         mimeType: filePayload?.mimeType || 'image/jpeg',
         mode: apiMode,
-        conversationHistory: messages.slice(-5).map((m) => {
+        recentUploadedImages: !filePayload?.base64
+          ? uploadedImagesRef.current.slice(-3).map((img) => ({
+              imageRefId: img.imageRefId,
+              fileName: img.fileName,
+              extractedSummary: img.extractedSummary || '',
+            }))
+          : [],
+        conversationHistory: messages.slice(-6).map((m) => {
           let content = m.text || ''
+          if (m.sender === 'user' && (m.uploadedImageMeta || m.imagePreview)) {
+            const refTag = m.uploadedImageMeta
+              ? `${m.uploadedImageMeta.imageRefId}: "${m.uploadedImageMeta.fileName}"`
+              : 'uploaded photo'
+            content = `[User attached image (${refTag})]: ${content || 'Uploaded photo'}`
+          }
           if (!content && m.type === 'orders_list' && Array.isArray(m.data?.orders)) {
-            content = `[Orders displayed: ${m.data.orders.map((o) => `${o.clientName || o.name || 'Order'} (${o.qty || 1} boxes ${o.sku || '200ml'}, date: ${o.date || o.deliveryDate || 'today'}, location: ${o.location || o.address || 'none'})`).join('; ')}]`
+            content = `[Orders displayed: ${m.data.orders.map((o) => `${o.clientName || o.name || 'Order'} (${o.qty || 1} boxes ${o.sku || '200ml'}, date: ${o.date || o.deliveryDate || 'today'}, location: ${o.location || o.address || 'none'}${o.deliveryContactPerson ? `, deliveryContactPerson: ${o.deliveryContactPerson}` : ''})`).join('; ')}]`
           } else if (!content && m.type === 'order_draft' && m.data) {
-            content = `[Order draft displayed: ${m.data.clientName || 'Customer'} - ${m.data.qty || 1} boxes ${m.data.sku || '200ml'}, date: ${m.data.deliveryDate || m.data.date}]`
+            content = `[Order draft displayed: ${m.data.clientName || 'Customer'} - ${m.data.qty || 1} boxes ${m.data.sku || '200ml'}, date: ${m.data.deliveryDate || m.data.date}${m.data.deliveryContactPerson ? `, deliveryContactPerson: ${m.data.deliveryContactPerson}` : ''}]`
+          } else if (!content && m.type === 'dispatch_roster' && m.data) {
+            const stopsSummary = Array.isArray(m.data.orders)
+              ? m.data.orders.map((o) => `${o.clientName || o.name} (${o.qty || o.totalQty || 1} bxs${o.deliveryContactPerson ? `, contact: ${o.deliveryContactPerson}` : ''})`).join('; ')
+              : 'no stops'
+            content = `[Dispatch roster displayed for ${m.data.staffName || 'driver'} on ${m.data.targetDate}: ${stopsSummary}]`
+          } else if (!content && m.type === 'invoice_ready' && m.data) {
+            content = `[Invoice card displayed: ${m.data.clientName || 'Customer'}, ₹${Number(m.data.totalAmount || 0).toLocaleString('en-IN')}]`
+          } else if (!content && m.type === 'statement_ready' && m.data) {
+            content = `[Statement card displayed: ${m.data.clientName || 'Customer'}, range: ${m.data.dateRange || 'Current Month'}, balance due: ₹${Number(m.data.dues || 0).toLocaleString('en-IN')}]`
+          } else if (!content && m.type === 'receive_payment' && m.data) {
+            content = `[Payment receipt card displayed: ${m.data.clientName || m.data.payerName || 'Unmatched'}, ₹${Number(m.data.amount || 0).toLocaleString('en-IN')}]`
+          } else if (!content && m.type === 'create_client' && m.data) {
+            content = `[Client card displayed: ${m.data.name || 'Customer'}]`
           } else if (!content && m.type === 'retail_sales' && Array.isArray(m.data?.sales)) {
             content = `[Sales batch displayed: ${m.data.sales.map((s) => `${s.clientName}: ${s.totalQty || 1} boxes`).join(', ')}]`
+          } else if (!content && m.type === 'vendor_bill' && m.data) {
+            content = `[Vendor bill displayed: ${m.data.vendorName || m.data.supplierName || 'Supplier'}, ₹${Number(m.data.totalAmount || 0).toLocaleString('en-IN')}]`
+          } else if (!content && m.type === 'staff_tasks_list' && Array.isArray(m.data?.tasks)) {
+            content = `[Staff tasks displayed (${m.data.tasks.length}): ${m.data.tasks.map((t) => `${t.assignedStaffName || 'Staff'}: ${t.text}`).join('; ')}]`
+          } else if (m.type === 'record_expense' && m.data) {
+            content = `${content ? `${content}\n` : ''}[Expense recorded: id=${m.data.id || m.expenseId || ''}, amount=${m.data.amount || 0}, category=${m.data.category || 'Miscellaneous'}, accountId=${m.data.accountId || 'counter'}, note=${m.data.note || ''}]`
+          } else if (m.type === 'staff_advance_recorded' && m.data) {
+            content = `${content ? `${content}\n` : ''}[Salary advance recorded: id=${m.data.id || ''}, staff=${m.data.employeeName || m.data.employeeId || ''}, amount=${m.data.amount || 0}, accountId=${m.data.sourceAccountId || 'counter'}]`
           }
           return {
             sender: m.sender,
@@ -2561,9 +3544,163 @@ export default function AiAssistantDrawer({
         }
       }
 
-      const resData = response.data || {}
+      const initialResData = response.data || {}
 
-      if (isOnlyPayment && resData.type !== 'accounts_cash') {
+      // Annotate uploaded image summary in session cache for future thread references
+      if (uploadedImageMeta && initialResData?.type) {
+        const d = initialResData.data || {}
+        const brief =
+          initialResData.type === 'receive_payment'
+            ? `Payment ₹${d.amount || 0}${d.payerName ? ` from ${d.payerName}` : ''}${d.notes ? ` (${d.notes})` : ''}`
+            : initialResData.type === 'retail_sales'
+              ? `Sales batch (${Array.isArray(d.sales) ? d.sales.length : 0} entries)`
+              : initialResData.type
+        uploadedImagesRef.current = uploadedImagesRef.current.map((img) =>
+          img.imageRefId === uploadedImageMeta.imageRefId ? { ...img, extractedSummary: brief } : img
+        )
+        persistUploadedImagesToSession(uploadedImagesRef.current)
+      }
+
+      const makeFollowUpsSetter = (followUpsList) => (updater) => {
+        setMessages((prev) => {
+          const next = typeof updater === 'function' ? updater(prev) : updater
+          if (!Array.isArray(next) || !Array.isArray(followUpsList) || followUpsList.length === 0) return next
+          const prevIds = new Set((prev || []).map((m) => m.id))
+          return next.map((m) =>
+            m && m.sender === 'assistant' && !prevIds.has(m.id) && !m.followUps
+              ? { ...m, followUps: followUpsList }
+              : m
+          )
+        })
+      }
+
+      const parseInlineNextFollowUps = (rawText = '') => {
+        const rawLines = String(rawText || '').split('\n')
+        const normalizeHeading = (line) => {
+          let s = String(line || '').trim()
+          while (s.length > 0 && '-*•#:_ '.includes(s[0])) s = s.slice(1)
+          while (s.length > 0 && '-*•#:_ '.includes(s[s.length - 1])) s = s.slice(0, -1)
+          return s.toUpperCase()
+        }
+        const NEXT_HEADINGS = new Set([
+          'NEXT',
+          'DEFAULT-NEXT',
+          'NEXT STEPS',
+          'NEXT ACTIONS',
+          'FOLLOW UPS',
+          'FOLLOW-UPS',
+          'FOLLOWUPS',
+          'SUGGESTED NEXT STEPS',
+          'WHAT WOULD YOU LIKE TO DO NEXT?',
+          'WHAT WOULD YOU LIKE TO DO NEXT',
+        ])
+        let splitIdx = -1
+        for (let i = rawLines.length - 1; i >= 0; i--) {
+          if (NEXT_HEADINGS.has(normalizeHeading(rawLines[i]))) {
+            splitIdx = i
+            break
+          }
+        }
+        if (splitIdx === -1) return { cleanText: String(rawText || '').trim(), extracted: [] }
+        let textEndIdx = splitIdx
+        while (textEndIdx > 0 && rawLines[textEndIdx - 1].trim() === '') textEndIdx--
+        if (textEndIdx > 0) {
+          const prev = rawLines[textEndIdx - 1].trim()
+          if (prev.length >= 3 && prev.split('').every((ch) => ch === '-' || ch === '*')) {
+            textEndIdx--
+          }
+        }
+        const extracted = rawLines
+          .slice(splitIdx + 1)
+          .map((line) => {
+            let s = line.trim()
+            if (s.startsWith('- ') || s.startsWith('* ') || s.startsWith('• ')) s = s.slice(2).trim()
+            if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1).trim()
+            return s
+          })
+          .filter((s) => s.length > 0)
+          .slice(0, 3)
+        return { cleanText: rawLines.slice(0, textEndIdx).join('\n').trim(), extracted }
+      }
+
+      const extractCleanFollowUps = (dataObj) => {
+        if (Array.isArray(dataObj?.followUps) && dataObj.followUps.length > 0) {
+          return dataObj.followUps.filter((s) => typeof s === 'string' && s.trim().length > 0).slice(0, 3)
+        }
+        if (typeof dataObj?.text === 'string' && dataObj.text) {
+          return parseInlineNextFollowUps(dataObj.text).extracted
+        }
+        return []
+      }
+
+      const initialFollowUps = extractCleanFollowUps(initialResData)
+
+      const runResponseDispatch = async (resData, setMessages, activeTurnFollowUps = [], hasReinspectedPrior = false) => {
+        const turnFollowUps = activeTurnFollowUps
+
+      const buildReceivePaymentMsg = (payData = {}, rawPayerOverride = null, withChips = false) => {
+        if (isMerchantOrSelfName(payData.payerName)) {
+          payData.payerName = ''
+        }
+        const rawPayerName = (
+          rawPayerOverride !== null
+            ? rawPayerOverride
+            : (payData.payerName || payData.clientName || payData.customerName || '')
+        ).trim()
+        const targetMobile = (payData.mobile || '').replace(/\D/g, '')
+        const matched = (rawPayerName || targetMobile)
+          ? findMatchingClient(rawPayerName, clients, { mobile: targetMobile })?.client || null
+          : null
+        const clientId = matched?.id || ''
+        const clientName = matched?.displayName || matched?.name || ''
+        const amount = Number(payData.amount) || 0
+
+        const assistantText = clientId
+          ? `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}** (from **${clientName}**)\nReview transaction and tap **Confirm & Record Payment**:`
+          : rawPayerName
+            ? `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}** (Payer: **${rawPayerName}** — please select matching client below)\nReview transaction and tap **Confirm & Record Payment**:`
+            : `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}**\nSelect client below and tap **Confirm & Record Payment**:`
+
+        const resolvedMethod = ['cash', 'online', 'cheque'].includes(payData.paymentMode)
+          ? payData.paymentMode
+          : 'online'
+        const resolvedAccountId =
+          resolvePaymentCustodyAccount(
+            payData.accountId || payData.receivedBy,
+            `${query || ''} ${payData.notes || ''}`,
+            resolvedMethod,
+          ) || (resolvedMethod === 'cash' ? 'counter' : 'bank')
+
+        return {
+          id: 'asst-' + Date.now(),
+          sender: 'assistant',
+          text: assistantText,
+          type: 'receive_payment',
+          paymentId: 'pay-' + Date.now(),
+          data: {
+            payerName: rawPayerName,
+            clientId,
+            clientName,
+            amount,
+            method: resolvedMethod,
+            accountId: resolvedAccountId,
+            onlineProvider: payData.onlineProvider || 'UPI',
+            utr: payData.utr || '',
+            date: payData.date || getIstTodayStr(),
+            notes: payData.notes || '',
+            modelUsed: resData.modelUsed,
+          },
+          ...(withChips ? {
+            chips: [
+              { label: 'Confirm & Record Payment', action: 'confirm_latest_payment' },
+              { label: 'View Ledger', action: 'view_ledger' },
+            ],
+          } : {}),
+          timestamp: new Date(),
+        }
+      }
+
+      if (isOnlyPayment && resData.type !== 'accounts_cash' && resData.type !== 'staff_advance') {
         let payData = {}
         if (resData.type === 'compound_action') {
           const compData = resData.data || {}
@@ -2579,7 +3716,7 @@ export default function AiAssistantDrawer({
             paymentMode: payRaw.paymentMode || 'online',
             onlineProvider: payRaw.onlineProvider || 'UPI',
             utr: payRaw.utr || '',
-            date: payRaw.date || new Date().toISOString().slice(0, 10),
+            date: payRaw.date || getIstTodayStr(),
             notes: payRaw.notes || '',
           }
         } else if (resData.type === 'receive_payment') {
@@ -2593,51 +3730,12 @@ export default function AiAssistantDrawer({
             paymentMode: raw.paymentMode || 'online',
             onlineProvider: raw.onlineProvider || 'UPI',
             utr: raw.utr || '',
-            date: raw.date || new Date().toISOString().slice(0, 10),
+            date: raw.date || getIstTodayStr(),
             notes: raw.notes || '',
           }
         }
 
-        if (isMerchantOrSelfName(payData.payerName)) {
-          payData.payerName = ''
-        }
-
-        const rawPayerName = (payData.payerName || '').trim()
-        const targetMobile = (payData.mobile || '').replace(/\D/g, '')
-
-        const matched = (rawPayerName || targetMobile) ? findBestExistingClientMatch(rawPayerName, clients, { mobile: targetMobile }) : null
-        const clientId = matched?.id || ''
-        const clientName = matched?.displayName || matched?.name || rawPayerName || (targetMobile ? `Customer (${targetMobile.slice(-4)})` : '')
-        const amount = Number(payData.amount) || 0
-
-        const assistantText = clientName
-          ? `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}** (from **${clientName}**)\nReview transaction and tap **Confirm & Record Payment**:`
-          : `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}**\nSelect client below and tap **Confirm & Record Payment**:`
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: 'asst-' + Date.now(),
-            sender: 'assistant',
-            text: assistantText,
-            type: 'receive_payment',
-            paymentId: 'pay-' + Date.now(),
-            data: {
-              payerName: rawPayerName,
-              clientId,
-              clientName,
-              amount,
-              method: payData.paymentMode === 'cash' ? 'cash' : 'online',
-              accountId: payData.paymentMode === 'cash' ? 'counter' : 'bank',
-              onlineProvider: payData.onlineProvider || 'UPI',
-              utr: payData.utr || '',
-              date: payData.date || new Date().toISOString().slice(0, 10),
-              notes: payData.notes || '',
-              modelUsed: resData.modelUsed,
-            },
-            timestamp: new Date(),
-          },
-        ])
+        setMessages((prev) => [...prev, buildReceivePaymentMsg(payData)])
         return
       }
 
@@ -2691,7 +3789,8 @@ export default function AiAssistantDrawer({
         const hasExplicitPayment = Boolean(payRaw && rawPayAmount > 0 && isPaymentIntent)
         const paymentAmount = hasExplicitPayment ? rawPayAmount : 0
         const orderRate = Number(orderRaw.rate) || (matched?.rate ? Number(matched.rate) : 130) || 130
-        const orderSku = orderRaw.sku && orderRaw.sku.trim() ? orderRaw.sku : 'Anjani 200ml'
+        const rawOrderSku = orderRaw.sku && orderRaw.sku.trim() ? orderRaw.sku : 'Anjani 200ml'
+        const orderSku = (findMatchingSku(rawOrderSku).sku || getSkuMeta(rawOrderSku)).label
         let orderQty = Number(orderRaw.qty) || (paymentAmount > 0 && orderRate > 0 ? Math.round(paymentAmount / orderRate) : 10) || 10
         let originalPieces = orderRaw.originalPieces || null
         if (!originalPieces && (orderRaw.unit === 'Piece' || orderRaw.unit === 'Bottle') && (orderSku.includes('200') || orderSku.includes('Anjani'))) {
@@ -2699,6 +3798,12 @@ export default function AiAssistantDrawer({
           orderQty = orderQty % 48 === 0 ? orderQty / 48 : Number((orderQty / 48).toFixed(2))
         }
         const orderAmount = Number(orderRaw.totalAmount) || (orderQty * orderRate) || (paymentAmount > 0 ? paymentAmount : 0)
+
+        const resolvedCompoundMapLink =
+          orderRaw.mapLink ||
+          clientRaw.mapLink ||
+          parseGoogleMapsLocation([orderRaw.location, orderRaw.address, clientRaw.location, clientRaw.address, promptText].filter(Boolean).join(' '))?.mapLink ||
+          ''
 
         const compoundId = 'compound-' + Date.now()
 
@@ -2714,7 +3819,12 @@ export default function AiAssistantDrawer({
               clientId,
               clientName,
               clientMobile: targetMobile || clientRaw.mobile || '',
+              clientAlternateMobile: digitsOnly(clientRaw.alternateMobile),
               clientAddress: clientRaw.address || clientRaw.location || matched?.address || '',
+              clientLocation: clientRaw.location || clientRaw.address || matched?.location || '',
+              clientMapLink: clientRaw.mapLink || resolvedCompoundMapLink || matched?.mapLink || '',
+              clientNotes: ensureEnglishText(clientRaw.notes || ''),
+              clientContactPerson: ensureEnglishText(rawContact || matched?.contactPerson || ''),
               isNewClient,
               order: (orderRaw && (orderRaw.sku || orderRaw.qty || orderRaw.rate || orderAmount > 0)) ? {
                 sku: orderSku,
@@ -2726,13 +3836,22 @@ export default function AiAssistantDrawer({
                   orderRaw.deliveryDate ||
                   orderRaw.date ||
                   normalizeDateString(promptText) ||
-                  '',
+                  getIstTodayStr(),
                 deliveryTime:
                   normalizeDeliveryTime(orderRaw.deliveryTime || orderRaw.time) ||
                   extractDeliveryTimeFromText(promptText) ||
                   '11 AM',
                 location: orderRaw.location || orderRaw.address || clientRaw.address || '',
-                mapLink: orderRaw.mapLink || '',
+                deliveryContactPerson: String(
+                  orderRaw.deliveryContactPerson ||
+                  orderRaw.contactPerson ||
+                  clientRaw.contactPerson ||
+                  matched?.contactPerson ||
+                  ''
+                ).trim(),
+                mapLink: resolvedCompoundMapLink,
+                locationLat: parseGoogleMapsLocation([orderRaw.mapLink, clientRaw.mapLink, orderRaw.location, orderRaw.address, promptText].filter(Boolean).join(' '))?.lat ?? null,
+                locationLng: parseGoogleMapsLocation([orderRaw.mapLink, clientRaw.mapLink, orderRaw.location, orderRaw.address, promptText].filter(Boolean).join(' '))?.lng ?? null,
                 notes: orderRaw.notes || '',
               } : null,
               payment: hasExplicitPayment ? {
@@ -2741,7 +3860,7 @@ export default function AiAssistantDrawer({
                 paymentMode: payRaw.paymentMode || 'online',
                 onlineProvider: payRaw.onlineProvider || 'GPay',
                 utr: payRaw.utr || '',
-                date: payRaw.date || new Date().toISOString().slice(0, 10),
+                date: payRaw.date || getIstTodayStr(),
               } : null,
               modelUsed: resData.modelUsed,
             },
@@ -2750,6 +3869,10 @@ export default function AiAssistantDrawer({
         ])
       } else if (resData.type === 'create_client') {
         const clientData = sanitizeClientForEnglish(resData.data || {})
+        const extractedMapLink =
+          clientData.mapLink ||
+          extractGoogleMapsUrl([clientData.location, clientData.address, promptText].filter(Boolean).join(' ')) ||
+          ''
         setMessages((prev) => [
           ...prev,
           {
@@ -2760,11 +3883,17 @@ export default function AiAssistantDrawer({
             clientId: 'client-' + Date.now(),
             data: {
               name: clientData.name || '',
+              displayName: clientData.displayName || '',
+              contactPerson: clientData.contactPerson || '',
               mobile: clientData.mobile || '',
+              alternateMobile: digitsOnly(clientData.alternateMobile),
               address: clientData.address || '',
               location: clientData.location || clientData.address || '',
+              mapLink: extractedMapLink,
               rate: Number(clientData.rate) || 0,
               notes: clientData.notes || '',
+              isRegular: Boolean(clientData.isRegular),
+              isDefaulter: Boolean(clientData.isDefaulter),
               modelUsed: resData.modelUsed,
             },
             timestamp: new Date(),
@@ -2772,11 +3901,8 @@ export default function AiAssistantDrawer({
         ])
       } else if (resData.type === 'receive_payment') {
         const payData = resData.data || {}
-        if (isMerchantOrSelfName(payData.payerName)) {
-          payData.payerName = ''
-        }
-
-        let rawPayerName = (payData.payerName || '').trim()
+        const candidatePayer = payData.payerName || payData.clientName || payData.customerName || ''
+        let rawPayerName = (isMerchantOrSelfName(candidatePayer) ? '' : candidatePayer).trim()
         // Only perform contextual lookback if user prompt explicitly references previous entity
         if (!rawPayerName && Array.isArray(messages)) {
           const userPromptText = String(inputMessage || '').toLowerCase()
@@ -2792,69 +3918,41 @@ export default function AiAssistantDrawer({
             }
           }
         }
-
-        const targetMobile = (payData.mobile || '').replace(/\D/g, '')
-        const matched = (rawPayerName || targetMobile) ? findBestExistingClientMatch(rawPayerName, clients, { mobile: targetMobile }) : null
-        const clientId = matched?.id || ''
-        const clientName = matched?.displayName || matched?.name || rawPayerName || (targetMobile ? `Customer (${targetMobile.slice(-4)})` : '')
-        const amount = Number(payData.amount) || 0
-
-        const assistantText = clientName
-          ? `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}** (from **${clientName}**)\nReview transaction and tap **Confirm & Record Payment**:`
-          : `💰 **Payment Receipt Detected: ₹${amount.toLocaleString('en-IN')}**\nSelect client below and tap **Confirm & Record Payment**:`
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: 'asst-' + Date.now(),
-            sender: 'assistant',
-            text: assistantText,
-            type: 'receive_payment',
-            paymentId: 'pay-' + Date.now(),
-            data: {
-              payerName: rawPayerName,
-              clientId,
-              clientName,
-              amount: Number(payData.amount) || 0,
-              method: payData.paymentMode === 'cash' ? 'cash' : 'online',
-              accountId: payData.paymentMode === 'cash' ? 'counter' : 'bank',
-              onlineProvider: payData.onlineProvider || 'UPI',
-              utr: payData.utr || '',
-              date: payData.date || new Date().toISOString().slice(0, 10),
-              notes: payData.notes || '',
-              modelUsed: resData.modelUsed,
-            },
-            chips: [
-              { label: 'Confirm & Record Payment', action: 'confirm_latest_payment' },
-              { label: 'View Ledger', action: 'view_ledger' },
-            ],
-            timestamp: new Date(),
-          },
-        ])
+        setMessages((prev) => [...prev, buildReceivePaymentMsg(payData, rawPayerName, true)])
       } else if (resData.type === 'vendor_bill') {
         const billData = resData.data || {}
-        // Ensure every SKU item is valid and editable
-        const initialItems = (billData.items || []).map((it) => ({
-          sku: it.sku || 'Anjani 200ml',
-          qty: Number(it.qty) || 0,
-          unit: it.unit || 'Box',
-        }))
+        const resolvedVendorName = billData.vendorName || billData.supplierName || 'Factory Supplier'
+        const resolvedBillNumber = billData.billNumber || billData.invoiceNumber || 'N/A'
+        const resolvedBillDate = billData.billDate || billData.date || getIstTodayStr()
+        // Ensure every SKU item is valid, canonical, and preserves rate
+        const initialItems = (billData.items || []).map((it) => {
+          const skuMeta = findMatchingSku(it.sku || 'Anjani 200ml').sku || getSkuMeta(it.sku || 'Anjani 200ml')
+          return {
+            sku: skuMeta.label,
+            qty: Number(it.qty) || 0,
+            rate: Number(it.rate) || 0,
+            unit: it.unit || skuMeta.unit || 'Box',
+          }
+        })
+        const resolvedTotalAmount =
+          Number(billData.totalAmount) ||
+          initialItems.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0)
 
         setMessages((prev) => [
           ...prev,
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: `📄 **Vendor Bill Detected from ${billData.vendorName || 'Supplier'}**:\nI have extracted the line items below. Review the quantities and tap **Confirm & Inward** to update stock:`,
+            text: `📄 **Vendor Bill Detected from ${resolvedVendorName}**:\nI have extracted the line items below. Review the quantities and tap **Confirm & Inward** to update stock:`,
             type: 'vendor_bill',
             billId: 'bill-' + Date.now(),
             data: {
-              vendorName: billData.vendorName || 'Factory Supplier',
-              billNumber: billData.billNumber || 'N/A',
-              billDate: billData.billDate || new Date().toISOString().split('T')[0],
+              vendorName: resolvedVendorName,
+              billNumber: resolvedBillNumber,
+              billDate: resolvedBillDate,
               items: initialItems,
               notes: billData.notes || '',
-              totalAmount: billData.totalAmount || 0,
+              totalAmount: resolvedTotalAmount,
               modelUsed: resData.modelUsed,
             },
             timestamp: new Date(),
@@ -2864,7 +3962,7 @@ export default function AiAssistantDrawer({
         const salesData = resData.data || {}
         const rawSales = Array.isArray(salesData.sales) ? salesData.sales : []
 
-        const enrichedSales = consolidateRetailSales(rawSales, clients, orders, aiMemories)
+        const enrichedSales = consolidateRetailSales(rawSales, clients, orders, aiMemories, salesData.summary)
         const totalQty = enrichedSales.reduce(
           (sum, s) => sum + (s.items || []).reduce((isum, it) => isum + Number(it.qty || 0), 0),
           0
@@ -2877,7 +3975,7 @@ export default function AiAssistantDrawer({
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: `⚡ **${enrichedSales.length} Order${enrichedSales.length > 1 ? 's' : ''} Ready** (${totalQty} qty · ₹${totalAmt.toLocaleString('en-IN')})`,
+            text: '',
             type: 'retail_sales',
             batchId,
             data: {
@@ -2891,8 +3989,26 @@ export default function AiAssistantDrawer({
         ])
       } else if (resData.type === 'accounts_cash') {
         const accountsData = resData.data || {}
-        const rawEntries = Array.isArray(accountsData.entries) ? accountsData.entries : []
+        const rawEntries = (
+          Array.isArray(accountsData.entries) && accountsData.entries.length > 0
+            ? accountsData.entries
+            : Number(accountsData.amount) > 0
+              ? [{
+                  type: accountsData.type || 'expense',
+                  fromAccount: accountsData.fromAccount || '',
+                  toAccount: accountsData.toAccount || '',
+                  accountId: accountsData.accountId || (accountsData.paymentMode === 'cash' ? 'counter' : 'bank'),
+                  clientName: accountsData.clientName || '',
+                  category: accountsData.category || 'Miscellaneous',
+                  amount: Number(accountsData.amount) || 0,
+                  utr: accountsData.utr || '',
+                  date: accountsData.date || '',
+                  notes: accountsData.notes || '',
+                }]
+              : []
+        ).filter((e) => e && Number(e.amount) > 0)
         const totalAmt = rawEntries.reduce((sum, e) => sum + Number(e.amount || 0), 0)
+        const isOnlyExpense = rawEntries.length > 0 && rawEntries.every((e) => e.type === 'expense')
 
         const batchId = 'acct-' + Date.now()
         setMessages((prev) => [
@@ -2900,7 +4016,7 @@ export default function AiAssistantDrawer({
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: `💼 **${rawEntries.length} Account Entr${rawEntries.length > 1 ? 'ies' : 'y'} Ready** (₹${totalAmt.toLocaleString('en-IN')})`,
+            text: '',
             type: 'accounts_cash',
             batchId,
             data: {
@@ -2912,68 +4028,333 @@ export default function AiAssistantDrawer({
             timestamp: new Date(),
           },
         ])
-      } else if (resData.type === 'orders_query' || resData.type === 'orders_list') {
-        const { dateFilter, targetDate, clientName, status } = resData.data || {}
-        const allOrders = orders || []
+      } else if (resData.type === 'clients_list') {
+        const { searchTerm, status: statusFilter, isRegular: regularFilter, isDefaulter: defaulterFilter } = resData.data || {}
+        const allClients = clients || []
+        let filtered = allClients
 
-        // Resolve effective target date if dateFilter is today/tomorrow
+        if (statusFilter === 'inactive') {
+          filtered = filtered.filter((c) => c.active === false)
+        } else if (statusFilter !== 'all') {
+          filtered = filtered.filter((c) => c.active !== false)
+        }
+
+        if (regularFilter === true) {
+          filtered = filtered.filter((c) => c.isRegular === true)
+        }
+        if (defaulterFilter === true) {
+          filtered = filtered.filter((c) => c.isDefaulter === true)
+        }
+
+        if (searchTerm && String(searchTerm).trim()) {
+          const term = String(searchTerm).toLowerCase().trim()
+          filtered = filtered.filter((c) => {
+            const display = (c.displayName || '').toLowerCase()
+            const name = (c.name || '').toLowerCase()
+            const contact = (c.contactPerson || '').toLowerCase()
+            const phone = (c.mobile || c.phone || '').replace(/\D/g, '')
+            const loc = `${c.address || ''} ${c.location || ''}`.toLowerCase()
+            const notes = (c.notes || '').toLowerCase()
+            return (
+              display.includes(term) ||
+              name.includes(term) ||
+              contact.includes(term) ||
+              phone.includes(term) ||
+              loc.includes(term) ||
+              notes.includes(term)
+            )
+          })
+        }
+
+        const displayClients = filtered.slice(0, 10)
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text:
+              resData.text ||
+              (displayClients.length > 0
+                ? `👥 **Clients Directory** (${filtered.length} customer${filtered.length === 1 ? '' : 's'}${searchTerm ? ` matching "${searchTerm}"` : ''}):`
+                : `👥 **Clients Directory**: No clients found${searchTerm ? ` matching "${searchTerm}"` : ''}.`),
+            type: 'clients_list',
+            data: {
+              clients: displayClients,
+              totalFound: filtered.length,
+              searchTerm: searchTerm || '',
+            },
+            chips: [
+              { label: '👥 Open Clients Tab', action: 'view_clients' },
+              { label: '➕ Add New Client', action: 'open_add_client_modal' },
+              { label: '💰 Outstanding Dues', value: 'outstanding dues' },
+            ],
+            timestamp: new Date(),
+          },
+        ])
+      } else if (resData.type === 'orders_query' || resData.type === 'orders_list') {
+        const {
+          dateFilter,
+          targetDate,
+          startDate,
+          endDate,
+          days,
+          clientName,
+          status,
+        } = resData.data || {}
+        const todayStr = getIstTodayStr()
+
+        // Resolve single-day target vs multi-day range (e.g. past 60 days)
         let effectiveTargetDate = targetDate
-        if (!effectiveTargetDate) {
+        if (!effectiveTargetDate && !startDate && !(Number(days) > 0)) {
           const now = new Date()
           if (dateFilter === 'tomorrow') {
             const tm = new Date(now.getTime() + 24 * 60 * 60 * 1000)
             effectiveTargetDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(tm)
           } else if (dateFilter === 'today') {
-            effectiveTargetDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now)
+            effectiveTargetDate = todayStr
           }
         }
 
-        const filtered = allOrders.filter((o) => {
+        let resolvedStartDate = startDate || ''
+        let resolvedEndDate = endDate || ''
+        if (!resolvedStartDate && Number(days) > 0) {
+          const startD = new Date(Date.parse(`${todayStr}T00:00:00Z`) - (Number(days) - 1) * 86400000)
+          resolvedStartDate = startD.toISOString().slice(0, 10)
+          resolvedEndDate = resolvedEndDate || todayStr
+        } else if (resolvedStartDate && !resolvedEndDate) {
+          resolvedEndDate = todayStr
+        }
+
+        const matchedCli = clientName
+          ? findMatchingClient(clientName, clients)?.client || null
+          : null
+
+        // Merge in-memory orders (latest ~100) with Firestore historical orders when querying
+        // historical ranges, completed deliveries, or specific clients beyond the live window
+        let allOrders = [...(orders || [])]
+        const needsHistoryFetch = Boolean(
+          resolvedStartDate ||
+          status === 'completed' ||
+          dateFilter === 'all' ||
+          dateFilter === 'range' ||
+          matchedCli?.id,
+        )
+        if (needsHistoryFetch && db) {
+          try {
+            const orderConstraints = matchedCli?.id
+              ? [where('clientId', '==', matchedCli.id)]
+              : []
+            const remoteOrders = await fetchPaginatedDocs(db, 'orders', orderConstraints)
+            if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+              const mergedById = new Map()
+              remoteOrders.forEach((ro) => {
+                if (ro?.id) mergedById.set(ro.id, ro)
+              })
+              allOrders.forEach((lo) => {
+                if (lo?.id) mergedById.set(lo.id, lo)
+              })
+              allOrders = Array.from(mergedById.values())
+            }
+          } catch (histErr) {
+            console.warn('Historical orders fetch failed, using store cache:', histErr)
+          }
+        }
+
+        const collapseText = (val) =>
+          String(val || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '')
+
+        const collapsedQueryClient = collapseText(clientName)
+        const queryWords = String(clientName || '')
+          .toLowerCase()
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+
+        const matchesClientOrder = (o) => {
+          if (!clientName) return true
+          const matchesMatchedId = Boolean(matchedCli?.id && o.clientId === matchedCli.id)
+          const rawLabel = o.clientName || o.customer || o.name || ''
+          const cn = rawLabel.toLowerCase()
+          const collapsedCn = collapseText(rawLabel)
+          const nameSubstrMatch =
+            cn.includes(clientName.toLowerCase()) ||
+            (collapsedQueryClient && collapsedCn.includes(collapsedQueryClient)) ||
+            (queryWords.length > 1 && queryWords.every((w) => cn.includes(w)))
+          return matchesMatchedId || nameSubstrMatch
+        }
+
+        const matchesStatusFilter = (o) => {
           const st = (o.status || '').toLowerCase()
           const isCancelled = st === 'cancelled' || o.isCancelled === true
           const isDelivered = st === 'delivered'
-          if (status === 'open' && (isCancelled || isDelivered)) return false
-          if (clientName) {
-            const cn = (o.clientName || o.name || '').toLowerCase()
-            if (!cn.includes(clientName.toLowerCase())) return false
-          }
-          if (effectiveTargetDate) {
-            const od = String(o.deliveryDate || o.date || o.orderDate || '')
-            return od.startsWith(effectiveTargetDate)
-          }
-          if (dateFilter === 'tomorrow' || dateFilter === 'today') {
-            return false // Strict date match required: never leak all open orders!
-          }
+          if (status === 'open') return !isCancelled && !isDelivered
+          if (status === 'completed') return isDelivered
+          if (status === 'all') return true
           return !isCancelled && !isDelivered
+        }
+
+        const clientAndStatusMatched = allOrders.filter(
+          (o) => matchesClientOrder(o) && matchesStatusFilter(o),
+        )
+
+        const filtered = clientAndStatusMatched
+          .filter((o) => {
+            if (resolvedStartDate) {
+              const od = getEffectiveOrderDate(o)
+              if (!od) return false
+              const odDate = od.slice(0, 10)
+              return odDate >= resolvedStartDate && (!resolvedEndDate || odDate <= resolvedEndDate)
+            }
+            if (effectiveTargetDate) {
+              const od = getEffectiveOrderDate(o)
+              return od.startsWith(effectiveTargetDate)
+            }
+            if (dateFilter === 'tomorrow' || dateFilter === 'today') {
+              return false // Strict date match required: never leak all open orders!
+            }
+            return true
+          })
+          .sort((a, b) =>
+            resolvedStartDate || status === 'completed'
+              ? getEffectiveOrderDate(b).localeCompare(getEffectiveOrderDate(a))
+              : 0,
+          )
+
+        const totalBoxes = filtered.reduce((sum, o) => sum + getOrderBoxes(o), 0)
+        const totalValue = filtered.reduce((sum, o) => sum + getOrderTotalAmount(o), 0)
+
+        const skuTotals = {}
+        filtered.forEach((o) => {
+          if (Array.isArray(o.items) && o.items.length > 0) {
+            o.items.forEach((it) => {
+              const q = Number(it.qty) || 0
+              if (q > 0) {
+                const k = it.sku || 'Anjani 200ml'
+                skuTotals[k] = (skuTotals[k] || 0) + q
+              }
+            })
+          } else {
+            const q = getOrderBoxes(o)
+            if (q > 0) {
+              const k = o.sku || 'Anjani 200ml'
+              skuTotals[k] = (skuTotals[k] || 0) + q
+            }
+          }
         })
 
+        const periodText = Number(days) > 0
+          ? `Past ${days} Days (${resolvedStartDate} to ${resolvedEndDate})`
+          : resolvedStartDate
+            ? `${resolvedStartDate} to ${resolvedEndDate}`
+            : dateFilter === 'tomorrow'
+              ? "Tomorrow's"
+              : dateFilter === 'today'
+                ? "Today's"
+                : ''
+
         if (filtered.length > 0) {
+          const isRangeOrCompletedSummary = Boolean(
+            status === 'completed' || resolvedStartDate || Number(days) > 0,
+          )
+          const skuLines = Object.entries(skuTotals)
+            .map(([skuName, q]) => `${q.toLocaleString('en-IN')} × ${skuName}`)
+            .join(', ')
+          const summaryText = isRangeOrCompletedSummary
+            ? `📦 **${matchedCli?.name || clientName || 'Orders'} — ${status === 'completed' ? 'Delivered' : 'Order'} Summary**${periodText ? ` (${periodText})` : ''}\n• Orders: **${filtered.length}**\n• Total Boxes/Qty: **${totalBoxes.toLocaleString('en-IN')}**${skuLines ? ` (${skuLines})` : ''}\n• Total Value: **₹${totalValue.toLocaleString('en-IN')}**`
+            : resData.text || ''
+
           setMessages((prev) => [
             ...prev,
             {
               id: 'asst-' + Date.now(),
               sender: 'assistant',
-              text: resData.text || '',
+              text: summaryText,
               type: 'orders_list',
-              data: { orders: filtered, dateFilter, targetDate: effectiveTargetDate },
+              data: {
+                orders: filtered,
+                dateFilter,
+                targetDate: effectiveTargetDate,
+                startDate: resolvedStartDate,
+                endDate: resolvedEndDate,
+                totalBoxes,
+                totalValue,
+              },
               timestamp: new Date(),
             },
           ])
         } else {
-          const label = dateFilter === 'tomorrow' ? "Tomorrow's" : dateFilter === 'today' ? "Today's" : ''
+          const displayTargetName = matchedCli?.name || clientName || 'Orders'
+          const shortTargetName = (matchedCli?.name || clientName || '').split(/\s+-\s+/)[0].trim()
+          const isRangeOrCompleted = Boolean(
+            status === 'completed' || resolvedStartDate || Number(days) > 0 || clientName,
+          )
+
+          let contextualNotes = ''
+          let contextualFollowUps = null
+          if (isRangeOrCompleted && (clientName || matchedCli)) {
+            const [curYr, curMo] = todayStr.split('-').map(Number)
+            const prevStartD = new Date(Date.UTC(curYr, curMo - 2, 1))
+            const prevEndD = new Date(Date.UTC(curYr, curMo - 1, 0))
+            const prevStartStr = prevStartD.toISOString().slice(0, 10)
+            const prevEndStr = prevEndD.toISOString().slice(0, 10)
+            const prevMonthLabel = prevStartD.toLocaleDateString('en-IN', {
+              month: 'short',
+              year: 'numeric',
+              timeZone: 'UTC',
+            })
+
+            const prevMonthOrders = clientAndStatusMatched.filter((o) => {
+              const od = getEffectiveOrderDate(o).slice(0, 10)
+              return od >= prevStartStr && od <= prevEndStr
+            })
+            const sortedHistory = [...clientAndStatusMatched].sort((a, b) =>
+              getEffectiveOrderDate(b).localeCompare(getEffectiveOrderDate(a)),
+            )
+
+            if (prevMonthOrders.length > 0) {
+              const prevBoxes = prevMonthOrders.reduce((s, o) => s + getOrderBoxes(o), 0)
+              const prevVal = prevMonthOrders.reduce((s, o) => s + getOrderTotalAmount(o), 0)
+              contextualNotes = `\n• **Last Month (${prevMonthLabel})**: **${prevMonthOrders.length}** ${status === 'completed' ? 'delivered ' : ''}order${prevMonthOrders.length === 1 ? '' : 's'} · **${prevBoxes.toLocaleString('en-IN')} boxes** · **₹${prevVal.toLocaleString('en-IN')}**`
+              contextualFollowUps = [
+                `Last month ${shortTargetName}`.trim().slice(0, 32),
+                `Past 60 days ${shortTargetName}`.trim().slice(0, 32),
+                `Statement for ${shortTargetName}`.trim().slice(0, 32),
+              ]
+            } else if (sortedHistory.length > 0) {
+              const latestOrd = sortedHistory[0]
+              const latestDate = getEffectiveOrderDate(latestOrd).slice(0, 10) || '-'
+              const latestBoxes = getOrderBoxes(latestOrd)
+              contextualNotes = `\n• **Latest ${status === 'completed' ? 'Delivery' : 'Order'}**: ${latestDate} (**${latestBoxes.toLocaleString('en-IN')} boxes**)`
+              contextualFollowUps = [
+                `Past 60 days ${shortTargetName}`.trim().slice(0, 32),
+                `Statement for ${shortTargetName}`.trim().slice(0, 32),
+              ]
+            }
+          }
+
+          const emptyMsg = isRangeOrCompleted
+            ? `📦 **${displayTargetName}** — **0 ${status === 'completed' ? 'delivered boxes' : 'matching orders'}**${periodText ? ` in **${periodText}**` : ''}.${contextualNotes}`
+            : `📦 **${periodText} Orders**: No delivery orders scheduled for ${periodText ? periodText.toLowerCase() : 'this date'}.`
+
           setMessages((prev) => [
             ...prev,
             {
               id: 'asst-' + Date.now(),
               sender: 'assistant',
-              text: `📦 **${label} Orders**: No delivery orders scheduled for ${label ? label.toLowerCase() : 'this date'}.`,
+              text: emptyMsg,
               type: 'orders_list',
               data: { orders: [], dateFilter, targetDate: effectiveTargetDate },
-              chips: [
-                { label: "📦 Today's Orders", value: 'today orders' },
-                { label: "📦 Tomorrow's Orders", value: 'tomorrow orders' },
-                { label: '📦 All Open Orders', value: 'all open orders' },
-              ],
+              ...(contextualFollowUps
+                ? { followUps: contextualFollowUps }
+                : {
+                    chips: [
+                      { label: "📦 Today's Orders", value: 'today orders' },
+                      { label: "📦 Tomorrow's Orders", value: 'tomorrow orders' },
+                      { label: '📦 All Open Orders', value: 'all open orders' },
+                    ],
+                  }),
               timestamp: new Date(),
             },
           ])
@@ -3001,13 +4382,10 @@ export default function AiAssistantDrawer({
 
           if (clientOrders.length > 0) {
             if (targetDate) {
-              targetOrder = clientOrders.find((o) => {
-                const od = o.deliveryDate || o.date || o.orderDate || ''
-                return od.startsWith(targetDate)
-              })
+              targetOrder = clientOrders.find((o) => getEffectiveOrderDate(o).startsWith(targetDate))
             }
             if (!targetOrder) {
-              clientOrders.sort((a, b) => (a.deliveryDate || a.date || '').localeCompare(b.deliveryDate || b.date || ''))
+              clientOrders.sort((a, b) => getEffectiveOrderDate(a).localeCompare(getEffectiveOrderDate(b)))
               targetOrder = clientOrders[0]
             }
           }
@@ -3075,37 +4453,43 @@ export default function AiAssistantDrawer({
         ])
       } else if (resData.type === 'update_price') {
         const { clientName, rate, sku } = resData.data || {}
-        let targetClient = null
-        if (clientName) {
-          targetClient = findBestExistingClientMatch(clientName, clients)
-        }
-        if (!targetClient && Array.isArray(messages)) {
+        let targetClient = clientName ? findMatchingClient(clientName, clients)?.client || null : null
+        if (!targetClient && !clientName && Array.isArray(messages)) {
           for (let i = messages.length - 1; i >= 0; i--) {
-            const m = messages[i]
-            if (m.data?.clientName || m.data?.client?.name) {
-              const prevName = m.data?.clientName || m.data?.client?.name
-              targetClient = findBestExistingClientMatch(prevName, clients)
+            const prevName = messages[i]?.data?.clientName || messages[i]?.data?.client?.name
+            if (prevName) {
+              targetClient = findMatchingClient(prevName, clients)?.client || null
               if (targetClient) break
             }
           }
         }
 
         const newRate = Number(rate) || 0
+        const resolvedSku = sku ? getSkuMeta(sku).label : 'Anjani 200ml'
         if (targetClient && newRate > 0) {
           try {
-            await updateClient(targetClient.id, { rate: newRate })
+            const ratePatch = {
+              skuRates: {
+                ...(targetClient.skuRates || {}),
+                [resolvedSku]: newRate,
+              },
+            }
+            if (!sku || resolvedSku === 'Anjani 200ml') {
+              ratePatch.rate = newRate
+            }
+            await updateClient(targetClient.id, ratePatch)
             const clientTitle = targetClient.displayName || targetClient.name
-            toast.success(`Rate for ${clientTitle} updated to ₹${newRate}!`)
+            toast.success(`Rate for ${clientTitle} (${resolvedSku}) updated to ₹${newRate}!`)
             setMessages((prev) => [
               ...prev,
               {
                 id: 'asst-' + Date.now(),
                 sender: 'assistant',
-                text: `💰 **Rate Updated for ${clientTitle}**\n• Agreed Rate: **₹${newRate}** per box (${sku || 'Anjani 200ml'})\n• Client master profile has been updated.`,
+                text: `💰 **Rate Updated for ${clientTitle}**\n• Agreed Rate: **₹${newRate}** per box (${resolvedSku})\n• Client master profile has been updated.`,
                 type: 'update_price',
-                data: { clientId: targetClient.id, clientName: clientTitle, rate: newRate },
+                data: { clientId: targetClient.id, clientName: clientTitle, rate: newRate, sku: resolvedSku },
                 chips: [
-                  { label: `Rate ₹${newRate} Saved ✓`, action: 'view_client' },
+                  { label: `Rate ₹${newRate} Saved ✓`, action: 'view_clients' },
                   { label: 'View Orders', action: 'view_orders' },
                 ],
                 timestamp: new Date(),
@@ -3115,6 +4499,19 @@ export default function AiAssistantDrawer({
             console.error('Failed to update client price:', err)
             toast.error('Failed to update client price')
           }
+        } else if (clientName && newRate > 0) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `Could not find client **${clientName}** to update rate to **₹${newRate}**. Please check the client name or view clients:`,
+              type: 'update_price',
+              data: { rate: newRate },
+              chips: [{ label: '👥 View Clients', action: 'view_clients' }],
+              timestamp: new Date(),
+            },
+          ])
         } else if (newRate > 0) {
           setMessages((prev) => [
             ...prev,
@@ -3142,16 +4539,12 @@ export default function AiAssistantDrawer({
         }
       } else if (resData.type === 'edit_client') {
         const { clientName, fieldToUpdate, newValue, active } = resData.data || {}
-        let targetClient = null
-        if (clientName) {
-          targetClient = findBestExistingClientMatch(clientName, clients)
-        }
-        if (!targetClient && Array.isArray(messages)) {
+        let targetClient = clientName ? findMatchingClient(clientName, clients)?.client || null : null
+        if (!targetClient && !clientName && Array.isArray(messages)) {
           for (let i = messages.length - 1; i >= 0; i--) {
-            const m = messages[i]
-            if (m.data?.clientName || m.data?.client?.name) {
-              const prevName = m.data?.clientName || m.data?.client?.name
-              targetClient = findBestExistingClientMatch(prevName, clients)
+            const prevName = messages[i]?.data?.clientName || messages[i]?.data?.client?.name
+            if (prevName) {
+              targetClient = findMatchingClient(prevName, clients)?.client || null
               if (targetClient) break
             }
           }
@@ -3160,26 +4553,79 @@ export default function AiAssistantDrawer({
         if (targetClient) {
           const clientTitle = targetClient.displayName || targetClient.name
           try {
+            const toBoolFlag = (val) => {
+              if (typeof val === 'boolean') return val
+              const s = String(val ?? '').toLowerCase().trim()
+              return !(s === 'false' || s === '0' || s === 'no' || s === 'remove' || s === 'off')
+            }
+            const fieldMap = {
+              inactive: 'active',
+              active: 'active',
+              name: 'name',
+              displayname: 'displayName',
+              display_name: 'displayName',
+              alias: 'displayName',
+              rate: 'rate',
+              price: 'rate',
+              mobile: 'mobile',
+              phone: 'mobile',
+              address: 'address',
+              location: 'location',
+              maplink: 'mapLink',
+              map_link: 'mapLink',
+              contactperson: 'contactPerson',
+              contact_person: 'contactPerson',
+              notes: 'notes',
+              isregular: 'isRegular',
+              is_regular: 'isRegular',
+              regular: 'isRegular',
+              isdefaulter: 'isDefaulter',
+              is_defaulter: 'isDefaulter',
+              defaulter: 'isDefaulter',
+            }
+
             const incomingUpdates = { ...(resData.data?.updates || {}) }
-            if (active !== undefined) incomingUpdates.active = active
-            if (fieldToUpdate && newValue !== undefined) {
-              const f = String(fieldToUpdate).toLowerCase().trim()
-              if (f === 'inactive') incomingUpdates.active = false
-              else if (f === 'active') incomingUpdates.active = true
-              else if (f === 'rate') incomingUpdates.rate = newValue
-              else if (f === 'mobile' || f === 'phone') incomingUpdates.mobile = newValue
-              else if (f === 'address' || f === 'location') incomingUpdates.address = newValue
-              else if (f === 'contactperson') incomingUpdates.contactPerson = newValue
-              else if (f === 'notes') incomingUpdates.notes = newValue
-              else incomingUpdates[fieldToUpdate] = newValue
+            const f = String(fieldToUpdate || '').toLowerCase().trim()
+            const isExplicitStatusTarget = f === 'active' || f === 'inactive'
+            if (active !== undefined && isExplicitStatusTarget) {
+              incomingUpdates.active = active
+            }
+            if (f) {
+              const mappedKey = fieldMap[f] || fieldToUpdate
+              if (f === 'inactive') {
+                incomingUpdates.active = false
+              } else if (f === 'active') {
+                incomingUpdates.active = newValue !== undefined && newValue !== '' ? toBoolFlag(newValue) : true
+              } else if (mappedKey === 'isRegular' || mappedKey === 'isDefaulter') {
+                incomingUpdates[mappedKey] = newValue !== undefined && newValue !== '' ? toBoolFlag(newValue) : true
+              } else if (newValue !== undefined && newValue !== '') {
+                incomingUpdates[mappedKey] = newValue
+              }
             }
 
             const patch = {}
             const appliedClientChanges = []
 
-            if (incomingUpdates.active !== undefined) {
+            if (incomingUpdates.active !== undefined && (isExplicitStatusTarget || !f)) {
               patch.active = Boolean(incomingUpdates.active)
               appliedClientChanges.push(patch.active ? `Status: **Active**` : `Status: **Inactive**`)
+            }
+            if (incomingUpdates.name !== undefined) {
+              const cleanName = ensureEnglishText(String(incomingUpdates.name || '').trim())
+              if (cleanName) {
+                patch.name = cleanName
+                if (incomingUpdates.displayName === undefined && (!targetClient.displayName || targetClient.displayName === targetClient.name)) {
+                  patch.displayName = cleanName
+                }
+                appliedClientChanges.push(`🏢 Name: **${cleanName}**`)
+              }
+            }
+            if (incomingUpdates.displayName !== undefined) {
+              const cleanDisplay = ensureEnglishText(String(incomingUpdates.displayName || '').trim())
+              if (cleanDisplay) {
+                patch.displayName = cleanDisplay
+                appliedClientChanges.push(`🏷️ Display Name: **${cleanDisplay}**`)
+              }
             }
             if (incomingUpdates.mobile !== undefined) {
               const cleanMobile = String(incomingUpdates.mobile || '').replace(/\D/g, '')
@@ -3194,6 +4640,13 @@ export default function AiAssistantDrawer({
                 patch.address = addr
                 patch.location = addr
                 appliedClientChanges.push(`📍 Address: **${addr}**`)
+              }
+            }
+            if (incomingUpdates.mapLink !== undefined) {
+              const link = String(incomingUpdates.mapLink || '').trim()
+              if (link) {
+                patch.mapLink = link
+                appliedClientChanges.push(`🗺️ Map Link updated`)
               }
             }
             if (incomingUpdates.contactPerson !== undefined) {
@@ -3214,6 +4667,14 @@ export default function AiAssistantDrawer({
               patch.notes = String(incomingUpdates.notes || '').trim()
               appliedClientChanges.push(`📝 Notes: **${patch.notes}**`)
             }
+            if (incomingUpdates.isRegular !== undefined) {
+              patch.isRegular = Boolean(incomingUpdates.isRegular)
+              appliedClientChanges.push(patch.isRegular ? `⭐ Regular Client: **Yes**` : `Regular Client: **Removed**`)
+            }
+            if (incomingUpdates.isDefaulter !== undefined) {
+              patch.isDefaulter = Boolean(incomingUpdates.isDefaulter)
+              appliedClientChanges.push(patch.isDefaulter ? `⚠️ Defaulter Status: **Flagged**` : `✅ Defaulter Status: **Cleared**`)
+            }
 
             if (appliedClientChanges.length > 0) {
               await updateClient(targetClient.id, patch)
@@ -3225,13 +4686,15 @@ export default function AiAssistantDrawer({
                   : appliedClientChanges.length === 1 && patch.active === true
                   ? `👤 Client **${clientTitle}** has been marked as **Active** ✓`
                   : appliedClientChanges.length === 1 && patch.mobile
-                  ? `📱 Updated mobile for **${clientTitle}** to **${cleanMobile}** ✓`
+                  ? `📱 Updated mobile for **${clientTitle}** to **${patch.mobile}** ✓`
                   : appliedClientChanges.length === 1 && patch.address
                   ? `📍 Updated address for **${clientTitle}** to **${patch.address}** ✓`
                   : appliedClientChanges.length === 1 && patch.contactPerson
                   ? `👤 Updated contact person for **${clientTitle}** to **${patch.contactPerson}** ✓`
                   : appliedClientChanges.length === 1 && patch.rate
                   ? `💰 Updated rate for **${clientTitle}** to **₹${patch.rate}/box** ✓`
+                  : appliedClientChanges.length === 1 && patch.name
+                  ? `🏢 Renamed client **${clientTitle}** to **${patch.name}** ✓`
                   : `👤 **Updated Client Profile for ${clientTitle}**:\n${appliedClientChanges.map((c) => `• ${c}`).join('\n')} ✓`
 
               setMessages((prev) => [
@@ -3242,7 +4705,7 @@ export default function AiAssistantDrawer({
                   text: singleText,
                   type: 'edit_client',
                   data: { clientId: targetClient.id, ...patch },
-                  chips: [{ label: 'View Clients', action: 'view_client' }],
+                  chips: [{ label: 'View Clients', action: 'view_clients' }],
                   timestamp: new Date(),
                 },
               ])
@@ -3252,7 +4715,7 @@ export default function AiAssistantDrawer({
                 {
                   id: 'asst-' + Date.now(),
                   sender: 'assistant',
-                  text: `Client **${clientTitle}** found. What detail would you like to edit? (e.g. phone, address, rate, or mark inactive)`,
+                  text: `Client **${clientTitle}** found. What detail would you like to edit? (e.g. phone, address, rate, regular/defaulter flag, or mark inactive)`,
                   type: 'edit_client',
                   chips: [
                     { label: 'Mark Inactive', value: `mark ${clientTitle} inactive` },
@@ -3274,14 +4737,14 @@ export default function AiAssistantDrawer({
               sender: 'assistant',
               text: `Could not find client **${clientName || 'specified'}**. Please check the client name or tap below:`,
               type: 'edit_client',
-              chips: [{ label: '👥 View Clients', action: 'view_client' }],
+              chips: [{ label: '👥 View Clients', action: 'view_clients' }],
               timestamp: new Date(),
             },
           ])
         }
       } else if (resData.type === 'cancel_payment') {
         const { clientName, amount, paymentId } = resData.data || {}
-        let targetClient = clientName ? findBestExistingClientMatch(clientName, clients) : null
+        let targetClient = clientName ? findMatchingClient(clientName, clients)?.client || null : null
         const targetAmount = Number(amount) || 0
 
         // Contextual lookback if targetClient is missing
@@ -3290,7 +4753,7 @@ export default function AiAssistantDrawer({
             const m = messages[i]
             const nameCandidate = m.data?.clientName || m.data?.payerName || m.data?.client?.name
             if (nameCandidate) {
-              targetClient = findBestExistingClientMatch(nameCandidate, clients)
+              targetClient = findMatchingClient(nameCandidate, clients)?.client || null
               if (targetClient) break
             }
           }
@@ -3384,8 +4847,18 @@ export default function AiAssistantDrawer({
           toast.error('Failed to cancel payment')
         }
       } else if (resData.type === 'edit_payment') {
-        const { clientName, oldAmount, newAmount, amount, paymentMode, paymentId, changes } = resData.data || {}
-        let targetClient = clientName ? findBestExistingClientMatch(clientName, clients) : null
+        const {
+          clientName,
+          oldAmount,
+          newAmount,
+          amount,
+          paymentMode,
+          accountId,
+          receivedBy,
+          paymentId,
+          changes,
+        } = resData.data || {}
+        let targetClient = clientName ? findMatchingClient(clientName, clients)?.client || null : null
         let targetNew = Number(newAmount) || Number(amount) || 0
         const targetOld = Number(oldAmount) || 0
 
@@ -3395,13 +4868,19 @@ export default function AiAssistantDrawer({
           if (numMatch) targetNew = parseFloat(numMatch[1])
         }
 
+        const requestedAccountId = resolvePaymentCustodyAccount(
+          accountId || receivedBy,
+          `${changes || ''} ${query || ''}`,
+          paymentMode || '',
+        )
+
         // Contextual lookback if targetClient is missing
         if (!targetClient && Array.isArray(messages)) {
           for (let i = messages.length - 1; i >= 0; i--) {
             const m = messages[i]
             const nameCandidate = m.data?.clientName || m.data?.payerName || m.data?.client?.name
             if (nameCandidate) {
-              targetClient = findBestExistingClientMatch(nameCandidate, clients)
+              targetClient = findMatchingClient(nameCandidate, clients)?.client || null
               if (targetClient) break
             }
           }
@@ -3419,13 +4898,19 @@ export default function AiAssistantDrawer({
           }
         }
 
-        if (unconfirmedDraft && targetNew > 0) {
+        const resolvedDraftAmount = targetNew > 0 ? targetNew : Number(unconfirmedDraft?.data?.amount) || 0
+        if (unconfirmedDraft && resolvedDraftAmount > 0) {
           const finalClientName = targetClient?.displayName || targetClient?.name || unconfirmedDraft.data.clientName || 'Customer'
           const finalClientId = targetClient?.id || unconfirmedDraft.data.clientId || ''
           const finalMethod = (paymentMode && ['cash', 'online', 'cheque'].includes(paymentMode))
             ? paymentMode
-            : unconfirmedDraft.data.method || 'online'
-          const finalAccountId = finalMethod === 'cash' ? 'counter' : 'bank'
+            : requestedAccountId && requestedAccountId !== 'bank'
+              ? 'cash'
+              : unconfirmedDraft.data.method || 'online'
+          const finalAccountId =
+            requestedAccountId ||
+            (paymentMode === 'online' ? 'bank' : paymentMode === 'cash' ? 'counter' : unconfirmedDraft.data.accountId) ||
+            (finalMethod === 'cash' ? 'counter' : 'bank')
 
           // Render updated draft card
           setMessages((prev) => [
@@ -3433,12 +4918,12 @@ export default function AiAssistantDrawer({
             {
               id: 'asst-' + Date.now(),
               sender: 'assistant',
-              text: `💰 **Payment Receipt Detected: ₹${targetNew.toLocaleString('en-IN')}**\nReview transaction and tap **Confirm & Record Payment**:`,
+              text: `💰 **Payment Receipt Detected: ₹${resolvedDraftAmount.toLocaleString('en-IN')}** (${formatAccountDisplayLabel(finalAccountId)})\nReview transaction and tap **Confirm & Record Payment**:`,
               type: 'receive_payment',
               paymentId: 'pay-' + Date.now(),
               data: {
                 ...unconfirmedDraft.data,
-                amount: targetNew,
+                amount: resolvedDraftAmount,
                 clientName: finalClientName,
                 clientId: finalClientId,
                 method: finalMethod,
@@ -3451,7 +4936,7 @@ export default function AiAssistantDrawer({
               timestamp: new Date(),
             },
           ])
-          toast.success(`Payment draft updated to ₹${targetNew}!`)
+          toast.success(`Payment draft updated (₹${resolvedDraftAmount.toLocaleString('en-IN')} • ${formatAccountDisplayLabel(finalAccountId)})!`)
           return
         }
 
@@ -3469,8 +4954,9 @@ export default function AiAssistantDrawer({
             )
             const snap = await getDocs(q)
             if (!snap.empty) {
-              if (targetOld > 0) {
-                const matchDoc = snap.docs.find((d) => Number(d.data().amount) === targetOld)
+              const matchAmt = targetOld > 0 ? targetOld : targetNew
+              if (matchAmt > 0) {
+                const matchDoc = snap.docs.find((d) => Number(d.data().amount) === matchAmt)
                 if (matchDoc) foundPayment = { id: matchDoc.id, ...matchDoc.data() }
               }
               if (!foundPayment) {
@@ -3479,28 +4965,78 @@ export default function AiAssistantDrawer({
             }
           }
 
-          if (foundPayment && targetNew > 0) {
-            await deletePayment(foundPayment.id)
+          const finalRecordedAmount = targetNew > 0 ? targetNew : Number(foundPayment?.amount) || 0
+          if (foundPayment && finalRecordedAmount > 0 && (targetNew > 0 || requestedAccountId || paymentMode)) {
             const clientTitle = targetClient?.displayName || targetClient?.name || clientName || 'Customer'
-            await addPayment({
-              clientId: targetClient?.id || foundPayment.clientId,
-              clientName: clientTitle,
-              amount: targetNew,
-              method: paymentMode || foundPayment.method || 'online',
-              accountId: (paymentMode === 'cash' || foundPayment.method === 'cash') ? 'counter' : 'bank',
-              date: new Date().toISOString().slice(0, 10),
-              notes: `Edited from ₹${foundPayment.amount || targetOld} to ₹${targetNew}`,
-            })
+            const prevMethod = foundPayment.method || 'online'
+            const nextMethod = (paymentMode && ['cash', 'online', 'cheque'].includes(paymentMode))
+              ? paymentMode
+              : requestedAccountId && requestedAccountId !== 'bank'
+                ? 'cash'
+                : prevMethod
+            const prevAccountId =
+              foundPayment.accountId || (prevMethod === 'cash' ? 'counter' : 'bank')
+            const nextAccountId =
+              requestedAccountId ||
+              (paymentMode === 'online' ? 'bank' : paymentMode === 'cash' ? 'counter' : prevAccountId)
 
-            toast.success(`Payment updated to ₹${targetNew}!`)
+            const editNote = requestedAccountId && requestedAccountId !== prevAccountId
+              ? `Custody updated to ${formatAccountDisplayLabel(nextAccountId)}`
+              : `Edited from ₹${foundPayment.amount || targetOld} to ₹${finalRecordedAmount}`
+
+            if (typeof updatePaymentAccountEntry === 'function') {
+              await updatePaymentAccountEntry(foundPayment.id, {
+                amount: finalRecordedAmount,
+                accountId: nextAccountId,
+                note: editNote,
+              })
+              if (nextMethod !== prevMethod) {
+                await updateDoc(doc(db, 'payments', foundPayment.id), {
+                  method: nextMethod,
+                  updatedAt: serverTimestamp(),
+                })
+              }
+            } else {
+              await deletePayment(foundPayment.id)
+              await addPayment({
+                clientId: targetClient?.id || foundPayment.clientId,
+                clientName: clientTitle,
+                amount: finalRecordedAmount,
+                method: nextMethod,
+                accountId: nextAccountId,
+                date: getIstTodayStr(),
+                notes: editNote,
+              })
+            }
+
+            const prevAmtNum = Number(foundPayment.amount || targetOld || finalRecordedAmount)
+            const changeLines = [`• Customer: **${clientTitle}**`]
+            if (prevAmtNum !== finalRecordedAmount) {
+              changeLines.push(`• Previous Amount: **₹${prevAmtNum.toLocaleString('en-IN')}**`)
+              changeLines.push(`• New Amount: **₹${finalRecordedAmount.toLocaleString('en-IN')}**`)
+            } else {
+              changeLines.push(`• Amount: **₹${finalRecordedAmount.toLocaleString('en-IN')}**`)
+            }
+            if (prevAccountId !== nextAccountId || requestedAccountId) {
+              changeLines.push(
+                `• Custody / Account: **${formatAccountDisplayLabel(prevAccountId)}** ➔ **${formatAccountDisplayLabel(nextAccountId)}**`,
+              )
+            }
+            changeLines.push('• Ledger & customer balance updated ✓')
+
+            toast.success(`Payment updated (${formatAccountDisplayLabel(nextAccountId)})!`)
             setMessages((prev) => [
               ...prev,
               {
                 id: 'asst-' + Date.now(),
                 sender: 'assistant',
-                text: `✏️ **Payment Updated**:\n• Customer: **${clientTitle}**\n• Previous Amount: **₹${Number(foundPayment.amount || targetOld).toLocaleString('en-IN')}**\n• New Amount: **₹${Number(targetNew).toLocaleString('en-IN')}**\n• Ledger & customer balance updated ✓`,
+                text: `✏️ **Payment Updated**:\n${changeLines.join('\n')}`,
                 type: 'edit_payment',
-                data: { clientId: targetClient?.id, newAmount: targetNew },
+                data: {
+                  clientId: targetClient?.id,
+                  newAmount: finalRecordedAmount,
+                  accountId: nextAccountId,
+                },
                 chips: [{ label: 'View Ledger', action: 'view_ledger' }],
                 timestamp: new Date(),
               },
@@ -3550,10 +5086,52 @@ export default function AiAssistantDrawer({
           toast.error('Failed to edit payment')
         }
       } else if (resData.type === 'record_expense') {
-        const { amount, category, note, accountId, date, paymentMode } = resData.data || {}
+        const {
+          amount,
+          category,
+          note,
+          accountId,
+          date,
+          paymentMode,
+          isRecurring,
+          frequency,
+          nextOccurrenceDate,
+          startKm,
+          endKm,
+        } = resData.data || {}
         const numAmount = Number(amount) || 0
         if (numAmount > 0) {
           try {
+            const effAcc = accountId || (paymentMode === 'online' ? 'bank' : 'counter')
+            const acctMeta = getAccountMeta(effAcc)
+            const acctLabel = acctMeta?.shortLabel || acctMeta?.name || (effAcc === 'counter' ? 'Counter Cash' : effAcc === 'bank' ? 'Bank Account' : effAcc)
+            if (isRecurring) {
+              const recPayload = {
+                amount: numAmount,
+                category: category || 'Miscellaneous',
+                note: note ? String(note).trim() : '',
+                frequency: frequency || 'monthly',
+                nextOccurrenceDate: nextOccurrenceDate || date || getIstTodayStr(),
+                accountId: effAcc,
+                status: 'active',
+                createdAt: serverTimestamp(),
+              }
+              const recRef = await addDoc(collection(db, 'recurringExpenses'), recPayload)
+              toast.success(`Recurring expense template of ₹${numAmount} saved!`)
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `🔁 **Recurring Expense Added: ₹${numAmount.toLocaleString('en-IN')} (${recPayload.frequency})**\n• Category: **${recPayload.category}**\n• Account: **${acctLabel}**\n• Next Due: **${recPayload.nextOccurrenceDate}**${recPayload.note ? `\n• Note: *${recPayload.note}*` : ''}`,
+                  type: 'record_expense',
+                  data: { id: recRef?.id || 'rec-' + Date.now(), ...recPayload },
+                  chips: [{ label: 'View Expenses', action: 'view_expenses' }],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
             let expDate = new Date()
             if (date && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
               const [y, m, d] = date.trim().split('-').map(Number)
@@ -3562,13 +5140,21 @@ export default function AiAssistantDrawer({
                 expDate = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds())
               }
             }
-            const effAcc = accountId || (paymentMode === 'online' ? 'bank' : 'counter')
+            const parsedStartKm = startKm !== undefined ? Number(startKm) : undefined
+            const parsedEndKm = endKm !== undefined ? Number(endKm) : undefined
+            const totalKm =
+              Number.isFinite(parsedStartKm) && Number.isFinite(parsedEndKm) && parsedEndKm >= parsedStartKm
+                ? parsedEndKm - parsedStartKm
+                : undefined
             const expPayload = {
               amount: numAmount,
               category: category || 'Miscellaneous',
               note: note ? String(note).trim() : '',
               accountId: effAcc,
               date: expDate,
+              ...(Number.isFinite(parsedStartKm) ? { startKm: parsedStartKm } : {}),
+              ...(Number.isFinite(parsedEndKm) ? { endKm: parsedEndKm } : {}),
+              ...(Number.isFinite(totalKm) ? { totalKm } : {}),
             }
             const savedExp = await addExpense(expPayload)
             const expId = savedExp?.id || 'exp-' + Date.now()
@@ -3578,14 +5164,12 @@ export default function AiAssistantDrawer({
               latest: { id: expId, ...expPayload },
             }))
             toast.success(`Expense of ₹${numAmount} recorded successfully!`)
-            const acctMeta = getAccountMeta(effAcc)
-            const acctLabel = acctMeta?.shortLabel || acctMeta?.name || (effAcc === 'counter' ? 'Counter Cash' : effAcc === 'bank' ? 'Bank Account' : effAcc)
             setMessages((prev) => [
               ...prev,
               {
                 id: 'asst-' + Date.now(),
                 sender: 'assistant',
-                text: `💸 **Expense Recorded: ₹${numAmount.toLocaleString('en-IN')}**\n• Category: **${expPayload.category}**\n• Details: **${expPayload.note || 'Operational expense'}**\n• Paid from: **${acctLabel}**\nAccount balance updated ✓`,
+                text: `💸 **Expense Recorded: ₹${numAmount.toLocaleString('en-IN')}**\n• Category: **${expPayload.category}**\n• Details: **${expPayload.note || 'Operational expense'}**\n• Paid from: **${acctLabel}**${Number.isFinite(totalKm) ? `\n• Distance: **${totalKm} km** (${parsedStartKm} → ${parsedEndKm})` : ''}\nAccount balance updated ✓`,
                 type: 'record_expense',
                 expenseId: expId,
                 data: { id: expId, ...expPayload },
@@ -3612,13 +5196,53 @@ export default function AiAssistantDrawer({
           ])
         }
       } else if (resData.type === 'edit_expense') {
-        const { amount, newAmount, oldAmount, category, accountId, note, date, expenseId, changes } = resData.data || {}
+        const { amount, newAmount, oldAmount, category, accountId, note, date, expenseId, isRecurring, changes } = resData.data || {}
         let targetNew = Number(newAmount) || Number(amount) || 0
         const targetOld = Number(oldAmount) || 0
 
         if (targetNew <= 0 && changes) {
           const numMatch = String(changes).match(/(?:to|as|amount|rs|₹)?\s*(\d+(?:\.\d+)?)/i)
           if (numMatch) targetNew = parseFloat(numMatch[1])
+        }
+
+        if (isRecurring) {
+          try {
+            const recSnap = await getDocs(firestoreQuery(collection(db, 'recurringExpenses'), limit(30)))
+            const matchedRec = recSnap.docs.find((d) => {
+              const rd = d.data() || {}
+              if (expenseId && d.id === expenseId) return true
+              const catMatch = category && String(rd.category || '').toLowerCase().includes(category.toLowerCase())
+              const amtMatch = targetOld > 0 && Number(rd.amount) === targetOld
+              return catMatch || amtMatch
+            })
+            if (matchedRec) {
+              const rd = matchedRec.data() || {}
+              const recPatch = {
+                ...(targetNew > 0 ? { amount: targetNew } : {}),
+                ...(category ? { category } : {}),
+                ...(accountId ? { accountId } : {}),
+                ...(note ? { note } : {}),
+                ...(date ? { nextOccurrenceDate: date } : {}),
+              }
+              await updateDoc(doc(db, 'recurringExpenses', matchedRec.id), recPatch)
+              toast.success('Recurring expense template updated!')
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `✏️ **Recurring Expense Updated**:\n• Category: **${recPatch.category || rd.category || 'Recurring'}**\n• Amount: **₹${Number(recPatch.amount || rd.amount || 0).toLocaleString('en-IN')}** ✓`,
+                  type: 'record_expense',
+                  chips: [{ label: 'View Expenses', action: 'view_expenses' }],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
+          } catch (recErr) {
+            toast.error('Failed to update recurring expense: ' + recErr.message)
+            return
+          }
         }
 
         let targetExpenseRecord = null
@@ -3662,37 +5286,47 @@ export default function AiAssistantDrawer({
             }
           }
 
-          if (foundExpense && targetNew > 0) {
-            const effCat = category || foundExpense.category || 'Miscellaneous'
-            const effAcc = accountId || foundExpense.accountId || 'counter'
-            const effNote = note || foundExpense.note || effCat
-            await updateAccountExpense(foundExpense.id, {
-              amount: targetNew,
-              category: effCat,
-              accountId: effAcc,
-              note: effNote,
-              date: foundExpense.date || new Date(),
-            })
+          if (foundExpense && (targetNew > 0 || category || accountId || note || date)) {
+            const resolvedAmount = targetNew > 0 ? targetNew : Number(foundExpense.amount || targetOld || 0)
+            if (resolvedAmount > 0) {
+              const effCat = category || foundExpense.category || 'Miscellaneous'
+              const effAcc = accountId || foundExpense.accountId || 'counter'
+              const effNote = note || foundExpense.note || effCat
+              let effDate = foundExpense.date || new Date()
+              if (date && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+                const [y, m, d] = date.trim().split('-').map(Number)
+                effDate = new Date(y, m - 1, d, 12, 0, 0)
+              }
+              await updateAccountExpense(foundExpense.id, {
+                amount: resolvedAmount,
+                category: effCat,
+                accountId: effAcc,
+                note: effNote,
+                date: effDate,
+              })
 
-            const acctMeta = getAccountMeta(effAcc)
-            const acctLabel = acctMeta?.shortLabel || acctMeta?.name || effAcc
-            toast.success(`Expense updated to ₹${targetNew}!`)
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: 'asst-' + Date.now(),
-                sender: 'assistant',
-                text: `✏️ **Expense Updated**:\n• Category: **${effCat}**\n• Previous Amount: **₹${Number(foundExpense.amount || targetOld).toLocaleString('en-IN')}**\n• New Amount: **₹${Number(targetNew).toLocaleString('en-IN')}**\n• Account: **${acctLabel}**\n• Account balance automatically adjusted ✓`,
-                type: 'edit_expense',
-                data: { expenseId: foundExpense.id, newAmount: targetNew },
-                chips: [
-                  { label: 'View Accounts', action: 'view_accounts' },
-                  { label: "Today's Expenses", action: 'query_expenses_today' },
-                ],
-                timestamp: new Date(),
-              },
-            ])
-            return
+              const acctMeta = getAccountMeta(effAcc)
+              const acctLabel = acctMeta?.shortLabel || acctMeta?.name || effAcc
+              const prevAmt = Number(foundExpense.amount || targetOld || resolvedAmount)
+              const amtChanged = prevAmt !== resolvedAmount
+              toast.success(amtChanged ? `Expense updated to ₹${resolvedAmount}!` : `Expense updated (${effCat} • ${acctLabel})!`)
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `✏️ **Expense Updated**:\n• Category: **${effCat}**\n${amtChanged ? `• Previous Amount: **₹${prevAmt.toLocaleString('en-IN')}**\n• New Amount: **₹${resolvedAmount.toLocaleString('en-IN')}**` : `• Amount: **₹${resolvedAmount.toLocaleString('en-IN')}**`}\n• Done By / Account: **${acctLabel}**${note ? `\n• Note: *${effNote}*` : ''}\n• Account balance synchronized ✓`,
+                  type: 'edit_expense',
+                  data: { expenseId: foundExpense.id, newAmount: resolvedAmount, category: effCat, accountId: effAcc },
+                  chips: [
+                    { label: 'View Accounts', action: 'view_accounts' },
+                    { label: "Today's Expenses", action: 'query_expenses_today' },
+                  ],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
           }
 
           if (targetNew > 0) {
@@ -3746,8 +5380,41 @@ export default function AiAssistantDrawer({
           toast.error('Failed to edit expense: ' + err.message)
         }
       } else if (resData.type === 'cancel_expense') {
-        const { amount, category, accountId, expenseId, reason } = resData.data || {}
+        const { amount, category, accountId, expenseId, isRecurring, reason } = resData.data || {}
         const targetAmount = Number(amount) || 0
+
+        if (isRecurring) {
+          try {
+            const recSnap = await getDocs(firestoreQuery(collection(db, 'recurringExpenses'), limit(30)))
+            const matchedRec = recSnap.docs.find((d) => {
+              const rd = d.data() || {}
+              if (expenseId && d.id === expenseId) return true
+              const catMatch = category && String(rd.category || '').toLowerCase().includes(category.toLowerCase())
+              const amtMatch = targetAmount > 0 && Number(rd.amount) === targetAmount
+              return catMatch || amtMatch
+            })
+            if (matchedRec) {
+              const rd = matchedRec.data() || {}
+              await deleteDoc(doc(db, 'recurringExpenses', matchedRec.id))
+              toast.success(`Recurring expense template deleted!`)
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `🗑️ **Recurring Expense Deleted**:\n• Category: **${rd.category || 'Recurring Expense'}**\n• Amount: **₹${Number(rd.amount || 0).toLocaleString('en-IN')}**`,
+                  type: 'cancel_expense',
+                  chips: [{ label: 'View Expenses', action: 'view_expenses' }],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
+          } catch (recErr) {
+            toast.error('Failed to delete recurring expense: ' + recErr.message)
+            return
+          }
+        }
 
         let targetExpenseRecord = null
         if (expenseId) {
@@ -3827,52 +5494,138 @@ export default function AiAssistantDrawer({
           toast.error('Failed to cancel expense: ' + err.message)
         }
       } else if (resData.type === 'query_expenses') {
-        const { dateFilter, targetDate, category, accountId } = resData.data || {}
+        const { dateFilter, targetDate, startDate, endDate, category, accountId, viewCategories } = resData.data || {}
         try {
+          if (viewCategories) {
+            let categories = []
+            try {
+              const cfgSnap = await getDocs(firestoreQuery(collection(db, 'config')))
+              const catDoc = cfgSnap.docs.find((d) => d.id === 'expenseCategories')
+              if (catDoc && Array.isArray(catDoc.data()?.categories)) {
+                categories = catDoc.data().categories
+              }
+            } catch {
+              // fallback to defaults
+            }
+            if (categories.length === 0) {
+              categories = ['Salary', 'Rent', 'Electricity', 'Fuel / Transport', 'Maintenance', 'Raw Material', 'Packaging', 'Miscellaneous']
+            }
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `🏷️ **Expense Categories (${categories.length})**:\n${categories.map((c, i) => `${i + 1}. **${c}**`).join('\n')}`,
+                type: 'records_view',
+                data: {
+                  title: 'Expense Categories',
+                  subtitle: `${categories.length} configured categories`,
+                  metrics: [{ label: 'Total Categories', value: String(categories.length), tone: 'info' }],
+                  rows: categories.map((c, idx) => ({ badge: `#${idx + 1}`, title: String(c), tone: 'info' })),
+                },
+                chips: [{ label: "Today's Expenses", action: 'query_expenses_today' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
           const q = firestoreQuery(
             collection(db, 'expenses'),
             orderBy('date', 'desc'),
-            limit(100)
+            limit(500)
           )
           const snap = await getDocs(q)
           const allExpenses = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
 
+          const formatLocalYmd = (d) =>
+            `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
           const now = new Date()
-          const todayStr = now.toISOString().slice(0, 10)
+          const todayStr = formatLocalYmd(now)
           const yesterdayObj = new Date(now)
           yesterdayObj.setDate(yesterdayObj.getDate() - 1)
-          const yesterdayStr = yesterdayObj.toISOString().slice(0, 10)
+          const yesterdayStr = formatLocalYmd(yesterdayObj)
+          const weekAgoObj = new Date(now)
+          weekAgoObj.setDate(weekAgoObj.getDate() - 6)
+          const weekStartStr = formatLocalYmd(weekAgoObj)
+          const lastMonthObj = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+          const lastMonthPrefix = `${lastMonthObj.getFullYear()}-${String(lastMonthObj.getMonth() + 1).padStart(2, '0')}`
 
           const toDateStr = (dateVal) => {
             if (!dateVal) return ''
-            if (dateVal.toDate) return dateVal.toDate().toISOString().slice(0, 10)
-            if (dateVal.seconds) return new Date(dateVal.seconds * 1000).toISOString().slice(0, 10)
-            return String(dateVal).slice(0, 10)
+            if (typeof dateVal === 'string') {
+              const trimmed = dateVal.trim()
+              if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.slice(0, 10)
+              const parsed = new Date(trimmed)
+              return Number.isNaN(parsed.getTime()) ? trimmed.slice(0, 10) : formatLocalYmd(parsed)
+            }
+            const d = dateVal.toDate
+              ? dateVal.toDate()
+              : dateVal.seconds
+                ? new Date(dateVal.seconds * 1000)
+                : new Date(dateVal)
+            return Number.isNaN(d.getTime()) ? '' : formatLocalYmd(d)
           }
 
           let filtered = allExpenses
           let filterLabel = 'Recent'
+          const normFilter = String(dateFilter || '').toLowerCase().trim()
 
-          if (dateFilter === 'today' || targetDate === todayStr) {
+          if (normFilter === 'today') {
             filtered = allExpenses.filter((e) => toDateStr(e.date) === todayStr)
             filterLabel = 'Today'
-          } else if (dateFilter === 'yesterday' || targetDate === yesterdayStr) {
+          } else if (normFilter === 'yesterday') {
             filtered = allExpenses.filter((e) => toDateStr(e.date) === yesterdayStr)
             filterLabel = 'Yesterday'
-          } else if (dateFilter === 'this_month') {
+          } else if (normFilter === 'this_week' || normFilter === 'week') {
+            filtered = allExpenses.filter((e) => {
+              const ds = toDateStr(e.date)
+              return ds >= weekStartStr && ds <= todayStr
+            })
+            filterLabel = 'This Week'
+          } else if (normFilter === 'this_month' || normFilter === 'month') {
             const monthPrefix = todayStr.slice(0, 7)
             filtered = allExpenses.filter((e) => toDateStr(e.date).startsWith(monthPrefix))
             filterLabel = 'This Month'
+          } else if (normFilter === 'last_month') {
+            filtered = allExpenses.filter((e) => toDateStr(e.date).startsWith(lastMonthPrefix))
+            filterLabel = 'Last Month'
+          } else if (normFilter === 'all') {
+            filtered = allExpenses
+            filterLabel = 'All Time'
+          } else if (startDate) {
+            const effEnd = endDate || todayStr
+            filtered = allExpenses.filter((e) => {
+              const ds = toDateStr(e.date)
+              return ds >= startDate && ds <= effEnd
+            })
+            filterLabel = `${startDate} to ${effEnd}`
           } else if (targetDate) {
             filtered = allExpenses.filter((e) => toDateStr(e.date) === targetDate)
             filterLabel = targetDate
+          } else {
+            filtered = allExpenses.filter((e) => toDateStr(e.date) === todayStr)
+            filterLabel = 'Today'
           }
 
           if (category) {
-            filtered = filtered.filter((e) => (e.category || '').toLowerCase().includes(category.toLowerCase()))
+            const catLower = String(category).toLowerCase().trim()
+            filtered = filtered.filter((e) => {
+              const expCat = (e.category || '').toLowerCase()
+              return expCat.includes(catLower) || (expCat && catLower.includes(expCat))
+            })
           }
-          if (accountId) {
-            filtered = filtered.filter((e) => e.accountId === accountId)
+
+          const acctLower = accountId ? String(accountId).toLowerCase().trim() : ''
+          const acctMeta = acctLower ? getAccountMeta(acctLower) : null
+          const acctLabel = acctMeta?.name || acctMeta?.shortLabel || accountId || ''
+          if (acctLower) {
+            const acctNameLower = String(acctLabel).toLowerCase().trim()
+            filtered = filtered.filter((e) => {
+              const expAcct = String(e.accountId || '').toLowerCase().trim()
+              const expNote = `${e.note || ''} ${e.narration || ''}`.toLowerCase()
+              return expAcct === acctLower || (acctNameLower && expNote.includes(acctNameLower))
+            })
           }
 
           const totalAmount = filtered.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
@@ -3887,9 +5640,10 @@ export default function AiAssistantDrawer({
             .map(([cat, amt]) => `• **${cat}**: ₹${amt.toLocaleString('en-IN')}`)
             .join('\n')
 
+          const scopeSuffix = `${acctLabel ? ` for ${acctLabel}` : ''}${category ? ` (${category})` : ''}`
           const summaryText = filtered.length > 0
-            ? `📊 **Expense Summary (${filterLabel})**:\n• **Total Spent**: **₹${totalAmount.toLocaleString('en-IN')}** across ${filtered.length} entries\n\n**Category Breakdown**:\n${categoryLines}`
-            : `📊 No expenses recorded for **${filterLabel}**${category ? ` in category ${category}` : ''}.`
+            ? `📊 **Expense Summary (${filterLabel}${scopeSuffix})**:\n• **Total Spent**: **₹${totalAmount.toLocaleString('en-IN')}** across ${filtered.length} ${filtered.length === 1 ? 'entry' : 'entries'}\n\n**Category Breakdown**:\n${categoryLines}`
+            : `📊 No expenses recorded for **${filterLabel}**${acctLabel ? ` for **${acctLabel}**` : ''}${category ? ` in category ${category}` : ''}.`
 
           setMessages((prev) => [
             ...prev,
@@ -3916,11 +5670,49 @@ export default function AiAssistantDrawer({
           toast.error('Failed to query expenses')
         }
       } else if (resData.type === 'record_transfer') {
-        const { fromAccountId, toAccountId, amount, notes, date } = resData.data || {}
+        const { action, accountId, targetBalance, fromAccountId, toAccountId, amount, notes, date } = resData.data || {}
+        if (action === 'adjust_balance' && typeof updateAccountBalanceDirect === 'function') {
+          const effAcc = accountId || toAccountId || fromAccountId || 'counter'
+          const newBal = Number(targetBalance !== undefined ? targetBalance : amount)
+          if (!Number.isFinite(newBal)) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: 'Please specify the target account balance amount (e.g. *"Adjust Counter Cash balance to 15000"*).',
+                type: 'cash_handover',
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+          try {
+            await updateAccountBalanceDirect(effAcc, newBal)
+            const accMeta = getAccountMeta(effAcc)
+            const accLabel = accMeta?.shortLabel || accMeta?.name || effAcc
+            toast.success(`${accLabel} balance updated to ₹${newBal.toLocaleString('en-IN')}!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `⚖️ **Account Balance Adjusted**\n• Account: **${accLabel}**\n• New Balance: **₹${newBal.toLocaleString('en-IN')}** ✓`,
+                type: 'cash_handover',
+                chips: [{ label: 'View Accounts', action: 'view_accounts' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          } catch (err) {
+            toast.error('Failed to adjust account balance: ' + err.message)
+            return
+          }
+        }
         const numAmount = Number(amount) || 0
         if (numAmount > 0) {
           try {
-            const fromAcc = fromAccountId || 'nilesh'
+            const fromAcc = fromAccountId || (getAvailableStaffDirectory()[0]?.id || 'counter')
             const toAcc = toAccountId || 'counter'
             let transferDate = new Date()
             if (date && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
@@ -4005,6 +5797,53 @@ export default function AiAssistantDrawer({
             },
           ])
         }
+      } else if (resData.type === 'cancel_stock_entry') {
+        const { entryId, sku, qty, reason } = resData.data || {}
+        const targetQty = Number(qty) || 0
+        const targetSkuLower = String(sku || '').toLowerCase().trim()
+        const entriesList = Array.isArray(stockEntries) ? [...stockEntries] : []
+        let targetEntry = entryId ? entriesList.find((e) => e.id === entryId) : null
+        if (!targetEntry) {
+          targetEntry = entriesList.find((e) => {
+            const eQty = Math.abs(Number(e.qty || e.boxes || e.quantity) || 0)
+            const eSku = String(e.sku || e.product || 'Anjani 200ml').toLowerCase()
+            const skuMatch = !targetSkuLower || eSku.includes(targetSkuLower) || targetSkuLower.includes(eSku)
+            const qtyMatch = !targetQty || eQty === targetQty
+            return skuMatch && qtyMatch
+          })
+        }
+        if (targetEntry && typeof deleteStockEntry === 'function') {
+          try {
+            await deleteStockEntry(targetEntry.id)
+            const removedQty = Math.abs(Number(targetEntry.qty || targetEntry.boxes || targetEntry.quantity) || targetQty)
+            const removedSku = targetEntry.sku || targetEntry.product || sku || 'Stock'
+            toast.success(`Stock entry deleted (${removedQty} ${removedSku})!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `🗑️ **Stock Entry Reversed**:\n• Product: **${removedSku}**\n• Quantity Removed: **${removedQty} boxes**\n• Reason: *${reason || 'User requested undo'}*\nLive warehouse stock restored ✓`,
+                type: 'stock_inward',
+                chips: [{ label: 'Check Stock', action: 'query_stock' }],
+                timestamp: new Date(),
+              },
+            ])
+          } catch (err) {
+            toast.error('Failed to delete stock entry: ' + err.message)
+          }
+        } else {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: 'Could not find a matching recent stock entry to undo. Please verify in the Stock ledger.',
+              chips: [{ label: 'Check Stock', action: 'query_stock' }],
+              timestamp: new Date(),
+            },
+          ])
+        }
       } else if (resData.type === 'query_leads') {
         const { area } = resData.data || {}
         let leadList = leads || []
@@ -4035,8 +5874,15 @@ export default function AiAssistantDrawer({
         try {
           const fns = getFunctions(app, 'asia-south1')
           const triggerFn = httpsCallable(fns, 'triggerBaileyLeadDiscovery')
+          const corridorFocus = resData.data?.corridor || 'Vadodara'
+          const categoryFocus = Array.isArray(resData.data?.categories)
+            ? resData.data.categories.filter(Boolean)
+            : []
           toast.loading('Running AI Lead Discovery Radar...', { id: 'lead-scan' })
-          const result = await triggerFn({ corridor: resData.data?.corridor || 'all' })
+          const result = await triggerFn({
+            corridor: corridorFocus,
+            ...(categoryFocus.length > 0 ? { categories: categoryFocus } : {}),
+          })
           toast.dismiss('lead-scan')
           const count = result.data?.addedCount ?? 0
           toast.success(`Discovered ${count} new leads!`)
@@ -4045,7 +5891,11 @@ export default function AiAssistantDrawer({
             {
               id: 'asst-' + Date.now(),
               sender: 'assistant',
-              text: `✨ **AI Lead Discovery Complete!**\n• Newly added prospects: **${count}**\n• Target Product: Bailey Packaged Drinking Water\n• Deduplication applied against existing clients ✓`,
+              text:
+                `✨ **AI Lead Discovery Complete!**\n` +
+                `• Newly added prospects: **${count}**\n` +
+                `• Focus: **${categoryFocus.length > 0 ? categoryFocus.join(', ') : 'Caterers & Banquet Halls'}** (${corridorFocus})\n` +
+                `• Deduplication applied against existing clients ✓`,
               type: 'leads_discovery',
               chips: [{ label: 'View Leads Tab', action: 'view_leads' }],
               timestamp: new Date(),
@@ -4149,6 +5999,72 @@ export default function AiAssistantDrawer({
         } catch (err) {
           toast.error('Failed to cancel transfer: ' + err.message)
         }
+      } else if (resData.type === 'edit_transfer') {
+        const { transferId, amount, oldAmount, fromAccountId, toAccountId, notes, date } = resData.data || {}
+        const newAmt = Number(amount) || 0
+        const oldAmt = Number(oldAmount) || 0
+        try {
+          let targetDoc = transferId ? { id: transferId } : null
+          if (!targetDoc) {
+            const q = firestoreQuery(
+              collection(db, 'account_transfers'),
+              orderBy('date', 'desc'),
+              limit(20)
+            )
+            const snap = await getDocs(q)
+            for (const d of snap.docs) {
+              const row = d.data()
+              const rowAmt = Number(row.amount) || 0
+              const fromOk = !fromAccountId || row.fromAccountId === fromAccountId
+              const toOk = !toAccountId || row.toAccountId === toAccountId
+              if (oldAmt > 0 && Math.abs(rowAmt - oldAmt) < 1 && fromOk && toOk) {
+                targetDoc = { id: d.id, ...row }
+                break
+              }
+              if (oldAmt === 0 && fromOk && toOk) {
+                targetDoc = { id: d.id, ...row }
+                break
+              }
+            }
+          }
+          if (targetDoc && typeof updateAccountTransfer === 'function' && (newAmt > 0 || targetDoc.amount > 0)) {
+            const finalAmt = newAmt > 0 ? newAmt : Number(targetDoc.amount)
+            const finalFrom = fromAccountId || targetDoc.fromAccountId || 'counter'
+            const finalTo = toAccountId || targetDoc.toAccountId || 'bank'
+            await updateAccountTransfer(targetDoc.id, {
+              amount: finalAmt,
+              fromAccountId: finalFrom,
+              toAccountId: finalTo,
+              notes: notes || targetDoc.notes || '',
+              ...(date ? { date } : {}),
+            })
+            toast.success(`Transfer updated to ₹${finalAmt.toLocaleString('en-IN')}!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `✏️ **Cash Transfer Updated**:\n• Amount: **₹${finalAmt.toLocaleString('en-IN')}**\n• From: **${finalFrom}** → To: **${finalTo}**\nAccount balances recalculated ✓`,
+                type: 'cash_handover',
+                chips: [{ label: 'View Accounts', action: 'view_ledger' }],
+                timestamp: new Date(),
+              },
+            ])
+          } else {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: 'Could not find a matching transfer record to update. Please check Accounts.',
+                chips: [{ label: 'View Accounts', action: 'view_ledger' }],
+                timestamp: new Date(),
+              },
+            ])
+          }
+        } catch (err) {
+          toast.error('Failed to update transfer: ' + err.message)
+        }
       } else if (resData.type === 'convert_lead') {
         const { leadName, rate, mobile, address, notes } = resData.data || {}
         try {
@@ -4195,34 +6111,188 @@ export default function AiAssistantDrawer({
         } catch (err) {
           toast.error('Failed to convert lead: ' + err.message)
         }
+      } else if (resData.type === 'update_lead') {
+        const { action, leadName, status, phone, area, notes, customMessage } = resData.data || {}
+        const qName = String(leadName || '').toLowerCase().trim()
+        const matchedLead = (leads || []).find((l) => {
+          const ln = String(l.name || l.businessName || l.title || '').toLowerCase()
+          return qName && (ln.includes(qName) || qName.includes(ln))
+        })
+        if (!matchedLead) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `Could not find a lead matching **"${leadName || 'unknown'}"**.`,
+              chips: [{ label: 'View Leads', action: 'view_leads' }],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        try {
+          if ((action === 'whatsapp' || action === 'sms')) {
+            const leadMobile = getLeadPhone(matchedLead) || (phone ? normalizeIndianPhone(phone) : '')
+            const clean10 = digitsOnly(leadMobile).slice(-10)
+            if (clean10.length < 10) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `⚠️ **No mobile number on lead "${matchedLead.name || leadName}"**. Please share the 10-digit number to send ${action.toUpperCase()}.`,
+                  chips: [{ label: 'View Leads', action: 'view_leads' }],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
+            const msgBody = customMessage?.trim()
+              ? customMessage.trim()
+              : action === 'sms'
+                ? buildInitialSmsMessage()
+                : buildLeadWhatsAppMessage(matchedLead)
+            if (action === 'sms') {
+              await sendBackgroundSms({ phone: clean10, message: msgBody })
+              if (typeof updateLead === 'function') {
+                await updateLead(matchedLead.id, { Tag: 'SMS_SENT', tag: 'SMS_SENT' })
+              }
+              toast.success(`SMS sent to lead ${matchedLead.name || leadName}!`)
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `📩 **Lead SMS Sent**: **${matchedLead.name || leadName}** (\`${clean10}\`)`,
+                  chips: [{ label: 'View Leads', action: 'view_leads' }],
+                  timestamp: new Date(),
+                },
+              ])
+            } else {
+              const waUrl = `https://wa.me/91${clean10}?text=${encodeURIComponent(msgBody)}`
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `💬 **Lead WhatsApp Ready: ${matchedLead.name || leadName}** (\`+91 ${clean10}\`)`,
+                  chips: [
+                    { label: '💬 Open WhatsApp', url: waUrl },
+                    { label: 'View Leads', action: 'view_leads' },
+                  ],
+                  timestamp: new Date(),
+                },
+              ])
+            }
+            return
+          }
+          if (action === 'delete' && typeof deleteLead === 'function') {
+            await deleteLead(matchedLead.id)
+            toast.success(`Lead ${matchedLead.name || leadName} removed!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `🗑️ **Lead Removed**: **${matchedLead.name || leadName}** has been deleted from leads.`,
+                chips: [{ label: 'View Leads', action: 'view_leads' }],
+                timestamp: new Date(),
+              },
+            ])
+          } else if (typeof updateLead === 'function') {
+            const patch = {}
+            if (status) {
+              patch.status = status
+              patch.tag = status
+            }
+            if (phone) patch.phone = String(phone).replace(/\D/g, '').slice(-10)
+            if (area) patch.area = area
+            if (notes) patch.notes = notes
+            await updateLead(matchedLead.id, patch)
+            toast.success(`Updated lead ${matchedLead.name || leadName}!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `✅ **Lead Updated: ${matchedLead.name || leadName}**${status ? `\n• Status: **${status}**` : ''}${phone ? `\n• Phone: **${patch.phone}**` : ''}${notes ? `\n• Notes: *${notes}*` : ''}`,
+                chips: [{ label: 'View Leads', action: 'view_leads' }],
+                timestamp: new Date(),
+              },
+            ])
+          }
+        } catch (err) {
+          toast.error('Failed to update lead: ' + err.message)
+        }
       } else if (resData.type === 'query_celebrations') {
+        const { period = 'today', contactName = '' } = resData.data || {}
         try {
           const snap = await getDocs(
             firestoreQuery(collection(db, 'celebrations'), orderBy('name', 'asc'))
           )
           const all = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-          const now = new Date()
-          const curMD = String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0')
+          let targetContact = String(contactName || '').trim()
+          if (!targetContact && String(query || '').toLowerCase().includes('added') && Array.isArray(messages)) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const cand = messages[i]?.data?.contactName || messages[i]?.data?.clientName || messages[i]?.data?.name || ''
+              if (cand) {
+                targetContact = String(cand).trim()
+                break
+              }
+            }
+          }
+          if (targetContact) {
+            const qLow = targetContact.toLowerCase()
+            const matched = all.filter((c) => (c.name || '').toLowerCase().includes(qLow) || qLow.includes((c.name || '').toLowerCase()))
+            const msgText = matched.length > 0
+              ? `✅ **Yes, saved in Celebrations (${matched.length})**:\n` + matched.map((c) => `• **${c.name}**${c.birthday ? ` • 🎂 ${c.birthday}` : ''}${c.anniversary ? ` • 💑 ${c.anniversary}` : ''}`).join('\n')
+              : `No celebration entry found matching **"${targetContact}"**.`
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: msgText,
+                type: 'celebrations_query',
+                chips: [{ label: 'View Celebrations Tab', action: 'view_celebrations' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
 
-          const todayList = []
+          const now = new Date()
+          const curMonth = String(now.getMonth() + 1).padStart(2, '0')
+          const curMD = `${curMonth}-${String(now.getDate()).padStart(2, '0')}`
+          const upcomingMds = new Set()
+          for (let d = 0; d <= 14; d++) {
+            const dt = new Date(now.getTime() + d * 86400000)
+            upcomingMds.add(`${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`)
+          }
+
+          const matchesList = []
           for (const c of all) {
             const b = c.birthday ? (c.birthday.length === 5 ? c.birthday : c.birthday.slice(5)) : ''
             const a = c.anniversary ? (c.anniversary.length === 5 ? c.anniversary : c.anniversary.slice(5)) : ''
-            if (b === curMD && a === curMD) {
-              todayList.push(`${c.name} (🎂 Birthday & 💑 Anniversary Today!)`)
-            } else if (b === curMD) {
-              todayList.push(`${c.name} (🎂 Birthday Today!)`)
-            } else if (a === curMD) {
-              todayList.push(`${c.name} (💑 Anniversary Today!)`)
+            const hitB = period === 'month' ? b.startsWith(`${curMonth}-`) : period === 'upcoming' ? upcomingMds.has(b) : b === curMD
+            const hitA = period === 'month' ? a.startsWith(`${curMonth}-`) : period === 'upcoming' ? upcomingMds.has(a) : a === curMD
+            if (hitB && hitA) {
+              matchesList.push(`${c.name} (🎂 ${b} & 💑 ${a})`)
+            } else if (hitB) {
+              matchesList.push(`${c.name} (🎂 Birthday: ${b})`)
+            } else if (hitA) {
+              matchesList.push(`${c.name} (💑 Anniversary: ${a})`)
             }
           }
 
-          let celebrationText = ''
-          if (todayList.length > 0) {
-            celebrationText = `🎉 **Celebrations Today (${todayList.length})**:\n` + todayList.map((t, i) => `${i + 1}. **${t}**`).join('\n')
-          } else {
-            celebrationText = '🎂 No customer birthdays or anniversaries scheduled for today.'
-          }
+          const periodLabel = period === 'month' ? 'This Month' : period === 'upcoming' ? 'Next 14 Days' : 'Today'
+          const celebrationText = matchesList.length > 0
+            ? (period === 'today'
+                ? `🎉 **Celebrations Today (${matchesList.length})**:\n`
+                : `🎉 **Celebrations (${periodLabel} • ${matchesList.length})**:\n`) +
+              matchesList.map((t, i) => `${i + 1}. **${t}**`).join('\n')
+            : `🎂 No birthdays or anniversaries scheduled for ${periodLabel.toLowerCase()}.`
 
           setMessages((prev) => [
             ...prev,
@@ -4245,11 +6315,45 @@ export default function AiAssistantDrawer({
             firestoreQuery(collection(db, 'celebrations'), orderBy('name', 'asc'))
           )
           const all = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-          const tName = (contactName || '').toLowerCase().trim()
-          const matched = all.find((c) => (c.name || '').toLowerCase().includes(tName)) ||
-            (clients || []).find((c) => (c.name || '').toLowerCase().includes(tName))
-          const nameToUse = matched?.name || contactName || 'Friend'
-          const phoneToUse = matched?.phone || matched?.mobile || ''
+          let effectiveName = String(contactName || '').trim()
+          if (!effectiveName) {
+            const now = new Date()
+            const curMD = `${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+            const todayHit = all.find((c) => {
+              const b = c.birthday ? c.birthday.slice(-5) : ''
+              const a = c.anniversary ? c.anniversary.slice(-5) : ''
+              return type === 'anniversary' ? a === curMD : (b === curMD || a === curMD)
+            })
+            if (todayHit?.name) {
+              effectiveName = todayHit.name
+            } else {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `Which customer or contact should I prepare the **${type || 'celebration'}** wish for?`,
+                  chips: [{ label: 'View Celebrations Tab', action: 'view_celebrations' }],
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
+          }
+          const tName = effectiveName.toLowerCase().trim()
+          const matched = tName
+            ? (
+                all.find((c) => (c.name || '').toLowerCase().includes(tName)) ||
+                (clients || []).find((c) => (c.name || '').toLowerCase().includes(tName))
+              )
+            : null
+          const nameToUse = matched?.name || effectiveName || 'Friend'
+          const rawPhoneToUse = matched?.phone || matched?.mobile || ''
+          const cleanPhone = String(rawPhoneToUse || '')
+            .split('')
+            .filter((ch) => ch >= '0' && ch <= '9')
+            .join('')
+            .slice(-10)
 
           let greeting = customMessage
           if (!greeting) {
@@ -4263,15 +6367,15 @@ export default function AiAssistantDrawer({
           }
 
           const encoded = encodeURIComponent(greeting)
-          const waUrl = phoneToUse ? `https://wa.me/91${phoneToUse}?text=${encoded}` : `https://wa.me/?text=${encoded}`
+          const waUrl = cleanPhone ? `https://wa.me/91${cleanPhone}?text=${encoded}` : `https://wa.me/?text=${encoded}`
 
-          if (!all.find((c) => (c.name || '').toLowerCase().trim() === tName)) {
+          if (tName && !all.find((c) => (c.name || '').toLowerCase().trim() === tName)) {
             const now = new Date()
             const curMD = String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0')
             try {
               await addDoc(collection(db, 'celebrations'), {
                 name: nameToUse,
-                phone: phoneToUse || '',
+                phone: cleanPhone || '',
                 relation: 'Client',
                 anniversary: type === 'anniversary' ? curMD : null,
                 birthday: type === 'birthday' ? curMD : null,
@@ -4285,6 +6389,18 @@ export default function AiAssistantDrawer({
             }
           }
 
+          const wishChips = [
+            { label: `Send WhatsApp to ${nameToUse}`, action: `open_url:${waUrl}`, isPrimary: true },
+            { label: 'View Celebrations', action: 'view_celebrations' },
+          ]
+          if (!cleanPhone) {
+            wishChips.unshift({
+              label: '📇 Pick from Phone Contacts',
+              action: 'pick_contact_celebration',
+              data: { name: nameToUse, relation: matched?.relation || 'Client', celebrationType: type || 'birthday' },
+            })
+          }
+
           setMessages((prev) => [
             ...prev,
             {
@@ -4292,10 +6408,7 @@ export default function AiAssistantDrawer({
               sender: 'assistant',
               text: `💌 **Celebration Wish Prepared for ${nameToUse}**:\n*"${greeting}"*\n\nTap below to send directly via WhatsApp:`,
               type: 'celebration_wish',
-              chips: [
-                { label: `Send WhatsApp to ${nameToUse}`, action: `open_url:${waUrl}` },
-                { label: 'View Celebrations', action: 'view_celebrations' },
-              ],
+              chips: wishChips,
               timestamp: new Date(),
             },
           ])
@@ -4303,11 +6416,11 @@ export default function AiAssistantDrawer({
           toast.error('Failed to prepare celebration greeting: ' + err.message)
         }
       } else if (resData.type === 'add_celebration') {
-        await executeAddCelebration(resData.data)
+        await executeAddCelebration(resData.data, turnFollowUps)
       } else if (resData.type === 'update_celebration') {
-        await executeUpdateCelebration(resData.data)
+        await executeUpdateCelebration(resData.data, turnFollowUps)
       } else if (resData.type === 'create_lead') {
-        await executeCreateLead(resData.data)
+        await executeCreateLead(resData.data, turnFollowUps)
       } else if (resData.type === 'generate_invoice') {
         const { clientName, phone } = resData.data || {}
         const clientMatch = findMatchingClient(clientName, clients)
@@ -4324,8 +6437,8 @@ export default function AiAssistantDrawer({
           orderId: 'INV-' + Date.now().toString().slice(-4),
           clientName: nameToUse,
           clientId: client?.id || '',
-          date: new Date().toISOString().slice(0, 10),
-          deliveryDate: new Date().toISOString().slice(0, 10),
+          date: getIstTodayStr(),
+          deliveryDate: getIstTodayStr(),
           qty: 10,
           sku: 'Anjani 200ml',
           rate: Number(client?.agreedRate || client?.rate || 130),
@@ -4352,22 +6465,119 @@ export default function AiAssistantDrawer({
               totalAmount: total,
               items,
             },
-            chips: [
-              { label: 'Download PDF', action: 'download_invoice_pdf' },
-              { label: 'WhatsApp Invoice', action: 'whatsapp_invoice' },
-              { label: 'SMS Invoice', action: 'sms_invoice' },
-              { label: 'View Orders', action: 'view_orders' },
-            ],
             timestamp: new Date(),
           },
         ])
       } else if (resData.type === 'generate_statement') {
-        const { clientName, dateRange, phone } = resData.data || {}
-        const clientMatch = findMatchingClient(clientName, clients)
+        const { clientName, targetType, month, dateRange, phone } = resData.data || {}
+        const lowerQuery = String(query || '').toLowerCase()
+        const wantsSalarySlip =
+          targetType === 'salary_slip' ||
+          /\b(?:salary\s*slip|pay\s*slip|payslip)\b/i.test(lowerQuery)
+        if (wantsSalarySlip) {
+          const matchedStaff = resolveStaffMemberFromText(clientName || query)
+          if (matchedStaff) {
+            const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === matchedStaff.id)
+            const matchedSal = (month ? empSettlements.find((s) => s.month === month) : null) || empSettlements[0] || null
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: '',
+                type: 'statement_ready',
+                data: {
+                  targetType: 'salary_slip',
+                  employeeId: matchedStaff.id,
+                  employee: matchedStaff,
+                  settlement: matchedSal,
+                  month: matchedSal?.month || month || getIstTodayStr().slice(0, 7),
+                  clientName: matchedStaff.name || matchedStaff.id,
+                  clientId: matchedStaff.id,
+                  clientMobile: digitsOnly(phone || matchedStaff.mobile || '').slice(-10),
+                  dues: Number(matchedSal?.netPaid || 0),
+                  dateRange: matchedSal?.month || month || 'Latest Month',
+                },
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+        }
+        const wantsAccountStatement =
+          targetType === 'account' ||
+          /\b(?:counter|bank|custody|passbook|accounts?\s*statement|accounts?\s*ledger)\b/i.test(lowerQuery)
+        if (wantsAccountStatement && targetType !== 'staff') {
+          const resolvedAccId =
+            resolvePaymentCustodyAccount('', `${clientName || ''} ${lowerQuery}`, '') ||
+            (lowerQuery.includes('bank') || lowerQuery.includes('upi') ? 'bank' : 'counter')
+          const accMeta = getAccountMeta(resolvedAccId)
+          const bal = Number(accountsSummary?.balances?.[resolvedAccId] || 0)
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: '',
+              type: 'statement_ready',
+              data: {
+                targetType: 'account',
+                accountId: resolvedAccId,
+                clientName: accMeta.name,
+                clientId: resolvedAccId,
+                clientMobile: '',
+                dues: bal,
+                dateRange: dateRange || 'Current Month',
+              },
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        const wantsStaffStatement =
+          targetType === 'staff' ||
+          lowerQuery.includes('staff statement') ||
+          lowerQuery.includes('salary statement') ||
+          lowerQuery.includes('advance statement')
+        const matchedStaff = wantsStaffStatement ? resolveStaffMemberFromText(clientName || query) : null
+        const clientMatch = matchedStaff ? null : findMatchingClient(clientName, clients)
         const client = clientMatch?.client || clientMatch
+
+        if (matchedStaff) {
+          const empPhoneRaw = phone || matchedStaff.mobile || ''
+          const empPhoneDigits = Array.from(String(empPhoneRaw || '')).filter((c) => c >= '0' && c <= '9').join('').slice(-10)
+          const activeAdv = (staffTransactions || [])
+            .filter((tx) => tx.employeeId === matchedStaff.id && (!tx.status || tx.status === 'active'))
+            .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
+
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: '',
+              type: 'statement_ready',
+              data: {
+                targetType: 'staff',
+                employeeId: matchedStaff.id,
+                employee: matchedStaff,
+                clientName: matchedStaff.name || matchedStaff.id,
+                clientId: matchedStaff.id,
+                clientMobile: empPhoneDigits,
+                role: matchedStaff.role || 'Staff',
+                baseSalary: Number(matchedStaff.baseSalary) || 0,
+                dues: activeAdv,
+                dateRange: dateRange || 'Current Month',
+              },
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
         const nameToUse = client?.name || client?.displayName || clientName || 'Customer'
         const rawPhone = phone || client?.mobile || client?.phone || ''
-        const resolvedPhone = rawPhone ? String(rawPhone).replace(/\D/g, '').slice(-10) : ''
+        const resolvedPhone = Array.from(String(rawPhone || '')).filter((c) => c >= '0' && c <= '9').join('').slice(-10)
         const dues = Number(client?.outstanding || 0)
 
         setMessages((prev) => [
@@ -4378,6 +6588,7 @@ export default function AiAssistantDrawer({
             text: '',
             type: 'statement_ready',
             data: {
+              targetType: 'client',
               clientName: nameToUse,
               clientId: client?.id || '',
               clientMobile: resolvedPhone,
@@ -4385,26 +6596,69 @@ export default function AiAssistantDrawer({
               dues,
               dateRange: dateRange || 'Current Month',
             },
-            chips: [
-              { label: 'Download Statement PDF', action: 'download_statement_pdf' },
-              { label: 'WhatsApp Statement', action: 'whatsapp_statement' },
-              { label: 'Open Ledger', action: `open_ledger:${client?.id || nameToUse}` },
-              { label: 'View Clients', action: 'view_clients' },
-            ],
+            timestamp: new Date(),
+          },
+        ])
+      } else if (resData.type === 'navigate_ui') {
+        const { target = 'orders', clientName = '', accountId = '' } = resData.data || {}
+        const matchedClient = clientName ? findMatchingClient(clientName, clients)?.client || null : null
+        const modalTargets = new Set([
+          'new_order_modal',
+          'new_client_modal',
+          'new_payment_modal',
+          'new_expense_modal',
+          'customer_ledger_modal',
+          'accounts_ledger_modal',
+          'stock_report_modal',
+        ])
+        let openedLabel = target
+        if (modalTargets.has(target)) {
+          if (target === 'new_order_modal' && onOpenOrderModal) {
+            onOpenOrderModal(matchedClient ? { clientId: matchedClient.id, clientName: matchedClient.name } : {})
+            openedLabel = 'New Order form'
+          } else if (target === 'new_client_modal' && onOpenAddClient) {
+            onOpenAddClient()
+            openedLabel = 'Add Client form'
+          } else if (target === 'new_payment_modal' && onOpenPaymentModal) {
+            onOpenPaymentModal(matchedClient || {})
+            openedLabel = 'Record Payment form'
+          } else if (onOpenModal) {
+            onOpenModal(target, { client: matchedClient, accountId })
+            openedLabel = target.replace(/_/g, ' ')
+          }
+        } else if (onNavigateTab) {
+          onNavigateTab(target)
+          openedLabel = `${target.charAt(0).toUpperCase()}${target.slice(1)} screen`
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: `🧭 Opened **${openedLabel}**.`,
+            type: 'ui_navigation',
+            data: { target, clientName: matchedClient?.name || clientName, accountId },
             timestamp: new Date(),
           },
         ])
       } else if (resData.type === 'send_roster') {
         const { targetDate, staffName } = resData.data || {}
-        const todayStr = new Date().toISOString().slice(0, 10)
-        const effectiveDate = targetDate === 'tomorrow'
-          ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
-          : (targetDate === 'today' || !targetDate ? todayStr : targetDate)
+        const nowIst = new Date()
+        const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(nowIst)
+        const tomorrowStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+          new Date(nowIst.getTime() + 86400000),
+        )
+        const effectiveDate =
+          targetDate === 'tomorrow'
+            ? tomorrowStr
+            : targetDate === 'today' || !targetDate
+              ? todayStr
+              : targetDate
 
         const activeOrders = (orders || []).filter((o) => {
           const s = (o.status || '').toLowerCase()
           if (s === 'cancelled' || s === 'delivered' || o.isCancelled === true) return false
-          const oDate = o.deliveryDate || o.date || ''
+          const oDate = getEffectiveOrderDate(o)
           return oDate === effectiveDate || (!oDate && effectiveDate === todayStr)
         })
 
@@ -4450,8 +6704,12 @@ export default function AiAssistantDrawer({
             ? o.totalAmount
             : items.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0)
           const timeStr = o.time || o.deliveryTime || '11 AM'
+          const contactPerson = String(o.deliveryContactPerson || '').trim()
 
           rosterText += `${i + 1}. *${cName}*\n`
+          if (contactPerson) {
+            rosterText += `👤 *Delivery Contact:* ${contactPerson}\n`
+          }
           rosterText += `📱 *Mobile:* ${cMobile}\n`
           rosterText += `📦 *Items:* ${itemsSummary}\n`
           rosterText += `💰 *Amount:* ₹${orderAmount.toLocaleString('en-IN')}\n`
@@ -4479,31 +6737,60 @@ export default function AiAssistantDrawer({
               staffPhone,
               rosterText,
             },
-            chips: [
-              { label: 'WhatsApp Roster', action: 'whatsapp_roster' },
-              { label: 'SMS Roster', action: 'sms_roster' },
-              { label: 'Copy Roster', action: 'copy_roster' },
-              { label: 'View Orders', action: 'view_orders' },
-            ],
             timestamp: new Date(),
           },
         ])
       } else if (resData.type === 'query_staff_balance') {
         const { staffName } = resData.data || {}
-        const staffToCheck = staffName && staffName.toLowerCase() !== 'all'
-          ? [staffName.toLowerCase()]
-          : ((staffList && staffList.length > 0) ? staffList.map((s) => s.id) : ['nilesh', 'hiteshbhai'])
+        const availableStaff =
+          staffList && staffList.length > 0
+            ? staffList
+            : (DEFAULT_ACCOUNTS || []).filter((a) => a.type === 'custody').map((a) => ({ id: a.id, name: a.name || a.shortLabel || a.id }))
+        const findStaffByQuery = (raw) => {
+          const q = String(raw || '').toLowerCase().trim()
+          if (!q || q === 'all') return null
+          return availableStaff.find((s) => {
+            const sid = String(s.id || '').toLowerCase()
+            const sname = String(s.name || '').toLowerCase()
+            return sid === q || sname === q || sname.includes(q) || q.includes(sid)
+          })
+        }
+        const matchedSingleStaff = staffName && staffName.toLowerCase() !== 'all' ? findStaffByQuery(staffName) : null
+        const staffEntriesToCheck =
+          staffName && staffName.toLowerCase() !== 'all'
+            ? matchedSingleStaff
+              ? [matchedSingleStaff]
+              : [{ id: staffName.toLowerCase(), name: staffName }]
+            : availableStaff
         const lines = []
-        for (const sId of staffToCheck) {
+        for (const staffObj of staffEntriesToCheck) {
+          const sId = staffObj.id
           const custody = Number(accountsSummary?.[sId] || 0)
-          const staffAdvs = (staffTransactions || []).filter(
-            (tx) => tx.employeeId === sId && (tx.status === 'active' || !tx.status)
-          )
-          const totalAdv = staffAdvs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
-          const sLabel = (staffList || []).find((s) => s.id === sId || (s.name || '').toLowerCase() === sId)?.name || sId
-          lines.push(
-            `👤 **${sLabel}**:\n  • Route Cash Custody: **₹${custody.toLocaleString('en-IN')}**\n  • Active Salary Advance: **₹${totalAdv.toLocaleString('en-IN')}**`
-          )
+          const allEmpAdvs = (staffTransactions || []).filter((tx) => tx.employeeId === sId)
+          const activeAdvs = allEmpAdvs.filter((tx) => tx.status === 'active' || !tx.status)
+          const settledAdvs = allEmpAdvs.filter((tx) => tx.status === 'settled')
+          const totalAdv = activeAdvs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
+          const totalSettledAdv = settledAdvs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
+          const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === sId)
+          const latestSal = empSettlements[0]
+          const sLabel = staffObj.name || sId
+
+          const advDetails = activeAdvs.slice(0, 5).map((tx) => {
+            const rawD = tx.date?.toDate ? tx.date.toDate() : (tx.date ? new Date(tx.date) : null)
+            const dLabel = rawD && !Number.isNaN(rawD.getTime()) ? rawD.toLocaleDateString('en-IN') : ''
+            const srcLabel = getAccountMeta(tx.sourceAccountId || 'counter').shortLabel
+            return `    - ₹${(Number(tx.amount) || 0).toLocaleString('en-IN')}${dLabel ? ` (${dLabel})` : ''} • ${srcLabel}${tx.note ? ` — ${tx.note}` : ''}`
+          })
+
+          const empLines = [
+            `👤 **${sLabel}**${Number(staffObj.baseSalary) > 0 ? ` (Base: ₹${Number(staffObj.baseSalary).toLocaleString('en-IN')}/mo)` : ''}:`,
+            `  • Route Cash Custody: **₹${custody.toLocaleString('en-IN')}**`,
+            `  • Active Salary Advance (Pending): **₹${totalAdv.toLocaleString('en-IN')}**${activeAdvs.length > 0 ? ` (${activeAdvs.length} record${activeAdvs.length === 1 ? '' : 's'})` : ''}`,
+            ...advDetails,
+            ...(settledAdvs.length > 0 ? [`  • Settled Advances: **₹${totalSettledAdv.toLocaleString('en-IN')}** (${settledAdvs.length})`] : []),
+            ...(latestSal ? [`  • Last Settled Salary: **${latestSal.month}** — Net ₹${Number(latestSal.netPaid || 0).toLocaleString('en-IN')}`] : []),
+          ]
+          lines.push(empLines.join('\n'))
         }
 
         setMessages((prev) => [
@@ -4520,180 +6807,807 @@ export default function AiAssistantDrawer({
             timestamp: new Date(),
           },
         ])
-      } else if (resData.type === 'update_date') {
-        const { clientName, targetDate, targetDateLabel } = resData.data || {}
-        let targetOrder = null
+      } else if (resData.type === 'staff_advance') {
+        const advData = resData.data || {}
+        const availableStaff = getAvailableStaffDirectory()
+        const matchedStaff =
+          resolveStaffMemberFromText(advData.staffName) ||
+          resolveStaffMemberFromText(query) ||
+          resolveStaffMemberFromText(advData.payeeName) ||
+          (availableStaff.length === 1 ? availableStaff[0] : null)
+        const amt = Number(advData.amount) || 0
+        const srcAcc = advData.sourceAccountId || 'bank'
+        const utrSuffix = advData.utr ? ` (UTR: ${advData.utr})` : ''
+        const noteText = String(advData.notes || (advData.payeeName ? `Salary advance paid to ${advData.payeeName}` : 'Salary advance') || '').trim()
+        const finalNote = noteText.includes('UTR') || !utrSuffix ? noteText : `${noteText}${utrSuffix}`
 
-        const activeOrders = (orders || []).filter((o) => {
-          const st = (o.status || '').toLowerCase()
-          return st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
-        })
-
-        if (clientName) {
-          const normName = clientName.toLowerCase()
-          targetOrder = activeOrders.find((o) => (o.clientName || o.name || '').toLowerCase().includes(normName))
-        }
-
-        if (!targetOrder && Array.isArray(messages)) {
-          for (let i = messages.length - 1; i >= 0; i--) {
-            const m = messages[i]
-            if (m.type === 'orders_list' && Array.isArray(m.data?.orders) && m.data.orders.length > 0) {
-              targetOrder = m.data.orders[0]
-              break
-            }
-            if (m.data?.order) {
-              targetOrder = m.data.order
-              break
-            }
-          }
-        }
-
-        if (!targetOrder && resData.data?.order) {
-          targetOrder = resData.data.order
-        }
-
-        if (targetOrder?.id && targetDate) {
-          try {
-            await updateOrder(targetOrder.id, {
-              date: targetDate,
-              deliveryDate: targetDate,
-            })
-            toast.success(`Rescheduled to ${targetDateLabel || targetDate}!`)
-          } catch (e) {
-            console.error('Failed to update order date:', e)
-          }
-        }
-
-        const name = targetOrder?.clientName || targetOrder?.name || clientName || 'Customer'
         setMessages((prev) => [
           ...prev,
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: `📅 Rescheduled delivery for **${name}** to **${targetDateLabel || targetDate}** ✓`,
-            type: 'update_date',
-            data: { order: targetOrder, targetDate, targetDateLabel },
-            chips: [
-              { label: `Rescheduled to ${targetDateLabel || targetDate} ✓`, action: 'view_orders' },
-              { label: 'View Orders', action: 'view_orders' },
-            ],
+            text: matchedStaff
+              ? `💼 **Salary Advance Detected: ₹${amt.toLocaleString('en-IN')}** for **${matchedStaff.name || matchedStaff.id}**\nReview details below and tap **Confirm & Record Advance**:`
+              : `💼 **Salary Advance Detected: ₹${amt.toLocaleString('en-IN')}**\nSelect employee below and tap **Confirm & Record Advance**:`,
+            type: 'staff_advance',
+            data: {
+              employeeId: matchedStaff?.id || '',
+              staffName: matchedStaff?.name || advData.staffName || '',
+              payeeName: advData.payeeName || '',
+              amount: amt,
+              sourceAccountId: srcAcc,
+              date: advData.date || getIstTodayStr(),
+              utr: advData.utr || '',
+              note: finalNote,
+              modelUsed: resData.modelUsed,
+            },
             timestamp: new Date(),
           },
         ])
-      } else if (resData.type === 'update_time') {
-        const { clientName, time } = resData.data || {}
-        let targetOrder = null
+      } else if (resData.type === 'record_staff_advance') {
+        const advData = resData.data || {}
+        const availableStaff =
+          staffList && staffList.length > 0
+            ? staffList
+            : (DEFAULT_ACCOUNTS || []).filter((a) => a.type === 'custody').map((a) => ({ id: a.id, name: a.name || a.shortLabel || a.id }))
 
-        const activeOrders = (orders || []).filter((o) => {
-          const st = (o.status || '').toLowerCase()
-          return st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
-        })
+        const recentExpenseFromHistory = (() => {
+          if (advData.linkedExpenseId) {
+            const matchInMsgs = [...(messages || [])]
+              .reverse()
+              .find((m) => m.type === 'record_expense' && (m.data?.id === advData.linkedExpenseId || m.expenseId === advData.linkedExpenseId))
+            if (matchInMsgs?.data) return matchInMsgs.data
+            if (recordedExpenses?.latest?.id === advData.linkedExpenseId) return recordedExpenses.latest
+          }
+          const isFollowUpLink = /\b(?:as well|also|too|salary advance|move|convert|instead|that expense|this expense)\b/i.test(query || '')
+          if (isFollowUpLink) {
+            if (recordedExpenses?.latest) return recordedExpenses.latest
+            const lastExpMsg = [...(messages || [])].reverse().find((m) => m.type === 'record_expense' && m.data?.amount)
+            if (lastExpMsg?.data) return lastExpMsg.data
+          }
+          return null
+        })()
 
-        if (clientName) {
-          const normName = clientName.toLowerCase()
-          targetOrder = activeOrders.find((o) => (o.clientName || o.name || '').toLowerCase().includes(normName))
+        const inferStaffFromText = (txt) => {
+          const lower = String(txt || '').toLowerCase()
+          if (!lower) return null
+          return availableStaff.find((s) => {
+            const sid = String(s.id || '').toLowerCase()
+            const sname = String(s.name || '').toLowerCase()
+            const firstToken = sname.split(/\s+/)[0]
+            return (sid && lower.includes(sid)) || (sname && lower.includes(sname)) || (firstToken && firstToken.length >= 3 && lower.includes(firstToken))
+          }) || null
         }
 
-        if (!targetOrder && Array.isArray(messages)) {
-          for (let i = messages.length - 1; i >= 0; i--) {
-            const m = messages[i]
-            if (m.type === 'orders_list' && Array.isArray(m.data?.orders) && m.data.orders.length > 0) {
-              targetOrder = m.data.orders[0]
-              break
-            }
-            if (m.data?.order) {
-              targetOrder = m.data.order
-              break
+        const matchedStaff =
+          inferStaffFromText(advData.staffName) ||
+          inferStaffFromText(recentExpenseFromHistory?.note) ||
+          inferStaffFromText(query) ||
+          (availableStaff.length === 1 ? availableStaff[0] : null)
+
+        const finalAmount = Number(advData.amount) || Number(recentExpenseFromHistory?.amount) || 0
+
+        if (!matchedStaff) {
+          const staffNamesList = availableStaff.map((s) => s.name || s.id).filter(Boolean).join(', ')
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: staffNamesList
+                ? `Which staff member is this salary advance for? Active staff: **${staffNamesList}**.`
+                : 'Please specify the staff member name for this salary advance.',
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        if (!finalAmount || finalAmount <= 0) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `Please specify the salary advance amount for **${matchedStaff.name || matchedStaff.id}** (e.g. *"5000 ${matchedStaff.name || matchedStaff.id} Advance"*).`,
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        const linkedExpId = advData.linkedExpenseId || recentExpenseFromHistory?.id || ''
+        const alreadyLinked =
+          linkedExpId &&
+          (messages || []).some((m) => m.type === 'staff_advance_recorded' && m.data?.linkedExpenseId === linkedExpId)
+
+        if (alreadyLinked) {
+          toast.success(`Salary advance for ${matchedStaff.name || matchedStaff.id} is already recorded.`, { icon: '✅' })
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `✅ Salary advance of **₹${finalAmount.toLocaleString('en-IN')}** for **${matchedStaff.name || matchedStaff.id}** was already linked and recorded.`,
+              chips: [
+                { label: 'View Staff Salaries', action: 'view_staff' },
+                { label: 'View Accounts', action: 'view_ledger' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        try {
+          let advDate = new Date()
+          if (advData.date && typeof advData.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(advData.date.trim())) {
+            const [y, m, d] = advData.date.trim().split('-').map(Number)
+            const now = new Date()
+            if (!(y === now.getFullYear() && m === (now.getMonth() + 1) && d === now.getDate())) {
+              advDate = new Date(y, m - 1, d, now.getHours(), now.getMinutes(), now.getSeconds())
             }
           }
-        }
 
-        if (!targetOrder && resData.data?.order) {
-          targetOrder = resData.data.order
-        }
+          const sourceAccId = advData.sourceAccountId || recentExpenseFromHistory?.accountId || 'counter'
+          const finalNote = String(advData.note || recentExpenseFromHistory?.note || `Salary advance to ${matchedStaff.name || matchedStaff.id}`).trim()
+          const shouldReclassify = Boolean(advData.reclassifyExpense) && Boolean(linkedExpId) && typeof deleteAccountExpense === 'function'
+          const shouldSkipAccountDebit = Boolean(linkedExpId) && !shouldReclassify
 
-        if (targetOrder?.id && time) {
+          if (shouldReclassify) {
+            await deleteAccountExpense(linkedExpId)
+          }
+
+          const savedAdv = await recordStaffAdvance({
+            employeeId: matchedStaff.id,
+            employeeName: matchedStaff.name || matchedStaff.id,
+            amount: finalAmount,
+            sourceAccountId: sourceAccId,
+            date: advDate,
+            note: finalNote,
+            ...(shouldSkipAccountDebit ? { linkedExpenseId: linkedExpId, skipAccountDebit: true } : {}),
+          })
+
+          const acctMeta = getAccountMeta(sourceAccId)
+          const acctLabel = acctMeta?.shortLabel || acctMeta?.name || (sourceAccId === 'counter' ? 'Counter Cash' : sourceAccId === 'bank' ? 'Bank / UPI' : sourceAccId)
+          const existingActiveAdvance = (staffTransactions || [])
+            .filter((tx) => tx.employeeId === matchedStaff.id && (tx.status === 'active' || !tx.status))
+            .reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
+          const newTotalAdvance = existingActiveAdvance + finalAmount
+
+          toast.success(`Salary advance of ₹${finalAmount.toLocaleString('en-IN')} recorded for ${matchedStaff.name || matchedStaff.id}!`, { icon: '✅' })
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text:
+                `✅ **Salary Advance Recorded: ₹${finalAmount.toLocaleString('en-IN')}**\n` +
+                `• Staff: **${matchedStaff.name || matchedStaff.id}**\n` +
+                `• Paid From: **${acctLabel}**${shouldSkipAccountDebit ? ' *(linked to prior expense — no double debit)*' : shouldReclassify ? ' *(prior expense moved cleanly)*' : ''}\n` +
+                `• Active Salary Advance: **₹${newTotalAdvance.toLocaleString('en-IN')}**`,
+              type: 'staff_advance_recorded',
+              data: {
+                id: savedAdv?.id || 'adv-' + Date.now(),
+                employeeId: matchedStaff.id,
+                employeeName: matchedStaff.name || matchedStaff.id,
+                amount: finalAmount,
+                sourceAccountId: sourceAccId,
+                note: finalNote,
+                ...(linkedExpId ? { linkedExpenseId: linkedExpId } : {}),
+              },
+              chips: [
+                { label: 'View Staff Salaries', action: 'view_staff' },
+                { label: 'View Accounts', action: 'view_ledger' },
+              ],
+              modelUsed: resData.modelUsed,
+              timestamp: new Date(),
+            },
+          ])
+        } catch (err) {
+          toast.error('Failed to record salary advance: ' + err.message)
+        }
+      } else if (resData.type === 'edit_staff_advance') {
+        const editData = resData.data || {}
+        const matchedStaff = resolveStaffMemberFromText(editData.staffName || query)
+        if (!matchedStaff) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: 'Please specify which staff member’s salary advance record you want to edit.',
+              chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        const activeTxs = (staffTransactions || []).filter(
+          (tx) => tx.employeeId === matchedStaff.id && (!tx.status || tx.status === 'active') && (tx.type === 'advance' || !tx.type)
+        )
+        const matchAmt = Number(editData.oldAmount) || 0
+        const targetTx =
+          (editData.transactionId && activeTxs.find((tx) => tx.id === editData.transactionId)) ||
+          (matchAmt > 0 ? activeTxs.find((tx) => Math.abs((Number(tx.amount) || 0) - matchAmt) < 1) : null) ||
+          activeTxs[0]
+        if (!targetTx || typeof updateStaffTransaction !== 'function') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `No matching active salary advance record found for **${matchedStaff.name || matchedStaff.id}** to edit.`,
+              chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        try {
+          const patch = {}
+          if (editData.amount !== undefined && Number(editData.amount) > 0) patch.amount = Number(editData.amount)
+          if (editData.sourceAccountId) patch.sourceAccountId = editData.sourceAccountId
+          if (editData.note !== undefined) patch.note = editData.note
+          if (editData.date) patch.date = editData.date
+          const updated = await updateStaffTransaction(targetTx.id, patch)
+          const finalAmt = Number(updated?.amount ?? patch.amount ?? targetTx.amount) || 0
+          const finalAcc = getAccountMeta(updated?.sourceAccountId || patch.sourceAccountId || targetTx.sourceAccountId || 'counter').shortLabel
+          toast.success(`Updated salary advance for ${matchedStaff.name || matchedStaff.id}!`, { icon: '✏️' })
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `✏️ **Salary Advance Updated: ${matchedStaff.name || matchedStaff.id}**\n• Amount: **₹${finalAmt.toLocaleString('en-IN')}**\n• Paid From: **${finalAcc}**${updated?.note ? `\n• Note: *${updated.note}*` : ''}`,
+              chips: [
+                { label: 'View Staff Salaries', action: 'view_staff' },
+                { label: 'View Accounts', action: 'view_ledger' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+        } catch (err) {
+          toast.error('Failed to update salary advance: ' + err.message)
+        }
+      } else if (resData.type === 'cancel_staff_advance') {
+        const { staffName, amount, transactionId, reason } = resData.data || {}
+        const matchedStaff = resolveStaffMemberFromText(staffName || query)
+        const targetAmt = Number(amount) || 0
+        const activeTxs = (staffTransactions || []).filter(
+          (tx) => (!tx.status || tx.status === 'active') && (tx.type === 'advance' || !tx.type)
+        )
+        const targetTx =
+          (transactionId && activeTxs.find((tx) => tx.id === transactionId)) ||
+          activeTxs.find((tx) => {
+            const staffOk = !matchedStaff || tx.employeeId === matchedStaff.id
+            const amtOk = !targetAmt || Math.abs((Number(tx.amount) || 0) - targetAmt) < 1
+            return staffOk && amtOk
+          })
+        if (targetTx && typeof deleteStaffTransaction === 'function') {
           try {
-            await updateOrder(targetOrder.id, {
-              time: normalizeTimeToHHmm(time, time),
-              deliveryTime: time,
+            await deleteStaffTransaction(targetTx.id)
+            const amtNum = Number(targetTx.amount) || targetAmt
+            const sName = matchedStaff?.name || targetTx.employeeName || targetTx.employeeId || 'Staff'
+            toast.success(`Voided ₹${amtNum.toLocaleString('en-IN')} salary advance for ${sName}!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `↩️ **Salary Advance Cancelled & Refunded**:\n• Staff: **${sName}**\n• Amount Voided: **₹${amtNum.toLocaleString('en-IN')}**\n• Reason: *${reason || 'User requested cancellation'}*\nAdvance balance & payout account updated ✓`,
+                chips: [
+                  { label: 'View Staff Salaries', action: 'view_staff' },
+                  { label: 'View Accounts', action: 'view_ledger' },
+                ],
+                timestamp: new Date(),
+              },
+            ])
+          } catch (err) {
+            toast.error('Failed to cancel salary advance: ' + err.message)
+          }
+        } else {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: 'Could not find a matching active salary advance to void. Please check Staff Salaries.',
+              chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+        }
+      } else if (resData.type === 'settle_staff_salary') {
+        const sData = resData.data || {}
+        const matchedStaff = resolveStaffMemberFromText(sData.staffName || query)
+        if (!matchedStaff) {
+          const dirNames = getAvailableStaffDirectory().map((s) => s.name || s.id).filter(Boolean).join(', ')
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: dirNames
+                ? `Which staff member's salary do you want to calculate or settle? Active staff: **${dirNames}**.`
+                : 'Please specify the staff member name for salary settlement.',
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        const salAction = sData.action || 'settle'
+        if (salAction === 'edit_settlement' && typeof updateSalarySettlement === 'function') {
+          const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === matchedStaff.id)
+          const targetSal =
+            (sData.settlementId ? empSettlements.find((s) => s.id === sData.settlementId) : null) ||
+            (sData.month ? empSettlements.find((s) => s.month === sData.month) : null) ||
+            empSettlements[0]
+          if (!targetSal) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `No salary settlement record found for **${matchedStaff.name || matchedStaff.id}**${sData.month ? ` (${sData.month})` : ''} to edit.`,
+                chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+          try {
+            const patch = {}
+            if (sData.baseSalary !== undefined && sData.baseSalary > 0) patch.baseSalary = Number(sData.baseSalary)
+            if (sData.incentives !== undefined) patch.incentives = Number(sData.incentives)
+            if (sData.overtime !== undefined) patch.overtime = Number(sData.overtime)
+            if (sData.advancesDeducted !== undefined) patch.advancesDeducted = Number(sData.advancesDeducted)
+            if (sData.otherDeductions !== undefined) patch.otherDeductions = Number(sData.otherDeductions)
+            if (sData.sourceAccountId) patch.payoutAccountId = sData.sourceAccountId
+            if (sData.note !== undefined) patch.note = sData.note
+            const updatedSal = await updateSalarySettlement(targetSal.id, patch)
+            toast.success(`Updated salary settlement for ${matchedStaff.name || matchedStaff.id} (${updatedSal.month || targetSal.month})!`, { icon: '✏️' })
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text:
+                  `✏️ **Salary Settlement Updated: ${matchedStaff.name || matchedStaff.id} (${updatedSal.month || targetSal.month})**\n` +
+                  `• Gross Earnings: **₹${Number(updatedSal.grossEarnings || 0).toLocaleString('en-IN')}**\n` +
+                  `• Advances Deducted: **₹${Number(updatedSal.advancesDeducted || 0).toLocaleString('en-IN')}**\n` +
+                  `• Net Paid (${updatedSal.payoutAccountId || targetSal.payoutAccountId || 'counter'}): **₹${Number(updatedSal.netPaid || 0).toLocaleString('en-IN')}**`,
+                chips: [
+                  { label: '🧾 Salary Slip', value: `Generate salary slip for ${matchedStaff.name || matchedStaff.id} for ${updatedSal.month || targetSal.month}` },
+                  { label: 'View Staff Salaries', action: 'view_staff' },
+                ],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          } catch (err) {
+            toast.error('Failed to update salary settlement: ' + err.message)
+            return
+          }
+        }
+        if (salAction === 'delete_settlement' && typeof deleteSalarySettlement === 'function') {
+          const empSettlements = (salarySettlements || []).filter((sal) => sal.employeeId === matchedStaff.id)
+          const targetSal =
+            (sData.settlementId ? empSettlements.find((s) => s.id === sData.settlementId) : null) ||
+            (sData.month ? empSettlements.find((s) => s.month === sData.month) : null) ||
+            empSettlements[0]
+          if (!targetSal) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `No salary settlement record found for **${matchedStaff.name || matchedStaff.id}**${sData.month ? ` (${sData.month})` : ''}.`,
+                chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+          try {
+            await deleteSalarySettlement(targetSal.id, matchedStaff.id)
+            toast.success(`Settlement for ${matchedStaff.name || matchedStaff.id} (${targetSal.month}) deleted and advances restored!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `🗑️ **Salary Settlement Reversed: ${matchedStaff.name || matchedStaff.id} (${targetSal.month})**\n• Refunded: **₹${Number(targetSal.netPaid || 0).toLocaleString('en-IN')}** to **${targetSal.payoutAccountId || 'counter'}**\n• Deducted advances restored to Active ✓`,
+                chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          } catch (err) {
+            toast.error('Failed to delete settlement: ' + err.message)
+            return
+          }
+        }
+        if (salAction === 'restore_excess_advance' && typeof restoreExcessAdvance === 'function') {
+          const restoreAmt = Number(sData.restoreAmount) || 0
+          if (restoreAmt <= 0) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `Please specify the excess advance amount in INR to restore for **${matchedStaff.name || matchedStaff.id}**.`,
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+          try {
+            await restoreExcessAdvance({
+              employeeId: matchedStaff.id,
+              employeeName: matchedStaff.name || matchedStaff.id,
+              amount: restoreAmt,
+              note: sData.note || `Restored carry-forward advance balance (${sData.month || ''})`,
             })
-            toast.success(`Delivery time updated to ${time}!`)
-          } catch (e) {
-            console.error('Failed to update order time:', e)
+            toast.success(`₹${restoreAmt.toLocaleString('en-IN')} active advance restored for ${matchedStaff.name || matchedStaff.id}!`)
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `♻️ **Excess Advance Restored: ${matchedStaff.name || matchedStaff.id}**\n• Restored Active Advance: **₹${restoreAmt.toLocaleString('en-IN')}** ✓`,
+                chips: [{ label: 'View Staff Salaries', action: 'view_staff' }],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          } catch (err) {
+            toast.error('Failed to restore excess advance: ' + err.message)
+            return
           }
         }
+        const month = sData.month || getIstTodayStr().slice(0, 7)
+        const baseSalary = Number(sData.baseSalary) || Number(matchedStaff.baseSalary) || 0
+        const incentives = Number(sData.incentives) || 0
+        const overtime = Number(sData.overtime) || 0
+        const otherDeductions = Number(sData.otherDeductions) || 0
+        const sourceAccountId = sData.sourceAccountId || 'counter'
+        const activeAdvs = (staffTransactions || []).filter(
+          (tx) => tx.employeeId === matchedStaff.id && (!tx.status || tx.status === 'active')
+        )
+        const activeAdvTotal = activeAdvs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)
+        const grossEarnings = baseSalary + incentives + overtime
+        const advancesDeducted = Math.min(activeAdvTotal, Math.max(0, grossEarnings - otherDeductions))
+        const netPayable = Math.max(0, grossEarnings - advancesDeducted - otherDeductions)
 
-        const name = targetOrder?.clientName || targetOrder?.name || clientName || 'Customer'
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: 'asst-' + Date.now(),
-            sender: 'assistant',
-            text: `⏰ Updated delivery time for **${name}** to **${time}** ✓`,
-            type: 'update_time',
-            data: { order: targetOrder, time },
-            chips: [
-              { label: `Time ${time} ✓`, action: 'view_orders' },
-              { label: 'View Orders', action: 'view_orders' },
-            ],
-            timestamp: new Date(),
-          },
-        ])
-      } else if (resData.type === 'edit_order' || resData.type === 'order_edit') {
-        const { clientName, changes, fieldToUpdate, newValue } = resData.data || {}
-        let targetOrder = null
-
-        const activeOrders = (orders || []).filter((o) => {
-          const st = (o.status || '').toLowerCase()
-          return st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
-        })
-
-        if (clientName) {
-          const normName = clientName.toLowerCase().trim()
-          targetOrder = activeOrders.find((o) => (o.clientName || o.name || '').toLowerCase().includes(normName))
-        }
-
-        if (!targetOrder && Array.isArray(messages)) {
-          for (let i = messages.length - 1; i >= 0; i--) {
-            const m = messages[i]
-            if (m.type === 'orders_list' && Array.isArray(m.data?.orders) && m.data.orders.length > 0) {
-              targetOrder = m.data.orders[0]
-              break
-            }
-            if (m.data?.order) {
-              targetOrder = m.data.order
-              break
-            }
+        if (sData.confirmSettlement && baseSalary > 0 && typeof settleStaffSalary === 'function') {
+          try {
+            await settleStaffSalary({
+              employeeId: matchedStaff.id,
+              employeeName: matchedStaff.name || matchedStaff.id,
+              month,
+              baseSalary,
+              incentives,
+              overtime,
+              advancesDeducted,
+              otherDeductions,
+              payoutAccountId: sourceAccountId,
+              payoutDate: new Date(),
+              note: sData.note || '',
+              activeAdvanceIds: activeAdvs.map((a) => a.id),
+              activeAdvances: activeAdvs,
+            })
+            toast.success(`Salary settled for ${matchedStaff.name || matchedStaff.id} (${month})!`, { icon: '✅' })
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text:
+                  `✅ **Salary Settled: ${matchedStaff.name || matchedStaff.id} (${month})**\n` +
+                  `• Gross Earnings: **₹${grossEarnings.toLocaleString('en-IN')}**\n` +
+                  `• Advances Deducted: **₹${advancesDeducted.toLocaleString('en-IN')}**\n` +
+                  `• Net Paid (${sourceAccountId}): **₹${netPayable.toLocaleString('en-IN')}**`,
+                chips: [
+                  { label: '🧾 Salary Slip', value: `Generate salary slip for ${matchedStaff.name || matchedStaff.id} for ${month}` },
+                  { label: 'View Staff Salaries', action: 'view_staff' },
+                  { label: 'View Accounts', action: 'view_ledger' },
+                ],
+                timestamp: new Date(),
+              },
+            ])
+          } catch (err) {
+            toast.error('Failed to settle salary: ' + err.message)
           }
+        } else {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text:
+                `💼 **Salary Breakdown Preview: ${matchedStaff.name || matchedStaff.id} (${month})**\n` +
+                `• Base Salary: **₹${baseSalary.toLocaleString('en-IN')}**${incentives ? ` + Incentives ₹${incentives.toLocaleString('en-IN')}` : ''}${overtime ? ` + OT ₹${overtime.toLocaleString('en-IN')}` : ''}\n` +
+                `• Active Advances Deductible: **₹${advancesDeducted.toLocaleString('en-IN')}** (of ₹${activeAdvTotal.toLocaleString('en-IN')} active)\n` +
+                `• Net Payable: **₹${netPayable.toLocaleString('en-IN')}**${baseSalary <= 0 ? '\n*Provide monthly base salary amount to confirm settlement.*' : ''}`,
+              chips: [
+                ...(baseSalary > 0
+                  ? [{
+                      label: `✅ Confirm Settle ₹${netPayable.toLocaleString('en-IN')}`,
+                      value: `Confirm settle ${matchedStaff.name || matchedStaff.id} salary for ${month} base ${baseSalary} from ${sourceAccountId}`,
+                    }]
+                  : []),
+                { label: 'View Staff Salaries', action: 'view_staff' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
         }
-
-        if (!targetOrder && resData.data?.order) {
-          targetOrder = resData.data.order
-        }
-
-        // If no saved target order exists in database, check for an in-flight booking draft
-        let activeOrderDraft = null
-        if (!targetOrder) {
-          if (activeChatbotFlow?.flow === 'order' && activeChatbotFlow.data) {
-            activeOrderDraft = activeChatbotFlow.data
-          }
-          if (!activeOrderDraft && Array.isArray(messages)) {
+      } else if (resData.type === 'update_date' || resData.type === 'update_time' || resData.type === 'edit_order' || resData.type === 'order_edit') {
+        const findActiveUnplacedOrderDraft = () => {
+          if (Array.isArray(messages)) {
             for (let i = messages.length - 1; i >= 0; i--) {
               const m = messages[i]
+              if (m.type === 'order_draft' && m.data && !getPlacedOrderForMsg(m.id)) {
+                return { msgId: m.id, draft: m.data, fromFlowState: m.flowState || null }
+              }
               if (m.flowState?.flow === 'order' && m.flowState.data) {
-                activeOrderDraft = m.flowState.data
+                return { msgId: m.id, draft: m.flowState.data, fromFlowState: m.flowState }
+              }
+            }
+          }
+          if (activeChatbotFlow?.flow === 'order' && activeChatbotFlow.data) {
+            return { msgId: null, draft: activeChatbotFlow.data, fromFlowState: activeChatbotFlow }
+          }
+          return null
+        }
+
+        const applyDraftUpdateInPlace = (draftRef, patch, summaryLines = []) => {
+          const activeDraft = draftRef.draft || {}
+          const currentQty = Number(
+            patch.qty !== undefined
+              ? patch.qty
+              : activeDraft.qty ||
+                activeDraft.totalQty ||
+                activeDraft.items?.[0]?.qty ||
+                30
+          )
+          const currentRate = Number(
+            patch.rate !== undefined
+              ? patch.rate
+              : activeDraft.rate ||
+                activeDraft.items?.[0]?.rate ||
+                130
+          )
+          const rawCurrentSku =
+            patch.sku ||
+            activeDraft.sku ||
+            activeDraft.items?.[0]?.sku ||
+            'Anjani 200ml'
+          const currentSku = (findMatchingSku(rawCurrentSku).sku || getSkuMeta(rawCurrentSku)).label
+          const totalAmount = currentQty * currentRate
+          const updatedDraft = {
+            ...activeDraft,
+            ...patch,
+            qty: currentQty,
+            totalQty: currentQty,
+            rate: currentRate,
+            sku: currentSku,
+            totalAmount,
+            items: [{ sku: currentSku, qty: currentQty, rate: currentRate }],
+          }
+          const updatedFlowState = {
+            ...(draftRef.fromFlowState || {}),
+            flow: 'order',
+            step: 'confirm',
+            isConfirmation: true,
+            data: {
+              ...(draftRef.fromFlowState?.data || {}),
+              clientId: updatedDraft.clientId,
+              clientName: updatedDraft.clientName,
+              sku: currentSku,
+              qty: currentQty,
+              rate: currentRate,
+              date: updatedDraft.deliveryDate || updatedDraft.date,
+              deliveryDate: updatedDraft.deliveryDate || updatedDraft.date,
+              time: updatedDraft.time || updatedDraft.deliveryTime || '11 AM',
+              deliveryTime: updatedDraft.deliveryTime || updatedDraft.time || '11 AM',
+              address: updatedDraft.address || updatedDraft.location || 'Vadodara',
+              location: updatedDraft.location || updatedDraft.address || 'Vadodara',
+              deliveryContactPerson: updatedDraft.deliveryContactPerson || '',
+              mapLink: updatedDraft.mapLink || '',
+              locationLat: updatedDraft.locationLat ?? null,
+              locationLng: updatedDraft.locationLng ?? null,
+              mobile: updatedDraft.mobile || '',
+              items: updatedDraft.items,
+            },
+          }
+          setActiveChatbotFlow((prev) =>
+            prev?.flow === 'order' ? { ...prev, data: updatedFlowState.data } : updatedFlowState
+          )
+          const summaryBody =
+            summaryLines.length > 0
+              ? summaryLines.join('\n')
+              : `• Product: ${currentQty} × ${currentSku}`
+          setMessages((prev) => {
+            const next = prev.map((m) => {
+              if (draftRef.msgId && m.id === draftRef.msgId) {
+                return {
+                  ...m,
+                  ...(m.type === 'order_draft' ? { data: updatedDraft } : {}),
+                  ...(m.flowState ? { flowState: updatedFlowState } : {}),
+                }
+              }
+              return m
+            })
+            return [
+              ...next,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `📦 **Confirm Order Booking — Draft Updated for ${updatedDraft.clientName || 'Customer'}**\n${summaryBody}\n• **Rate**: ₹${currentRate} / unit\n\nTap **Confirm Order Now** or **Open Form** on the updated card above.`,
+                type: 'order_draft_updated',
+                data: { draftMsgId: draftRef.msgId || null },
+                timestamp: new Date(),
+              },
+            ]
+          })
+        }
+
+        const resolveTargetSavedOrder = (targetClientName, { includeInactive = false } = {}) => {
+          const candidateOrders = includeInactive
+            ? (orders || [])
+            : (orders || []).filter((o) => {
+                const st = (o.status || '').toLowerCase()
+                return st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
+              })
+          // If the latest turn is an unconfirmed draft and user did not specify another client, keep editing that draft
+          const recentDraftRef = findActiveUnplacedOrderDraft()
+          const latestMsg = Array.isArray(messages) && messages.length > 0 ? messages[messages.length - 1] : null
+          if (
+            !includeInactive &&
+            recentDraftRef &&
+            latestMsg &&
+            (latestMsg.id === recentDraftRef.msgId || latestMsg.type === 'order_draft' || latestMsg.type === 'order_draft_updated')
+          ) {
+            const draftName = String(recentDraftRef.draft?.clientName || '').toLowerCase().trim()
+            const qClient = String(targetClientName || '').toLowerCase().trim()
+            if (!qClient || !draftName || draftName.includes(qClient) || qClient.includes(draftName)) {
+              return null
+            }
+          }
+          let found = null
+          if (targetClientName) {
+            const normName = targetClientName.toLowerCase().trim()
+            found = candidateOrders.find((o) => {
+              const directName = String(o.clientName || o.name || '').toLowerCase()
+              if (directName && directName.includes(normName)) return true
+              if (o.clientId) {
+                const linked = (clients || []).find((c) => c.id === o.clientId)
+                const linkedName = String(linked?.displayName || linked?.name || '').toLowerCase()
+                if (linkedName && linkedName.includes(normName)) return true
+              }
+              return false
+            })
+          }
+          if (!found && Array.isArray(messages)) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+              const m = messages[i]
+              if (m.type === 'orders_list' && Array.isArray(m.data?.orders) && m.data.orders.length > 0) {
+                found = m.data.orders[0]
                 break
               }
-              if (m.type === 'order_draft' && m.data) {
-                activeOrderDraft = m.data
+              if (m.data?.order && m.data.order.id) {
+                found = m.data.order
                 break
               }
             }
           }
+          if (!found && resData.data?.order?.id) {
+            found = resData.data.order
+          }
+          return found
         }
 
-        if (!targetOrder && activeOrderDraft) {
+        if (resData.type === 'update_date') {
+          const { clientName, targetDate, targetDateLabel } = resData.data || {}
+          const targetOrder = resolveTargetSavedOrder(clientName)
+          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+          if (draftRef && targetDate) {
+            applyDraftUpdateInPlace(
+              draftRef,
+              { date: targetDate, deliveryDate: targetDate },
+              [`• 📅 Date: **${targetDateLabel || targetDate}**`]
+            )
+            return
+          }
+
+          if (targetOrder?.id && targetDate) {
+            try {
+              await updateOrder(targetOrder.id, {
+                date: targetDate,
+                deliveryDate: targetDate,
+              })
+              toast.success(`Rescheduled to ${targetDateLabel || targetDate}!`)
+            } catch (e) {
+              console.error('Failed to update order date:', e)
+            }
+          }
+
+          const name = targetOrder?.clientName || targetOrder?.name || clientName || 'Customer'
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `📅 Rescheduled delivery for **${name}** to **${targetDateLabel || targetDate}** ✓`,
+              type: 'update_date',
+              data: { order: targetOrder, targetDate, targetDateLabel },
+              chips: [
+                { label: `Rescheduled to ${targetDateLabel || targetDate} ✓`, action: 'view_orders' },
+                { label: 'View Orders', action: 'view_orders' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        if (resData.type === 'update_time') {
+          const { clientName, time } = resData.data || {}
+          const targetOrder = resolveTargetSavedOrder(clientName)
+          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+          if (draftRef && time) {
+            const normTime = normalizeTimeToHHmm(time, time)
+            applyDraftUpdateInPlace(
+              draftRef,
+              { time: normTime, deliveryTime: String(time).trim() },
+              [`• ⏰ Time: **${String(time).trim()}**`]
+            )
+            return
+          }
+
+          if (targetOrder?.id && time) {
+            try {
+              await updateOrder(targetOrder.id, {
+                time: normalizeTimeToHHmm(time, time),
+                deliveryTime: time,
+              })
+              toast.success(`Delivery time updated to ${time}!`)
+            } catch (e) {
+              console.error('Failed to update order time:', e)
+            }
+          }
+
+          const name = targetOrder?.clientName || targetOrder?.name || clientName || 'Customer'
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `⏰ Updated delivery time for **${name}** to **${time}** ✓`,
+              type: 'update_time',
+              data: { order: targetOrder, time },
+              chips: [
+                { label: `Time ${time} ✓`, action: 'view_orders' },
+                { label: 'View Orders', action: 'view_orders' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        // edit_order / order_edit
+        const { clientName, changes, fieldToUpdate, newValue } = resData.data || {}
+        const isDeleteIntent =
+          Boolean(resData.data?.deletePermanent) ||
+          String(fieldToUpdate || '').toLowerCase().trim() === 'delete'
+        const targetOrder = resolveTargetSavedOrder(clientName, { includeInactive: isDeleteIntent })
+        const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+
+        if (!targetOrder && draftRef) {
+          const activeOrderDraft = draftRef.draft
           const incoming = { ...(resData.data?.updates || {}) }
           if (fieldToUpdate && newValue !== undefined && String(newValue).trim() !== '') {
             const f = String(fieldToUpdate).toLowerCase().trim()
@@ -4702,6 +7616,8 @@ export default function AiAssistantDrawer({
             else if (['date', 'deliverydate'].includes(f)) incoming.deliveryDate = newValue
             else if (['time', 'deliverytime'].includes(f)) incoming.deliveryTime = newValue
             else if (['location', 'address', 'venue', 'plot', 'place'].includes(f)) incoming.location = newValue
+            else if (['maplink', 'map_link', 'googlemap', 'map'].includes(f)) incoming.mapLink = newValue
+            else if (['deliverycontactperson', 'deliverycontact', 'contactperson', 'contact'].includes(f)) incoming.deliveryContactPerson = newValue
             else if (['sku', 'product', 'item'].includes(f)) incoming.sku = newValue
             else if (f === 'confirm' || (f === 'status' && String(newValue).toLowerCase() === 'confirmed')) incoming.status = 'Confirmed'
             else if (f === 'cancel' || (f === 'status' && String(newValue).toLowerCase() === 'cancelled')) incoming.status = 'cancelled'
@@ -4710,10 +7626,10 @@ export default function AiAssistantDrawer({
 
           if (changes) {
             const ch = String(changes).toLowerCase().trim()
-            if (ch.includes('cancel') || ch.includes('delete') || ch.includes('discard')) {
+            if (ch.includes('cancel order') || ch.includes('discard draft') || ch.includes('delete draft')) {
               incoming.status = 'cancelled'
             }
-            if (ch.includes('confirm') || ch.includes('book') || ch.includes('save')) {
+            if (ch.includes('confirm order') || ch.includes('place order now')) {
               incoming.status = 'Confirmed'
             }
           }
@@ -4736,52 +7652,62 @@ export default function AiAssistantDrawer({
           }
 
           const patch = {}
+          const summaryLines = []
           if (incoming.deliveryDate || incoming.date) {
-            patch.date = incoming.deliveryDate || incoming.date
-            patch.deliveryDate = incoming.deliveryDate || incoming.date
+            const dVal = incoming.deliveryDate || incoming.date
+            patch.date = dVal
+            patch.deliveryDate = dVal
+            summaryLines.push(`• 📅 Date: **${dVal}**`)
           }
-          if (incoming.qty) patch.qty = Number(incoming.qty)
-          if (incoming.rate) patch.rate = Number(incoming.rate)
+          if (incoming.deliveryTime || incoming.time) {
+            const rawT = String(incoming.deliveryTime || incoming.time).trim()
+            patch.time = normalizeTimeToHHmm(rawT, rawT)
+            patch.deliveryTime = rawT
+            summaryLines.push(`• ⏰ Time: **${rawT}**`)
+          }
+          if (incoming.qty) {
+            patch.qty = Number(incoming.qty)
+            summaryLines.push(`• 📦 Quantity: **${patch.qty} boxes**`)
+          }
+          if (incoming.rate) {
+            patch.rate = Number(incoming.rate)
+            summaryLines.push(`• 💰 Rate: **₹${patch.rate}/box**`)
+          }
           if (incoming.location || incoming.address) {
-            patch.address = incoming.location || incoming.address
-            patch.location = incoming.location || incoming.address
+            const locVal = incoming.location || incoming.address
+            patch.address = locVal
+            patch.location = locVal
+            summaryLines.push(`• 📍 Delivery: **${locVal}**`)
           }
-          if (incoming.sku) patch.sku = incoming.sku
-
-          const currentQty = Number(
-            patch.qty !== undefined
-              ? patch.qty
-              : activeOrderDraft.qty ||
-                activeOrderDraft.totalQty ||
-                activeOrderDraft.items?.[0]?.qty ||
-                30
-          )
-          const currentRate = Number(
-            patch.rate !== undefined
-              ? patch.rate
-              : activeOrderDraft.rate ||
-                activeOrderDraft.items?.[0]?.rate ||
-                130
-          )
-          const currentSku =
-            patch.sku ||
-            activeOrderDraft.sku ||
-            activeOrderDraft.items?.[0]?.sku ||
-            'Anjani 200ml'
-          const totalAmount = currentQty * currentRate
-
-          const updatedDraft = {
-            ...activeOrderDraft,
-            ...patch,
-            qty: currentQty,
-            totalQty: currentQty,
-            rate: currentRate,
-            sku: currentSku,
-            totalAmount: totalAmount,
-            items: [{ sku: currentSku, qty: currentQty, rate: currentRate }],
+          if (incoming.mapLink) {
+            patch.mapLink = String(incoming.mapLink).trim()
+            summaryLines.push(`• 🗺️ Map Link updated`)
+          }
+          if (incoming.deliveryContactPerson !== undefined) {
+            patch.deliveryContactPerson = String(incoming.deliveryContactPerson || '').trim()
+            summaryLines.push(`• 👤 Delivery Contact: **${patch.deliveryContactPerson || 'Cleared'}**`)
+          }
+          if (incoming.sku) {
+            const skuMeta = findMatchingSku(incoming.sku).sku || getSkuMeta(incoming.sku)
+            patch.sku = skuMeta.label
+            summaryLines.push(`• 💧 SKU: **${patch.sku}**`)
           }
 
           if (incoming.status === 'Confirmed') {
+            const currentQty = Number(patch.qty ?? activeOrderDraft.qty ?? activeOrderDraft.totalQty ?? activeOrderDraft.items?.[0]?.qty ?? 30)
+            const currentRate = Number(patch.rate ?? activeOrderDraft.rate ?? activeOrderDraft.items?.[0]?.rate ?? 130)
+            const rawCurrentSku = patch.sku || activeOrderDraft.sku || activeOrderDraft.items?.[0]?.sku || 'Anjani 200ml'
+            const currentSku = (findMatchingSku(rawCurrentSku).sku || getSkuMeta(rawCurrentSku)).label
+            const updatedDraft = {
+              ...activeOrderDraft,
+              ...patch,
+              qty: currentQty,
+              totalQty: currentQty,
+              rate: currentRate,
+              sku: currentSku,
+              totalAmount: currentQty * currentRate,
+              items: [{ sku: currentSku, qty: currentQty, rate: currentRate }],
+            }
             const saveRes = await executeFlowSave('order', updatedDraft, {
               addOrder,
               addPayment,
@@ -4792,6 +7718,10 @@ export default function AiAssistantDrawer({
               sendStaffJobFollowUp,
               jobs,
             })
+            if (draftRef.msgId && saveRes?.result) {
+              setPlacedOrders((prev) => ({ ...prev, [draftRef.msgId]: saveRes.result }))
+              markAiDraftPlaced?.(draftRef.msgId, saveRes.result)
+            }
             setActiveChatbotFlow(null)
             const menu = getMainMenuMessage()
             setMessages((prev) => [
@@ -4809,30 +7739,7 @@ export default function AiAssistantDrawer({
             return
           }
 
-          const updatedState = {
-            flow: 'order',
-            step: 'confirm',
-            data: updatedDraft,
-            isConfirmation: true,
-            text: `📦 **Confirm Order Booking**\n\n• **Customer**: ${updatedDraft.clientName}\n• **Product**: ${currentQty} × ${currentSku}\n• **Rate**: ₹${currentRate} / unit\n• **Total Amount**: ₹${totalAmount.toLocaleString('en-IN')}\n• **Date**: 📅 **${updatedDraft.date || updatedDraft.deliveryDate}**\n• **Delivery**: ${updatedDraft.address || updatedDraft.location}\n• **Status**: Pending Delivery\n\nTap **Confirm Order** to book now:`,
-            chips: [
-              { label: '✅ Confirm & Book Order', action: 'save', isPrimary: true },
-              { label: '📅 Change Date', action: 'change_date' },
-              { label: '❌ Cancel', action: 'cancel', isDestructive: true },
-            ],
-          }
-          setActiveChatbotFlow(updatedState)
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: 'asst-' + Date.now(),
-              sender: 'assistant',
-              text: updatedState.text,
-              chips: updatedState.chips,
-              flowState: updatedState,
-              timestamp: new Date(),
-            },
-          ])
+          applyDraftUpdateInPlace(draftRef, patch, summaryLines)
           return
         }
 
@@ -4842,6 +7749,33 @@ export default function AiAssistantDrawer({
           const currentDate = targetOrder.deliveryDate || targetOrder.date || 'Today'
           const currentTime = targetOrder.deliveryTime || targetOrder.time || '11 AM'
           const currentLoc = targetOrder.address || targetOrder.location || 'Vadodara'
+
+          const wantsPermanentDelete =
+            Boolean(resData.data?.deletePermanent) ||
+            String(fieldToUpdate || '').toLowerCase().trim() === 'delete'
+          if (wantsPermanentDelete) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `⚠️ **Confirm Permanent Order Deletion**\n• Customer: **${name}**\n• Quantity: **${currentQty} boxes** • Date: **${currentDate}**\n\nTap below to permanently delete this order record (stock will reverse automatically if already delivered):`,
+                type: 'order_delete_confirm',
+                chips: [
+                  {
+                    label: '🗑️ Confirm Delete Order',
+                    action: 'confirm_delete_order',
+                    data: { orderId: targetOrder.id, clientName: name },
+                    isPrimary: true,
+                  },
+                  { label: '❌ Cancel Order Status Only', value: `cancel order for ${name}` },
+                  { label: 'View Orders', action: 'view_orders' },
+                ],
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
 
           const patch = {}
           const appliedChanges = []
@@ -4856,6 +7790,8 @@ export default function AiAssistantDrawer({
             else if (['date', 'deliverydate'].includes(f)) incoming.deliveryDate = newValue
             else if (['time', 'deliverytime'].includes(f)) incoming.deliveryTime = newValue
             else if (['location', 'address', 'venue', 'plot', 'place'].includes(f)) incoming.location = newValue
+            else if (['maplink', 'map_link', 'googlemap', 'map'].includes(f)) incoming.mapLink = newValue
+            else if (['deliverycontactperson', 'deliverycontact', 'contactperson', 'contact'].includes(f)) incoming.deliveryContactPerson = newValue
             else if (['sku', 'product', 'item'].includes(f)) incoming.sku = newValue
             else if (['paymentmode', 'payment'].includes(f)) incoming.paymentMode = newValue
             else if (['notes', 'note', 'instructions'].includes(f)) incoming.notes = newValue
@@ -4929,11 +7865,20 @@ export default function AiAssistantDrawer({
             }
           }
 
+          if (incoming.mapLink) {
+            const mLink = String(incoming.mapLink).trim()
+            if (mLink) {
+              patch.mapLink = mLink
+              appliedChanges.push(`🗺️ Google Map Location updated`)
+            }
+          }
+
           if (incoming.sku) {
-            const s = String(incoming.sku).trim()
-            if (s) {
-              patch.sku = s
-              appliedChanges.push(`🏷️ Product: **${s}**`)
+            const rawS = String(incoming.sku).trim()
+            if (rawS) {
+              const canonicalS = (findMatchingSku(rawS).sku || getSkuMeta(rawS)).label
+              patch.sku = canonicalS
+              appliedChanges.push(`🏷️ Product: **${canonicalS}**`)
             }
           }
 
@@ -4951,6 +7896,12 @@ export default function AiAssistantDrawer({
               patch.notes = n
               appliedChanges.push(`📝 Notes: **${n}**`)
             }
+          }
+
+          if (incoming.deliveryContactPerson !== undefined) {
+            const dc = String(incoming.deliveryContactPerson || '').trim()
+            patch.deliveryContactPerson = dc
+            appliedChanges.push(dc ? `👤 Delivery Contact: **${dc}**` : '👤 Delivery Contact cleared')
           }
 
           if (incoming.status) {
@@ -5056,94 +8007,227 @@ export default function AiAssistantDrawer({
           ])
         }
       } else if (resData.type === 'mark_orders_delivered') {
-        const { clientNames = [], targetDate } = resData.data || {}
+        const { clientNames = [], targetDate, sequential } = resData.data || {}
         const namesToProcess = Array.isArray(clientNames) ? clientNames : (clientNames ? [clientNames] : [])
-        const markedClients = []
         const skippedDetails = []
 
         const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
         const effectiveDate = targetDate || istToday
 
-        for (const cName of namesToProcess) {
-          const norm = (cName || '').toLowerCase().trim()
-          // Strictly match open orders for this client on the effective target date
-          const clientMatches = (orders || []).filter((o) => {
-            const st = (o.status || '').toLowerCase()
-            const isOpen = st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
-            const oName = (o.clientName || o.name || '').toLowerCase()
-            if (!isOpen || !oName.includes(norm)) return false
-            const od = o.deliveryDate || o.date || o.orderDate || ''
-            return od.startsWith(effectiveDate)
-          })
+        const isOpenOnEffectiveDate = (o) => {
+          const st = (o.status || '').toLowerCase()
+          const isOpen = st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
+          return isOpen && getEffectiveOrderDate(o).startsWith(effectiveDate)
+        }
 
-          if (clientMatches.length > 0) {
-            for (const match of clientMatches) {
-              try {
-                await updateOrder(match.id, {
-                  status: 'Delivered',
-                  deliveredAt: new Date().toISOString(),
-                })
-                markedClients.push(match.clientName || cName)
-              } catch (err) {
-                console.error('Failed to mark order as delivered:', err)
+        const openOnDateOrders = (orders || []).filter(isOpenOnEffectiveDate)
+
+        // Check if an interactive one-by-one sequence is already active
+        const prevSequentialMsg = [...(messages || [])]
+          .reverse()
+          .find((m) => m.sender === 'assistant' && m.type === 'mark_orders_delivered' && m.data?.isSequential)
+
+        const candidateOrders = []
+        const seenIds = new Set()
+
+        if (namesToProcess.length > 0) {
+          for (const cName of namesToProcess) {
+            const norm = (cName || '').toLowerCase().trim()
+            const clientMatches = openOnDateOrders.filter((o) =>
+              (o.clientName || o.name || '').toLowerCase().includes(norm),
+            )
+            if (clientMatches.length > 0) {
+              for (const match of clientMatches) {
+                if (!seenIds.has(match.id)) {
+                  seenIds.add(match.id)
+                  candidateOrders.push(match)
+                }
+              }
+            } else {
+              const otherOpenOrders = (orders || []).filter((o) => {
+                const st = (o.status || '').toLowerCase()
+                const isOpen = st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
+                const oName = (o.clientName || o.name || '').toLowerCase()
+                return isOpen && oName.includes(norm)
+              })
+              if (otherOpenOrders.length > 0) {
+                const dates = [...new Set(otherOpenOrders.map((o) => getEffectiveOrderDate(o) || 'other date'))].join(', ')
+                skippedDetails.push(`**${cName}** has open order for **${dates}**, but none for **${effectiveDate}**`)
+              } else {
+                skippedDetails.push(`No open pending orders found for **${cName}**`)
               }
             }
-          } else {
-            // Check if open orders exist on other dates (e.g. tomorrow) to avoid silent wrong deliveries
-            const otherOpenOrders = (orders || []).filter((o) => {
-              const st = (o.status || '').toLowerCase()
-              const isOpen = st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
-              const oName = (o.clientName || o.name || '').toLowerCase()
-              return isOpen && oName.includes(norm)
-            })
-            if (otherOpenOrders.length > 0) {
-              const dates = [...new Set(otherOpenOrders.map((o) => o.deliveryDate || o.date || 'other date'))].join(', ')
-              skippedDetails.push(`**${cName}** has open order for **${dates}**, but none for **${effectiveDate}**`)
-            } else {
-              skippedDetails.push(`No open pending orders found for **${cName}**`)
+          }
+        } else if (sequential) {
+          // Resolve remaining queue from active sequence or most recent shown orders_list
+          const prevQueueIds = Array.isArray(prevSequentialMsg?.data?.remainingOrderIds)
+            ? prevSequentialMsg.data.remainingOrderIds
+            : []
+          const recentListMsg = [...(messages || [])]
+            .reverse()
+            .find((m) => m.type === 'orders_list' && Array.isArray(m.data?.orders) && m.data.orders.length > 0)
+          const preferredIds =
+            prevQueueIds.length > 0
+              ? prevQueueIds
+              : (recentListMsg?.data?.orders || []).map((o) => o.id).filter(Boolean)
+
+          if (preferredIds.length > 0) {
+            for (const id of preferredIds) {
+              const match = openOnDateOrders.find((o) => o.id === id)
+              if (match && !seenIds.has(match.id)) {
+                seenIds.add(match.id)
+                candidateOrders.push(match)
+              }
             }
+          }
+          if (candidateOrders.length === 0) {
+            openOnDateOrders.forEach((o) => {
+              if (!seenIds.has(o.id)) {
+                seenIds.add(o.id)
+                candidateOrders.push(o)
+              }
+            })
           }
         }
 
-        const distinctMarked = [...new Set(markedClients)]
-        if (distinctMarked.length > 0) {
-          toast.success(`Marked ${distinctMarked.join(' & ')} as Delivered!`)
-          let replyText = `✅ Marked today's (${effectiveDate}) order${distinctMarked.length > 1 ? 's' : ''} for **${distinctMarked.join('** and **')}** as **Delivered**! 🚚💨`
-          if (skippedDetails.length > 0) {
-            replyText += `\n\n⚠️ ${skippedDetails.join('\n⚠️ ')}`
+        const isSingleTargetInActiveSequence =
+          Boolean(prevSequentialMsg) &&
+          candidateOrders.length === 1 &&
+          (prevSequentialMsg.data?.remainingOrderIds || []).includes(candidateOrders[0].id)
+
+        const isStepByStep = Boolean(sequential) || isSingleTargetInActiveSequence
+
+        if (candidateOrders.length > 0) {
+          const ordersToMarkNow = isStepByStep ? [candidateOrders[0]] : candidateOrders
+          const markedClients = []
+          const markedIds = new Set()
+
+          for (const match of ordersToMarkNow) {
+            try {
+              await updateOrder(match.id, {
+                status: 'Delivered',
+                deliveredAt: new Date().toISOString(),
+              })
+              markedIds.add(match.id)
+              markedClients.push(match.clientName || match.name || 'Customer')
+            } catch (err) {
+              console.error('Failed to mark order as delivered:', err)
+            }
           }
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: 'asst-' + Date.now(),
-              sender: 'assistant',
-              text: replyText,
-              type: 'mark_orders_delivered',
-              chips: [
-                { label: '📦 View Remaining Orders', action: 'query_orders' },
-                { label: '📊 Check Stock', action: 'query_stock' },
-              ],
-              timestamp: new Date(),
-            },
-          ])
+
+          const distinctMarked = [...new Set(markedClients)]
+          if (distinctMarked.length > 0) {
+            toast.success(`Marked ${distinctMarked.join(' & ')} as Delivered!`)
+
+            // Determine remaining open orders for content-aware next step
+            const remainingPool =
+              candidateOrders.length > 1 && isStepByStep
+                ? candidateOrders.slice(1)
+                : isSingleTargetInActiveSequence
+                  ? (prevSequentialMsg.data?.remainingOrderIds || [])
+                      .filter((id) => !markedIds.has(id))
+                      .map((id) => openOnDateOrders.find((o) => o.id === id))
+                      .filter(Boolean)
+                  : openOnDateOrders.filter((o) => !markedIds.has(o.id))
+
+            const firstMarked = ordersToMarkNow[0]
+            const firstName = distinctMarked[0]
+            const firstQty = firstMarked.totalQty || firstMarked.qty || firstMarked.items?.[0]?.qty || 0
+            const firstSku = firstMarked.sku || firstMarked.items?.[0]?.sku || 'boxes'
+
+            let replyText = ''
+            let contextualFollowUps = []
+
+            if (isStepByStep) {
+              if (remainingPool.length > 0) {
+                const nextOrd = remainingPool[0]
+                const nextName = nextOrd.clientName || nextOrd.name || 'Next Customer'
+                const nextQty = nextOrd.totalQty || nextOrd.qty || nextOrd.items?.[0]?.qty || 0
+                const nextSku = nextOrd.sku || nextOrd.items?.[0]?.sku || 'boxes'
+                const nextTime = nextOrd.deliveryTime || nextOrd.time ? ` • ${nextOrd.deliveryTime || nextOrd.time}` : ''
+                replyText = `✅ Marked **${firstName}** (${firstQty} ${firstSku}) for **${effectiveDate}** as **Delivered**! 🚚💨\n\n⏭️ **Next (${remainingPool.length} remaining):** **${nextName}** (${nextQty} ${nextSku}${nextTime})\nWould you like me to mark **${nextName}** delivered next?`
+                contextualFollowUps = [
+                  `Mark ${nextName} delivered`,
+                  ...(remainingPool.length > 1 ? [`Mark remaining ${remainingPool.length} delivered`] : []),
+                  `Record payment from ${firstName}`,
+                ].slice(0, 3)
+              } else {
+                replyText = `✅ Marked **${firstName}** (${firstQty} ${firstSku}) for **${effectiveDate}** as **Delivered**! 🚚💨\n🎉 All deliveries for **${effectiveDate}** are completed.`
+                contextualFollowUps = [
+                  `Record payment from ${firstName}`,
+                  `Check ${firstName} dues`,
+                  'Check stock',
+                ]
+              }
+            } else {
+              replyText = `✅ Marked today's (${effectiveDate}) order${distinctMarked.length > 1 ? 's' : ''} for **${distinctMarked.join('** and **')}** as **Delivered**! 🚚💨`
+              if (skippedDetails.length > 0) {
+                replyText += `\n\n⚠️ ${skippedDetails.join('\n⚠️ ')}`
+              }
+              contextualFollowUps =
+                remainingPool.length > 0
+                  ? [
+                      `Mark ${remainingPool[0].clientName || remainingPool[0].name} delivered`,
+                      `Record payment from ${firstName}`,
+                      'Check stock',
+                    ]
+                  : [
+                      `Record payment from ${firstName}`,
+                      `Check ${firstName} dues`,
+                      'Check stock',
+                    ]
+            }
+
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: replyText,
+                type: 'mark_orders_delivered',
+                followUps: contextualFollowUps,
+                data: {
+                  isSequential: isStepByStep && remainingPool.length > 0,
+                  markedIds: [...markedIds],
+                  remainingOrderIds: remainingPool.map((o) => o.id),
+                  targetDate: effectiveDate,
+                },
+                timestamp: new Date(),
+              },
+            ])
+          }
         } else {
           setMessages((prev) => [
             ...prev,
             {
               id: 'asst-' + Date.now(),
               sender: 'assistant',
-              text: `Could not find open pending orders for **${namesToProcess.join(', ')}** for today (${effectiveDate}).\n\n${skippedDetails.map((d) => `ℹ️ ${d}`).join('\n')}`,
+              text:
+                namesToProcess.length > 0
+                  ? `Could not find open pending orders for **${namesToProcess.join(', ')}** for today (${effectiveDate}).\n\n${skippedDetails.map((d) => `ℹ️ ${d}`).join('\n')}`
+                  : `No open pending deliveries found for **${effectiveDate}**.`,
               type: 'mark_orders_delivered',
-              chips: [
-                { label: '📦 View All Orders', action: 'query_orders' },
-              ],
+              followUps: ['Open orders for today?', 'Check stock'],
               timestamp: new Date(),
             },
           ])
         }
       } else if (resData.type === 'order_create' || resData.type === 'order_draft') {
-        const draftData = resData.data || {}
-        const clientMatch = draftData.clientName ? findMatchingClient(draftData.clientName, clients)?.client : null
+        const draftData = { ...(resData.data || {}) }
+        const draftMobile = draftData.mobile || draftData.clientMobile || ''
+        let clientMatch = (draftData.clientName || draftMobile)
+          ? findMatchingClient(draftData.clientName || '', clients, draftMobile ? { mobile: draftMobile } : {})?.client
+          : null
+        if (!filePayload && clientMatch && query) {
+          const surnameConflictName = detectSurnameOnlySubstitution(
+            query,
+            clientMatch.displayName || clientMatch.name
+          )
+          if (surnameConflictName) {
+            clientMatch = null
+            draftData.clientName = surnameConflictName
+          }
+        }
         const rawClient = (draftData.clientName || '').toLowerCase().trim()
         const isPlaceholderClient = !rawClient || rawClient === 'customer' || rawClient === 'client'
 
@@ -5167,26 +8251,76 @@ export default function AiAssistantDrawer({
           return
         }
 
+        const mapInputText = [draftData.mapLink, draftData.location, draftData.address, query].filter(Boolean).join(' ')
+        const parsedOrderMap = parseGoogleMapsLocation(mapInputText)
+        const resolvedMapLink = draftData.mapLink || parsedOrderMap?.mapLink || ''
+        const resolvedOrderLocation = draftData.location || draftData.address || resolvedMapLink || clientMatch?.address || ''
+        const resolvedOrderAddress = draftData.address || draftData.location || resolvedMapLink || clientMatch?.address || ''
+
+        const istTodayFallback = getIstTodayStr()
+        const fallbackSkuMeta = findMatchingSku(draftData.sku || 'Anjani 200ml').sku || getSkuMeta(draftData.sku || 'Anjani 200ml')
+        const resolveClientItemRate = (skuLabel, explicitRate) => {
+          if (Number(explicitRate) > 0) return Number(explicitRate)
+          if (Number(draftData.rate) > 0) return Number(draftData.rate)
+          if (clientMatch?.skuRates && Number(clientMatch.skuRates[skuLabel]) > 0) {
+            return Number(clientMatch.skuRates[skuLabel])
+          }
+          if (Number(clientMatch?.agreedRate || clientMatch?.rate) > 0) {
+            return Number(clientMatch.agreedRate || clientMatch.rate)
+          }
+          return Number(getSkuMeta(skuLabel)?.defaultRate) || 130
+        }
+        const rawItems =
+          Array.isArray(draftData.items) && draftData.items.length > 0
+            ? draftData.items
+            : [{ sku: fallbackSkuMeta.label, qty: Number(draftData.qty) || 10, rate: draftData.rate }]
+        const normalizedOrderItems = rawItems.map((it) => {
+          const meta = findMatchingSku(it.sku || draftData.sku || 'Anjani 200ml').sku || getSkuMeta(it.sku || draftData.sku || 'Anjani 200ml')
+          const qtyVal = Number(it.qty) || Number(draftData.qty) || 10
+          const rateVal = resolveClientItemRate(meta.label, it.rate)
+          return {
+            ...it,
+            sku: meta.label,
+            qty: qtyVal,
+            rate: rateVal,
+            unit: it.unit || meta.unit || 'Box',
+            amount: qtyVal * rateVal,
+          }
+        })
+        const primarySkuLabel = normalizedOrderItems[0]?.sku || fallbackSkuMeta.label
+        const totalOrderQty = normalizedOrderItems.reduce((s, it) => s + Number(it.qty || 0), 0)
+        const primaryOrderRate = Number(normalizedOrderItems[0]?.rate) || resolveClientItemRate(primarySkuLabel, draftData.rate)
+        const totalOrderAmt = normalizedOrderItems.reduce(
+          (s, it) => s + (Number(it.qty || 0) * Number(it.rate || primaryOrderRate)),
+          0,
+        )
+
         const draftOrder = {
           clientId: clientMatch?.id || '',
           clientName: clientMatch?.displayName || clientMatch?.name || draftData.clientName || 'Customer',
           mobile: clientMatch?.mobile || draftData.mobile || '',
-          date: draftData.deliveryDate || draftData.date || new Date().toISOString().split('T')[0],
-          deliveryDate: draftData.deliveryDate || draftData.date || new Date().toISOString().split('T')[0],
+          date: draftData.deliveryDate || draftData.date || istTodayFallback,
+          deliveryDate: draftData.deliveryDate || draftData.date || istTodayFallback,
           time: draftData.time || '11 AM',
           deliveryTime: draftData.time || '11 AM',
-          location: draftData.location || draftData.address || clientMatch?.address || '',
-          address: draftData.address || draftData.location || clientMatch?.address || '',
-          items: Array.isArray(draftData.items) && draftData.items.length > 0
-            ? draftData.items
-            : [{ sku: 'Anjani 200ml', qty: Number(draftData.qty) || 10, rate: Number(draftData.rate) || 130 }],
-          rate: Number(draftData.rate) || 130,
-          totalQty: Array.isArray(draftData.items)
-            ? draftData.items.reduce((s, it) => s + Number(it.qty || 0), 0)
-            : Number(draftData.qty) || 10,
-          totalAmount: Array.isArray(draftData.items)
-            ? draftData.items.reduce((s, it) => s + (Number(it.qty || 0) * Number(it.rate || 130)), 0)
-            : (Number(draftData.qty) || 10) * (Number(draftData.rate) || 130),
+          location: resolvedOrderLocation,
+          address: resolvedOrderAddress,
+          deliveryContactPerson: String(
+            draftData.deliveryContactPerson ||
+            draftData.deliveryContact ||
+            draftData.contactPerson ||
+            clientMatch?.contactPerson ||
+            ''
+          ).trim(),
+          mapLink: resolvedMapLink,
+          locationLat: parsedOrderMap?.lat ?? null,
+          locationLng: parsedOrderMap?.lng ?? null,
+          sku: primarySkuLabel,
+          qty: totalOrderQty,
+          items: normalizedOrderItems,
+          rate: primaryOrderRate,
+          totalQty: totalOrderQty,
+          totalAmount: totalOrderAmt,
         }
 
         const orderFlowState = {
@@ -5202,6 +8336,10 @@ export default function AiAssistantDrawer({
             deliveryDate: draftOrder.deliveryDate || draftOrder.date,
             address: draftOrder.address || draftOrder.location || 'Vadodara',
             location: draftOrder.location || draftOrder.address || 'Vadodara',
+            deliveryContactPerson: draftOrder.deliveryContactPerson || '',
+            mapLink: draftOrder.mapLink || '',
+            locationLat: draftOrder.locationLat ?? null,
+            locationLng: draftOrder.locationLng ?? null,
             mobile: draftOrder.mobile || '',
             items: draftOrder.items,
           },
@@ -5218,10 +8356,6 @@ export default function AiAssistantDrawer({
             type: 'order_draft',
             data: draftOrder,
             flowState: orderFlowState,
-            chips: [
-              { label: 'Confirm & Book Order', action: 'book_order', data: draftOrder },
-              { label: 'Edit Draft', action: 'edit_draft', data: draftOrder },
-            ],
             timestamp: new Date(),
           },
         ])
@@ -5326,17 +8460,15 @@ export default function AiAssistantDrawer({
         setMessages((prev) => [...prev, ...newCards])
       } else if (resData.type === 'staff_reminder' || resData.type === 'staff_task') {
         const reminderData = resData.data || {}
-        const staffName = reminderData.staffName || 'Nilesh'
-        const isHitesh = /hitesh/i.test(staffName)
-        const matchedStaff = (staffList || []).find((s) => (s.name || '').toLowerCase().includes(staffName.toLowerCase())) ||
-          (staffList || []).find((s) => (s.id || '').toLowerCase().includes(isHitesh ? 'hitesh' : 'nilesh'))
+        const dir = getAvailableStaffDirectory()
+        const matchedStaff = resolveStaffMemberFromText(reminderData.staffName || query) || dir[0] || null
         const assignedStaff = matchedStaff || {
-          id: isHitesh ? 'hiteshbhai' : 'nilesh',
-          name: isHitesh ? 'Hiteshbhai' : 'Nilesh',
+          id: String(reminderData.staffName || 'staff').toLowerCase().replace(/\s+/g, '_'),
+          name: reminderData.staffName || 'Staff',
           mobile: '',
         }
         const taskText = reminderData.message || reminderData.taskText || resData.text || 'Staff follow-up task'
-        const todayStr = new Date().toISOString().slice(0, 10)
+        const todayStr = getIstTodayStr()
         const staffPhone = assignedStaff.mobile || (staffList || []).find((s) => s.id === assignedStaff.id)?.mobile || ''
 
         setMessages((prev) => [
@@ -5359,23 +8491,342 @@ export default function AiAssistantDrawer({
             timestamp: new Date(),
           },
         ])
+      } else if (resData.type === 'update_staff_task') {
+        const { action, staffName, taskText, taskId, stage, newText, newDueDate, assignedTo } = resData.data || {}
+        const targetAction = action || 'stage'
+        const targetStage = stage || 'complete'
+        const matchedStaff = resolveStaffMemberFromText(staffName || query)
+        const keywords = String(taskText || '').toLowerCase().trim()
+        const activeJobs = (jobs || []).filter((j) => j.stage !== 'complete' && j.stage !== 'archived')
+        const targetJob =
+          (taskId && (jobs || []).find((j) => j.id === taskId)) ||
+          activeJobs.find((j) => {
+            const staffOk = !matchedStaff || j.assignedTo === matchedStaff.id
+            const textOk = !keywords || String(j.text || '').toLowerCase().includes(keywords)
+            return staffOk && textOk
+          }) ||
+          (jobs || []).find((j) => {
+            const staffOk = !matchedStaff || j.assignedTo === matchedStaff.id
+            const textOk = !keywords || String(j.text || '').toLowerCase().includes(keywords)
+            return j.stage !== 'archived' && staffOk && textOk
+          })
+        if (targetJob) {
+          try {
+            if (targetAction === 'archive') {
+              await updateDoc(doc(db, 'Jobs', targetJob.id), {
+                stage: 'archived',
+                updatedAt: serverTimestamp(),
+              })
+              toast.success('Staff task archived!', { icon: '🗄️' })
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `🗄️ **Staff Task Archived**:\n• Staff: **${targetJob.assignedStaffName || matchedStaff?.name || 'Staff'}**\n• Task: *${targetJob.text}*`,
+                  chips: [{ label: 'Staff Tasks', action: 'query_tasks' }],
+                  timestamp: new Date(),
+                },
+              ])
+            } else if (targetAction === 'edit') {
+              const editPatch = { updatedAt: serverTimestamp() }
+              const summaryParts = []
+              if (newText && String(newText).trim()) {
+                editPatch.text = String(newText).trim()
+                summaryParts.push(`• Task: **${editPatch.text}**`)
+              }
+              if (newDueDate && String(newDueDate).trim()) {
+                const parsedDue = new Date(String(newDueDate).trim())
+                if (!Number.isNaN(parsedDue.getTime())) {
+                  editPatch.dueDate = Timestamp.fromDate(parsedDue)
+                  summaryParts.push(`• Due Date: **${String(newDueDate).trim()}**`)
+                }
+              }
+              if (assignedTo && String(assignedTo).trim()) {
+                const reassigned = resolveStaffMemberFromText(assignedTo)
+                if (reassigned) {
+                  editPatch.assignedTo = reassigned.id
+                  editPatch.assignedStaffName = reassigned.name || reassigned.id
+                  if (reassigned.mobile) editPatch.staffPhone = reassigned.mobile
+                  summaryParts.push(`• Reassigned To: **${editPatch.assignedStaffName}**`)
+                }
+              }
+              await updateDoc(doc(db, 'Jobs', targetJob.id), editPatch)
+              toast.success('Staff task updated!', { icon: '✏️' })
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `✏️ **Staff Task Updated**:\n${summaryParts.length > 0 ? summaryParts.join('\n') : `• Task: *${targetJob.text}*`}`,
+                  chips: [{ label: 'Staff Tasks', action: 'query_tasks' }],
+                  timestamp: new Date(),
+                },
+              ])
+            } else if (typeof updateStaffJobStage === 'function') {
+              await updateStaffJobStage(targetJob.id, targetStage)
+              toast.success(`Task marked ${targetStage}!`, { icon: '✅' })
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `✅ **Staff Task Updated (${targetStage})**:\n• Staff: **${targetJob.assignedStaffName || matchedStaff?.name || 'Staff'}**\n• Task: *${targetJob.text}*`,
+                  chips: [{ label: 'Staff Tasks', action: 'query_tasks' }],
+                  timestamp: new Date(),
+                },
+              ])
+            }
+          } catch (err) {
+            toast.error('Failed to update task: ' + err.message)
+          }
+        } else {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: 'Could not find a matching active staff task to update.',
+              chips: [{ label: 'Staff Tasks', action: 'query_tasks' }],
+              timestamp: new Date(),
+            },
+          ])
+        }
+      } else if (resData.type === 'manage_staff') {
+        const { action, staffName, mobile, role, baseSalary, active } = resData.data || {}
+        const dir = getAvailableStaffDirectory()
+
+        if (action === 'list') {
+          const listText =
+            dir.length > 0
+              ? `👥 **Active Staff Directory (${dir.length})**:\n\n` +
+                dir
+                  .map(
+                    (s, idx) =>
+                      `${idx + 1}. **${s.name || s.id}** (${s.role || 'Staff'})${s.mobile ? ` • 📞 ${s.mobile}` : ''}${s.baseSalary ? ` • Salary: ₹${Number(s.baseSalary).toLocaleString('en-IN')}` : ''}${s.active === false ? ' [Inactive]' : ''}`,
+                  )
+                  .join('\n')
+              : '👥 No staff members configured in the directory.'
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: listText,
+              chips: [{ label: 'View Staff & Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        if (action === 'add') {
+          const cleanName = String(staffName || '').trim()
+          if (!cleanName) {
+            toast.error('Staff name is required to add a staff member.')
+            return
+          }
+          try {
+            const cleanMob = Array.from(String(mobile || '')).filter((c) => c >= '0' && c <= '9').join('').slice(-10)
+            const created = await addStaffMember({
+              name: cleanName,
+              mobile: cleanMob,
+              role: role || 'Delivery Staff & Driver',
+              baseSalary: Number(baseSalary) || 15000,
+              active: active !== false,
+            })
+            toast.success(`Added staff member ${created.name}!`, { icon: '✅' })
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text:
+                  `✅ **Staff Member Added**: **${created.name}**\n` +
+                  `• Role: **${created.role}**\n` +
+                  `${created.mobile ? `• Mobile: **${created.mobile}**\n` : ''}` +
+                  `• Base Salary: **₹${Number(created.baseSalary || 0).toLocaleString('en-IN')}**`,
+                chips: [{ label: 'View Staff & Salaries', action: 'view_staff' }],
+                timestamp: new Date(),
+              },
+            ])
+          } catch (err) {
+            toast.error('Failed to add staff member: ' + err.message)
+          }
+          return
+        }
+
+        const matchedStaff = resolveStaffMemberFromText(staffName || query)
+        if (!matchedStaff) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `Could not find a staff member matching **"${staffName || 'unknown'}"**.`,
+              chips: [{ label: 'View Staff & Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        if (action === 'delete') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `⚠️ **Confirm Staff Removal**\nAre you sure you want to delete **${matchedStaff.name || matchedStaff.id}** from the Active Staff Directory?`,
+              chips: [
+                {
+                  label: '🗑️ Confirm Remove Staff',
+                  action: 'confirm_delete_staff',
+                  data: { employeeId: matchedStaff.id, staffName: matchedStaff.name || matchedStaff.id },
+                  isPrimary: true,
+                },
+                { label: 'View Staff & Salaries', action: 'view_staff' },
+              ],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        try {
+          const patch = {}
+          const summaryParts = []
+          if (mobile !== undefined && String(mobile).trim()) {
+            patch.mobile = Array.from(String(mobile)).filter((c) => c >= '0' && c <= '9').join('').slice(-10)
+            summaryParts.push(`• Mobile: **${patch.mobile}**`)
+          }
+          if (role !== undefined && String(role).trim()) {
+            patch.role = String(role).trim()
+            summaryParts.push(`• Role: **${patch.role}**`)
+          }
+          if (baseSalary !== undefined && Number(baseSalary) > 0) {
+            patch.baseSalary = Number(baseSalary)
+            summaryParts.push(`• Base Salary: **₹${patch.baseSalary.toLocaleString('en-IN')}**`)
+          }
+          if (action === 'deactivate' || active === false) {
+            patch.active = false
+            summaryParts.push('• Status: **Inactive**')
+          } else if (active === true) {
+            patch.active = true
+            summaryParts.push('• Status: **Active**')
+          }
+          await updateStaffProfile(matchedStaff.id, patch)
+          toast.success(`Updated profile for ${matchedStaff.name || matchedStaff.id}!`, { icon: '✅' })
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `✅ **Staff Profile Updated: ${matchedStaff.name || matchedStaff.id}**\n${summaryParts.join('\n') || '• Profile saved.'}`,
+              chips: [{ label: 'View Staff & Salaries', action: 'view_staff' }],
+              timestamp: new Date(),
+            },
+          ])
+        } catch (err) {
+          toast.error('Failed to update staff profile: ' + err.message)
+        }
+      } else if (resData.type === 'manage_ai_memory') {
+        const { action, rule, category, memoryId } = resData.data || {}
+        if (action === 'list') {
+          const activeList = (aiMemories || []).filter((m) => m.active !== false)
+          const textBody =
+            activeList.length > 0
+              ? `🧠 **Active AI Business Rules (${activeList.length})**:\n\n` +
+                activeList.map((m, idx) => `${idx + 1}. **${m.rule}** *(${m.category || 'general_rule'})*`).join('\n')
+              : '🧠 No custom AI business rules are saved yet.'
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: textBody,
+              timestamp: new Date(),
+            },
+          ])
+        } else if (action === 'delete') {
+          const qRule = String(rule || '').toLowerCase().trim()
+          const targetMem =
+            (memoryId && (aiMemories || []).find((m) => m.id === memoryId)) ||
+            (aiMemories || []).find((m) => qRule && String(m.rule || '').toLowerCase().includes(qRule))
+          if (targetMem && typeof deleteAiMemory === 'function') {
+            try {
+              await deleteAiMemory(targetMem.id)
+              toast.success('AI rule removed!', { icon: '🗑️' })
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `🗑️ **AI Rule Forgotten**: *"${targetMem.rule}"*`,
+                  timestamp: new Date(),
+                },
+              ])
+            } catch (err) {
+              toast.error('Failed to delete AI rule: ' + err.message)
+            }
+          } else {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `Could not find a matching saved rule for **"${rule || memoryId || 'that rule'}"**.`,
+                timestamp: new Date(),
+              },
+            ])
+          }
+        } else if (rule && typeof addAiMemory === 'function') {
+          try {
+            await addAiMemory({
+              rule: String(rule).trim(),
+              category: category || 'general_rule',
+              source: 'chat_instruction',
+            })
+            toast.success('Business rule saved to AI memory!', { icon: '🧠' })
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: `🧠 **Saved Business Rule**:\n• *"${String(rule).trim()}"*`,
+                timestamp: new Date(),
+              },
+            ])
+          } catch (err) {
+            toast.error('Failed to save AI rule: ' + err.message)
+          }
+        }
       } else if (resData.type === 'accounts_query') {
         const { staffName } = resData.data || {}
         const summary = accountsSummary || {}
-        const nileshBal = Number(summary.nilesh || 0)
-        const hiteshBal = Number(summary.hiteshbhai || 0)
+        const custodyEntries = getCustodyAccountEntries(summary)
         const counterBal = Number(summary.counter || 0)
         const bankBal = Number(summary.bank || 0)
-        const totalStaffCash = nileshBal + hiteshBal
+        const totalStaffCash = custodyEntries.reduce((sum, entry) => sum + entry.balance, 0)
 
         let acctText = ''
-        const staffNameLower = (staffName || '').toLowerCase()
-        if (staffNameLower.includes('nilesh')) {
-          acctText = `💼 **Cash with Nilesh**: **₹${nileshBal.toLocaleString('en-IN')}**\nNilesh currently has ₹${nileshBal.toLocaleString('en-IN')} in delivery cash custody.`
-        } else if (staffNameLower.includes('hitesh')) {
-          acctText = `💼 **Cash with Hiteshbhai**: **₹${hiteshBal.toLocaleString('en-IN')}**\nHiteshbhai currently has ₹${hiteshBal.toLocaleString('en-IN')} in delivery cash custody.`
+        const staffNameLower = String(staffName || '').toLowerCase().trim()
+        const matchedCustody = staffNameLower
+          ? custodyEntries.find(
+              (entry) =>
+                entry.id.toLowerCase() === staffNameLower ||
+                entry.label.toLowerCase().includes(staffNameLower) ||
+                staffNameLower.includes(entry.id.toLowerCase()),
+            )
+          : null
+
+        if (matchedCustody) {
+          acctText = `💼 **Cash with ${matchedCustody.label}**: **₹${matchedCustody.balance.toLocaleString('en-IN')}**\n${matchedCustody.label} currently has ₹${matchedCustody.balance.toLocaleString('en-IN')} in delivery cash custody.`
         } else {
-          acctText = `💼 **Staff Cash Custody & Account Balances**:\n• **Nilesh**: ₹${nileshBal.toLocaleString('en-IN')}\n• **Hiteshbhai**: ₹${hiteshBal.toLocaleString('en-IN')}\n• **Total with Delivery Staff**: ₹${totalStaffCash.toLocaleString('en-IN')}\n• **Counter Cash**: ₹${counterBal.toLocaleString('en-IN')}\n• **Bank / UPI**: ₹${bankBal.toLocaleString('en-IN')}`
+          const staffLines = custodyEntries
+            .map((entry) => `• **${entry.label}**: ₹${entry.balance.toLocaleString('en-IN')}`)
+            .join('\n')
+          acctText = `💼 **Staff Cash Custody & Account Balances**:\n${staffLines ? `${staffLines}\n` : ''}• **Total with Delivery Staff**: ₹${totalStaffCash.toLocaleString('en-IN')}\n• **Counter Cash**: ₹${counterBal.toLocaleString('en-IN')}\n• **Bank / UPI**: ₹${bankBal.toLocaleString('en-IN')}`
         }
 
         setMessages((prev) => [
@@ -5385,7 +8836,7 @@ export default function AiAssistantDrawer({
             sender: 'assistant',
             text: acctText,
             type: 'accounts_summary',
-            data: { balances: summary, totalStaffCash },
+            data: { balances: summary, custodyEntries, totalStaffCash },
             chips: [
               { label: '🤝 Cash Handover', value: 'record cash handover' },
               { label: '💸 Record Expense', value: 'record expense' },
@@ -5395,43 +8846,187 @@ export default function AiAssistantDrawer({
           },
         ])
       } else if (resData.type === 'stock_query') {
-        const summary = stockSummary || {}
-        const lines = WATER_SKUS.map((sku) => {
-          const qty = summary[sku]?.currentStock ?? 0
-          return `• **${sku}**: **${qty}** ${qty === 1 ? 'unit' : 'units'}`
-        }).join('\n')
+        const { sku, movementType, limit: queryLimit, reconcile, statementMonth, exportPdf } = resData.data || {}
+        let didReconcile = false
+        if (reconcile && typeof recalculateStockTotal === 'function') {
+          try {
+            await recalculateStockTotal()
+            didReconcile = true
+            toast.success('Stock totals reconciled from ledger!', { icon: '♻️' })
+          } catch (reconcileErr) {
+            toast.error('Failed to reconcile stock: ' + reconcileErr.message)
+          }
+        }
+        let pdfNote = ''
+        if ((exportPdf || statementMonth) && typeof buildTabularReportPdf === 'function') {
+          try {
+            const monthStr = statementMonth || getIstTodayStr().slice(0, 7)
+            const [y, m] = monthStr.split('-').map(Number)
+            const startMs = new Date(y, m - 1, 1).getTime()
+            const endMs = new Date(y, m, 0, 23, 59, 59, 999).getTime()
+            const allEntries = Array.isArray(stockEntries) ? stockEntries : []
+            let openingBalance = 0
+            const monthlyTxns = []
+            allEntries.forEach((entry) => {
+              const t = entry.date?.toDate ? entry.date.toDate().getTime() : (entry.createdAt?.toDate ? entry.createdAt.toDate().getTime() : new Date(entry.date || entry.createdAt || 0).getTime())
+              const qVal = Number(entry.qty || entry.boxes || entry.quantity) || 0
+              if (t < startMs) openingBalance += qVal
+              else if (t >= startMs && t <= endMs) monthlyTxns.push({ ...entry, _t: t, _q: qVal })
+            })
+            monthlyTxns.sort((a, b) => a._t - b._t)
+            let running = openingBalance
+            const pdfRows = [['-', 'OPENING BALANCE', '-', '-', openingBalance.toLocaleString('en-IN')]]
+            monthlyTxns.forEach((d) => {
+              running += d._q
+              pdfRows.push([
+                new Date(d._t).toLocaleDateString('en-IN'),
+                d.narration || d.note || '-',
+                d._q < 0 ? Math.abs(d._q).toLocaleString('en-IN') : '-',
+                d._q > 0 ? d._q.toLocaleString('en-IN') : '-',
+                running.toLocaleString('en-IN'),
+              ])
+            })
+            pdfRows.push(['-', 'CLOSING BALANCE', '-', '-', running.toLocaleString('en-IN')])
+            const file = buildTabularReportPdf({
+              title: 'Stock Statement',
+              columns: ['Date', 'Description', 'Debit', 'Credit', 'Balance'],
+              rows: pdfRows,
+              metadata: [`Period: ${monthStr}`],
+              columnWidths: [0.18, 0.42, 0.12, 0.12, 0.16],
+              filename: `stock_statement_${monthStr}.pdf`,
+            })
+            await shareOrDownloadPdf(file, `Stock Statement (${monthStr})`)
+            pdfNote = `📄 **Stock Statement PDF generated** (${monthStr})\n\n`
+          } catch (pdfErr) {
+            console.warn('Stock statement PDF generation warning:', pdfErr)
+          }
+        }
+        const stockPayload = buildStockSummaryPayload({
+          skuFilter: sku || 'all',
+          movementType: movementType || '',
+          limitCount: Number(queryLimit) || 0,
+        })
+        if (didReconcile || pdfNote) {
+          stockPayload.text = `${didReconcile ? '♻️ **Stock Reconciled from Ledger**\n\n' : ''}${pdfNote}${stockPayload.text || ''}`
+        }
 
         setMessages((prev) => [
           ...prev,
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: `📊 **Live Warehouse Stock Summary**:\n${lines}\n\n• **Total Units**: **${stockTotal ?? 0}**`,
-            type: 'stock_summary',
-            data: { summary, total: stockTotal },
-            chips: [
-              { label: '📦 Book Order', value: 'book order' },
-              { label: "📦 Today's Orders", action: 'query_orders' },
-              { label: '🚚 Inward Stock', value: 'add 100 boxes 200ml to production' },
-            ],
+            ...stockPayload,
             timestamp: new Date(),
           },
         ])
       } else if (resData.type === 'dues_query') {
-        const { clientName } = resData.data || {}
+        const { clientName, includeOrdersBreakdown } = resData.data || {}
         const clientList = clients || []
         const outstandingClients = clientList
           .filter((c) => Number(c.balance || c.outstanding || 0) > 0)
           .sort((a, b) => Number(b.balance || b.outstanding || 0) - Number(a.balance || a.outstanding || 0))
 
+        // Infer recent customer if follow-up query omitted clientName
+        let effectiveClientName = clientName || ''
+        if (!effectiveClientName && Array.isArray(messages)) {
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const m = messages[i]
+            const candidate =
+              m.data?.clientName ||
+              m.data?.orders?.[0]?.clientName ||
+              m.data?.orders?.[0]?.name ||
+              ''
+            if (candidate) {
+              effectiveClientName = candidate
+              break
+            }
+            if (m.type === 'dues_summary' && m.text) {
+              const foundCli = clientList.find((c) => {
+                const dn = String(c.displayName || '').toLowerCase().trim()
+                const nm = String(c.name || '').toLowerCase().trim()
+                const tLower = m.text.toLowerCase()
+                return (dn && tLower.includes(dn)) || (nm && tLower.includes(nm))
+              })
+              if (foundCli) {
+                effectiveClientName = foundCli.displayName || foundCli.name
+                break
+              }
+            }
+          }
+        }
+
+        const qLower = String(query || '').toLowerCase()
+        const wantsBreakdown =
+          Boolean(includeOrdersBreakdown) ||
+          qLower.includes('box') ||
+          qLower.includes('related to outstanding') ||
+          qLower.includes('unpaid') ||
+          qLower.includes('bill')
+
         const totalDues = outstandingClients.reduce((s, c) => s + Number(c.balance || c.outstanding || 0), 0)
         let duesText = ''
-        if (clientName) {
-          const matched = clientList.find((c) => (c.displayName || c.name || '').toLowerCase().includes(clientName.toLowerCase()))
+        let altDueChips = []
+        if (effectiveClientName) {
+          const matchedCandidates = findMatchingClients(effectiveClientName, clientList)
+          const matched =
+            matchedCandidates[0] ||
+            findMatchingClient(effectiveClientName, clientList)?.client ||
+            clientList.find((c) => (c.displayName || c.name || '').toLowerCase().includes(effectiveClientName.toLowerCase()))
+          if (matchedCandidates.length > 1) {
+            altDueChips = matchedCandidates.slice(1, 3).map((alt) => {
+              const altName = alt.displayName || alt.name
+              return { label: `💳 ${altName}`, value: `${altName} outstanding` }
+            })
+          }
           const bal = Number(matched?.balance || matched?.outstanding || 0)
-          duesText = matched
-            ? `💳 **Outstanding Balance for ${matched.displayName || matched.name}**: **₹${bal.toLocaleString('en-IN')}**`
-            : `💳 No customer found matching "${clientName}".`
+          if (!matched) {
+            duesText = `💳 No customer found matching "${effectiveClientName}".`
+          } else {
+            const clientLabel = matched.displayName || matched.name
+            duesText = `💳 **Outstanding Balance for ${clientLabel}**: **₹${bal.toLocaleString('en-IN')}**`
+
+            if (wantsBreakdown && bal > 0) {
+              const deliveredForClient = (orders || [])
+                .filter((o) => {
+                  const st = String(o.status || '').toLowerCase()
+                  if (st !== 'delivered') return false
+                  if (o.clientId && matched.id && o.clientId === matched.id) return true
+                  const oName = String(o.clientName || o.name || '').toLowerCase()
+                  return oName && (oName.includes(clientLabel.toLowerCase()) || clientLabel.toLowerCase().includes(oName))
+                })
+                .sort((a, b) => String(b.deliveryDate || b.date || '').localeCompare(String(a.deliveryDate || a.date || '')))
+
+              let remainingDue = bal
+              let totalUnpaidBoxes = 0
+              const breakdownLines = []
+
+              for (const ord of deliveredForClient) {
+                if (remainingDue <= 0) break
+                const ordQty = getOrderBoxes(ord)
+                const ordAmt = getOrderTotalAmount(ord)
+                if (ordAmt <= 0 && ordQty <= 0) continue
+                const dStr = ord.deliveryDate || ord.date || ''
+                if (ordAmt <= remainingDue) {
+                  remainingDue -= ordAmt
+                  totalUnpaidBoxes += ordQty
+                  breakdownLines.push(`• **${dStr || 'Order'}**: **${ordQty} boxes** (₹${ordAmt.toLocaleString('en-IN')} unpaid)`)
+                } else {
+                  const approxBoxes = ordAmt > 0 ? Math.round((remainingDue / ordAmt) * ordQty) : 0
+                  totalUnpaidBoxes += approxBoxes
+                  breakdownLines.push(
+                    `• **${dStr || 'Order'}**: ~**${approxBoxes} of ${ordQty} boxes** (₹${remainingDue.toLocaleString('en-IN')} balance of ₹${ordAmt.toLocaleString('en-IN')})`,
+                  )
+                  remainingDue = 0
+                }
+              }
+
+              if (breakdownLines.length > 0) {
+                duesText +=
+                  `\n\n📦 **Estimated Unpaid Bill Boxes (FIFO against ₹${bal.toLocaleString('en-IN')})**: **~${totalUnpaidBoxes.toLocaleString('en-IN')} boxes** across **${breakdownLines.length} recent delivered bill${breakdownLines.length > 1 ? 's' : ''}**:\n` +
+                  breakdownLines.slice(0, 6).join('\n')
+              }
+            }
+          }
         } else {
           const top5 = outstandingClients.slice(0, 5)
           const listLines = top5.map((c) => `• **${c.displayName || c.name}**: ₹${Number(c.balance || c.outstanding || 0).toLocaleString('en-IN')}`).join('\n')
@@ -5446,10 +9041,171 @@ export default function AiAssistantDrawer({
             text: duesText,
             type: 'dues_summary',
             chips: [
+              ...altDueChips,
               { label: '💳 Record Payment', value: 'record payment' },
               { label: '📄 Client Statement', value: 'generate statement' },
               { label: "📦 Today's Orders", action: 'query_orders' },
             ],
+            timestamp: new Date(),
+          },
+        ])
+      } else if (resData.type === 'records_view') {
+        const viewData = resData.data || {}
+        const clientList = clients || []
+        const matched =
+          (viewData.clientId && clientList.find((c) => c.id === viewData.clientId)) ||
+          (viewData.clientName ? findMatchingClient(viewData.clientName, clientList)?.client : null)
+        const resolvedPhone = digitsOnly(
+          viewData.clientMobile || matched?.mobile || matched?.phone || '',
+        ).slice(-10)
+        const resolvedDue =
+          viewData.currentDue !== undefined
+            ? Number(viewData.currentDue)
+            : matched
+              ? Number(matched.balance ?? matched.outstanding ?? 0)
+              : undefined
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: resData.text || '',
+            type: 'records_view',
+            data: {
+              ...viewData,
+              clientId: viewData.clientId || matched?.id || '',
+              clientName: viewData.clientName || matched?.displayName || matched?.name || '',
+              clientMobile: resolvedPhone,
+              clientAddress: matched?.address || '',
+              currentDue: resolvedDue,
+              metrics: Array.isArray(viewData.metrics) ? viewData.metrics : [],
+              rows: Array.isArray(viewData.rows) ? viewData.rows : [],
+            },
+            followUps: resData.followUps,
+            timestamp: new Date(),
+          },
+        ])
+      } else if (resData.type === 'transactions_query') {
+        const {
+          clientName,
+          limitCount = 5,
+          dateRange = 'all',
+          startDate,
+          endDate,
+          txType = 'all',
+        } = resData.data || {}
+        const clientList = clients || []
+        const requestedLimit = Math.min(25, Math.max(1, Number(limitCount) || 5))
+
+        const matchedCandidates = clientName ? findMatchingClients(clientName, clientList) : []
+        const primaryClient = matchedCandidates[0] || null
+
+        if (clientName && !primaryClient) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: `📒 No customer found matching "${clientName}".`,
+              type: 'transactions_list',
+              data: { clientName, transactions: [], dues: 0 },
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        const effectivePreset = startDate ? 'custom' : (dateRange || 'all')
+        const { startDate: rangeStart, endDate: rangeEnd, label: rangeLabel } = resolveLedgerDateRange(
+          effectivePreset,
+          startDate,
+          endDate || startDate,
+        )
+
+        const targetLedgerClient = primaryClient || {
+          id: 'all',
+          name: 'All Clients',
+          mobile: '',
+          address: '',
+          outstanding: clientList.reduce((s, c) => s + Number(c.balance || c.outstanding || 0), 0),
+        }
+
+        let ledgerTxns = []
+        if (db) {
+          try {
+            const fetched = await fetchCustomerLedgerData({
+              db,
+              client: targetLedgerClient,
+              startDate: rangeStart,
+              endDate: rangeEnd,
+            })
+            ledgerTxns = fetched.inRangeTxns || []
+          } catch (err) {
+            console.warn('AI transactions_query ledger fetch failed:', err)
+          }
+        }
+
+        const normalizedTxType = String(txType || 'all').toLowerCase()
+        const filteredTxns = ledgerTxns.filter((tx) => {
+          if (normalizedTxType === 'all') return true
+          if (normalizedTxType === 'payment') return tx.type === 'payment'
+          if (normalizedTxType === 'invoice') return tx.type === 'invoice'
+          if (normalizedTxType === 'reversal') return tx.type === 'reversal' || tx.type === 'adjustment'
+          return true
+        })
+
+        filteredTxns.sort((a, b) => {
+          const ta = (getTxDate(a) || new Date(0)).getTime()
+          const tb = (getTxDate(b) || new Date(0)).getTime()
+          return tb - ta
+        })
+
+        const slicedTxns = filteredTxns.slice(0, requestedLimit).map((tx) => {
+          const d = getTxDate(tx)
+          const delta = getLedgerTxDelta(tx)
+          const absAmt = Math.abs(delta || Number(tx.amount || 0))
+          const fallbackClient = clientList.find((c) => c.id === tx.clientId)
+          return {
+            id: tx.id,
+            type: tx.type || 'payment',
+            delta,
+            amount: absAmt,
+            method: tx.method || tx.mode || 'SYSTEM',
+            dateStr: d
+              ? d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+              : (tx.date || '-'),
+            narration: tx.narration || tx.note || (tx.orderId ? `Order #${tx.orderId}` : 'Payment'),
+            clientName: tx.clientName || fallbackClient?.displayName || fallbackClient?.name || '',
+          }
+        })
+
+        const resolvedName = primaryClient?.displayName || primaryClient?.name || 'All Clients'
+        const resolvedPhone = digitsOnly(primaryClient?.mobile || primaryClient?.phone || '').slice(-10)
+        const currentDue = Number(primaryClient?.balance ?? primaryClient?.outstanding ?? 0)
+        const altFollowUps = matchedCandidates.slice(1, 3).map((alt) => `Last ${requestedLimit} txns ${alt.displayName || alt.name}`)
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: slicedTxns.length > 0
+              ? ''
+              : `📒 **${resolvedName}** — **0 transactions found** (${rangeLabel}).`,
+            type: 'transactions_list',
+            data: {
+              clientId: primaryClient?.id || 'all',
+              clientName: resolvedName,
+              clientMobile: resolvedPhone,
+              clientAddress: primaryClient?.address || '',
+              dues: currentDue,
+              dateRange: rangeLabel,
+              limitCount: requestedLimit,
+              totalMatched: filteredTxns.length,
+              transactions: slicedTxns,
+            },
+            followUps: altFollowUps.length > 0 ? altFollowUps : resData.followUps,
             timestamp: new Date(),
           },
         ])
@@ -5460,6 +9216,7 @@ export default function AiAssistantDrawer({
           ? activeJobs.filter((j) => (j.assignedTo || '').toLowerCase().includes(staffName.toLowerCase()))
           : activeJobs
 
+        const firstActiveStaff = getAvailableStaffDirectory().find((s) => s.active !== false)
         setMessages((prev) => [
           ...prev,
           {
@@ -5471,19 +9228,147 @@ export default function AiAssistantDrawer({
             type: 'staff_tasks_list',
             data: { tasks: filtered },
             chips: [
-              { label: '📋 Assign Errand', value: 'remind nilesh' },
+              {
+                label: '📋 Assign Errand',
+                value: firstActiveStaff ? `assign task to ${firstActiveStaff.name || firstActiveStaff.id}` : 'assign staff task',
+              },
               { label: "📦 Today's Orders", action: 'query_orders' },
             ],
             timestamp: new Date(),
           },
         ])
-      } else if (resData.type === 'chat_reply') {
+      } else if (resData.type === 'inspect_prior_image') {
+        const { imageRefId, targetIntent, instructions } = resData.data || {}
+        const normalizedRefId = String(imageRefId || '').trim().toLowerCase()
+        const wantsSpecificOldOrdinal = /\b(?:first|1st|earlier|second|2nd|third|3rd|previous\s+one)\b/i.test(query || '')
+        const uploadedList = uploadedImagesRef.current || []
+        const priorImg =
+          uploadedList.find((img) => String(img.imageRefId || '').trim().toLowerCase() === normalizedRefId) ||
+          (uploadedList.length === 1
+            ? uploadedList[0]
+            : uploadedList.length > 1 && !wantsSpecificOldOrdinal
+              ? uploadedList[uploadedList.length - 1]
+              : null)
+        if (!priorImg || hasReinspectedPrior) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text:
+                uploadedList.length > 1
+                  ? 'Please specify which uploaded photo you want me to use (or share the image again).'
+                  : 'I could not find a user-uploaded photo in this chat yet—please upload/attach the image first.',
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+        const isOrderTarget = targetIntent === 'create_order' || targetIntent === 'retail_sales'
+        const mappedMode =
+          isOrderTarget
+            ? 'retail_sales'
+            : targetIntent && targetIntent !== 'general'
+              ? targetIntent
+              : 'auto'
+        const reinspectResp = await askAnjaniAi({
+          ...aiRequestPayload,
+          text: `${query}${instructions ? `. ${instructions}` : ''}`,
+          imageBase64: priorImg.base64,
+          mimeType: priorImg.mimeType,
+          mode: mappedMode,
+          ...(isOrderTarget ? { forceIntent: 'order' } : {}),
+          recentUploadedImages: [],
+        })
+        const reinspectData = reinspectResp?.data || {}
+        const reinspectFollowUps = extractCleanFollowUps(reinspectData)
+        await runResponseDispatch(reinspectData, makeFollowUpsSetter(reinspectFollowUps), reinspectFollowUps, true)
+      } else if (resData.type === 'submit_ai_feedback') {
+        const fbData = resData.data || {}
+        const actionType = String(fbData.actionType || 'open_form').toLowerCase()
+        const feedbackMsg = String(fbData.message || '').trim()
+        const feedbackCategory = String(fbData.category || 'general')
+        const feedbackRating = Number(fbData.rating) > 0 ? Number(fbData.rating) : 3
+
+        if (actionType === 'check_feedback') {
+          await handleTriggerFeedbackCheck()
+          return
+        }
+
+        if (actionType === 'log_feedback' && feedbackMsg && typeof addAiFeedback === 'function') {
+          const recentChat = (messages || []).slice(-6).map((m) => ({
+            sender: m.sender,
+            text: String(m.text || '').slice(0, 500),
+            type: m.type || null,
+            timestamp: m.timestamp instanceof Date ? m.timestamp.toISOString() : m.timestamp || null,
+          }))
+          await addAiFeedback({
+            type: feedbackCategory,
+            rating: feedbackRating,
+            message: feedbackMsg,
+            recentChat,
+            sessionRef: 'conversation://2fe98da8-c236-4285-8f51-3bc6624c743b',
+            url: typeof window !== 'undefined' ? window.location.href : '',
+            status: 'pending_review',
+            submittedAt: new Date().toISOString(),
+          })
+          toast.success('AI feedback logged to queue!', { icon: '📝' })
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text:
+                resData.text ||
+                `📝 **AI Feedback Recorded**\n\n"${feedbackMsg}"\n\nSaved to Firebase for review and improvement.`,
+              type: 'feedback_status',
+              chips: [
+                { label: 'Submit Feedback', action: 'open_feedback_modal' },
+                { label: 'Check Queue', action: 'manual_feedback_check' },
+              ],
+              modelUsed: resData.modelUsed,
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+
+        if (feedbackMsg) {
+          setFeedbackText(feedbackMsg)
+        }
+        setShowFeedbackModal(true)
         setMessages((prev) => [
           ...prev,
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: resData.text || "Hello! I am Anjani AI, your operations assistant. How can I assist you today?",
+            text:
+              resData.text ||
+              '📝 **Submit AI Feedback**\n\nI have opened the feedback form for you — share your comment or screenshot so we can review and improve this response.',
+            type: 'feedback_status',
+            chips: [
+              { label: 'Submit Feedback', action: 'open_feedback_modal' },
+              { label: 'Check Queue', action: 'manual_feedback_check' },
+            ],
+            modelUsed: resData.modelUsed,
+            timestamp: new Date(),
+          },
+        ])
+      } else if (resData.type === 'chat_reply') {
+        const isPureGreeting = !query || /^(?:hi|hello|hey|namaste|kem cho|su che|good (?:morning|afternoon|evening))[\s!?.]*$/i.test(String(query).trim())
+        const fallbackChatText = isPureGreeting
+          ? 'Hello! I am Anjani AI, your operations assistant. How can I assist you today?'
+          : 'Could you clarify the exact customer, staff member, amount, or action you would like me to perform?'
+        const parsedInline = parseInlineNextFollowUps(resData.text || '')
+        const cleanReplyText = parsedInline.cleanText || resData.text || fallbackChatText
+        const inlineFollowUps = turnFollowUps.length > 0 ? turnFollowUps : parsedInline.extracted
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: 'asst-' + Date.now(),
+            sender: 'assistant',
+            text: cleanReplyText,
+            ...(inlineFollowUps.length > 0 ? { followUps: inlineFollowUps } : {}),
             modelUsed: resData.modelUsed,
             timestamp: new Date(),
           },
@@ -5500,6 +9385,8 @@ export default function AiAssistantDrawer({
           },
         ])
       }
+      }
+      await runResponseDispatch(initialResData, makeFollowUpsSetter(initialFollowUps), initialFollowUps, false)
     } catch (err) {
       console.error('AI error:', err)
       const cleanErrMsg = err.message || 'Please check your connection and try again.'
@@ -5543,22 +9430,63 @@ export default function AiAssistantDrawer({
       return
     }
 
-    try {
-      const defaultNote = `Vendor Bill ${billData.billNumber !== 'N/A' ? billData.billNumber : ''} (${billData.vendorName})`.trim()
-      const entries = validItems.map((it) => ({
-        sku: it.sku,
-        qty: Number(it.qty),
-        narration: `${defaultNote} - ${it.sku}`,
-      }))
+    await runIdempotentAction(
+      `bill:${msgId}`,
+      async () => {
+        try {
+          const defaultNote = `Vendor Bill ${billData.billNumber !== 'N/A' ? billData.billNumber : ''} (${billData.vendorName})`.trim()
+          const entries = validItems.map((it) => ({
+            sku: it.sku,
+            qty: Number(it.qty),
+            rate: Number(it.rate) || 0,
+            narration: `${defaultNote} - ${it.sku}`,
+          }))
 
-      await addStockBatch(entries, defaultNote)
-      setInwardedBills((prev) => ({ ...prev, [msgId]: true }))
-      toast.success(
-        `Added ${entries.reduce((s, e) => s + e.qty, 0)} units across ${entries.length} SKUs to stock!`
-      )
-    } catch (e) {
-      toast.error('Failed to add stock: ' + e.message)
+          await addStockBatch(entries, defaultNote)
+          setInwardedBills((prev) => ({ ...prev, [msgId]: true }))
+          toast.success(
+            `Added ${entries.reduce((s, e) => s + e.qty, 0)} units across ${entries.length} SKUs to stock!`
+          )
+          return true
+        } catch (e) {
+          toast.error('Failed to add stock: ' + e.message)
+          return false
+        }
+      },
+      { alreadyDone: Boolean(inwardedBills[msgId]) },
+    )
+  }
+
+  // Record a vendor bill purchase total as an expense entry
+  const handleLogVendorBillExpense = async (msgId, billData) => {
+    const amount = Number(billData?.totalAmount) || 0
+    if (amount <= 0 || typeof addExpense !== 'function') {
+      toast.error('No bill amount available to record expense.')
+      return
     }
+    await runIdempotentAction(
+      `bill_exp:${msgId}`,
+      async () => {
+        try {
+          const billLabel = billData.billNumber && billData.billNumber !== 'N/A' ? ` #${billData.billNumber}` : ''
+          await addExpense({
+            amount,
+            category: 'Stock Purchase',
+            accountId: 'counter',
+            paymentMode: 'cash',
+            date: billData.billDate || getIstTodayStr(),
+            note: `Vendor Bill${billLabel} - ${billData.vendorName || 'Supplier'}`.trim(),
+          })
+          setLoggedBillExpenses((prev) => ({ ...prev, [msgId]: true }))
+          toast.success(`Logged ₹${amount.toLocaleString('en-IN')} Stock Purchase expense!`, { icon: '💸' })
+          return true
+        } catch (e) {
+          toast.error('Failed to log bill expense: ' + e.message)
+          return false
+        }
+      },
+      { alreadyDone: Boolean(loggedBillExpenses[msgId]) },
+    )
   }
 
   // Mark order delivered directly from chat card
@@ -5649,19 +9577,27 @@ export default function AiAssistantDrawer({
       return
     }
 
-    try {
-      setLoading(true)
-      const res = await createBatchSales(validSales)
-      setProcessedSalesBatches((prev) => ({ ...prev, [msgId]: true }))
-      toast.success(
-        `Created ${res.createdOrdersCount} confirmed orders (editable in Orders tab)!`
-      )
-    } catch (e) {
-      console.error('Failed to create batch sales:', e)
-      toast.error('Failed to create sales: ' + e.message)
-    } finally {
-      setLoading(false)
-    }
+    await runIdempotentAction(
+      `sales:${msgId}`,
+      async () => {
+        try {
+          setLoading(true)
+          const res = await createBatchSales(validSales)
+          setProcessedSalesBatches((prev) => ({ ...prev, [msgId]: true }))
+          toast.success(
+            `Created ${res.createdOrdersCount} confirmed orders (editable in Orders tab)!`
+          )
+          return true
+        } catch (e) {
+          console.error('Failed to create batch sales:', e)
+          toast.error('Failed to create sales: ' + e.message)
+          return false
+        } finally {
+          setLoading(false)
+        }
+      },
+      { alreadyDone: Boolean(processedSalesBatches[msgId]) },
+    )
   }
 
   // Confirm and log staff cash & accounts entries batch
@@ -5672,17 +9608,38 @@ export default function AiAssistantDrawer({
       return
     }
 
-    try {
-      setLoading(true)
-      const res = await createBatchAccountEntries(entries)
-      setProcessedSalesBatches((prev) => ({ ...prev, [msgId]: true }))
-      toast.success(`Recorded ${res.successCount} account & cash entries!`)
-    } catch (e) {
-      console.error('Failed to log accounts entries:', e)
-      toast.error('Failed to record entries: ' + e.message)
-    } finally {
-      setLoading(false)
-    }
+    await runIdempotentAction(
+      `accounts:${msgId}`,
+      async () => {
+        try {
+          setLoading(true)
+          const res = await createBatchAccountEntries(entries)
+          setProcessedSalesBatches((prev) => ({ ...prev, [msgId]: true }))
+          toast.success(`Recorded ${res.successCount} account & cash entries!`)
+          return true
+        } catch (e) {
+          console.error('Failed to log accounts entries:', e)
+          toast.error('Failed to record entries: ' + e.message)
+          return false
+        } finally {
+          setLoading(false)
+        }
+      },
+      { alreadyDone: Boolean(processedSalesBatches[msgId]) },
+    )
+  }
+
+  // Update a specific account entry field in batch
+  const handleUpdateAccountEntry = (msgId, entryIdx, patch) => {
+    setMessages((prev) =>
+      prev.map((msg) => {
+        if (msg.id !== msgId || msg.type !== 'accounts_cash') return msg
+        const updatedEntries = msg.data.entries.map((entry, idx) =>
+          idx === entryIdx ? { ...entry, ...patch } : entry
+        )
+        return { ...msg, data: { ...msg.data, entries: updatedEntries } }
+      })
+    )
   }
 
   // Delete a specific account entry from batch
@@ -5696,12 +9653,94 @@ export default function AiAssistantDrawer({
     )
   }
 
+  // 1-Tap Role Switch: Convert misclassified Payment Receipt into an Expense Card (+ optional continuous-learning rule)
+  const handleConvertPaymentToExpenseCard = async (targetMsg, { rememberRule = false } = {}) => {
+    if (!targetMsg || targetMsg.type !== 'receive_payment' || !targetMsg.data) return
+    const d = targetMsg.data
+    const payee = String(d.payerName || d.payeeName || d.clientName || '').trim()
+    const amount = Number(d.amount) || 0
+    const accountId =
+      d.method === 'cash'
+        ? d.accountId && d.accountId !== 'bank'
+          ? d.accountId
+          : 'counter'
+        : 'bank'
+    const liveCategories = Array.isArray(expenseCategories) ? expenseCategories : []
+    const searchNorm = `${payee} ${d.notes || ''}`.toLowerCase()
+    const matchedCategory =
+      liveCategories.find((cat) => {
+        const words = String(cat || '')
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 4)
+        return words.some((w) => searchNorm.includes(w))
+      }) || 'Miscellaneous'
+
+    const expenseNotes = payee
+      ? (d.notes && String(d.notes).toLowerCase().includes(payee.toLowerCase())
+          ? d.notes
+          : `Paid to ${payee}${d.notes ? ` (${d.notes})` : ''}`)
+      : d.notes || ''
+    const batchId = `acct-${Date.now()}`
+
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === targetMsg.id
+          ? {
+              ...m,
+              type: 'accounts_cash',
+              batchId,
+              data: {
+                batchId,
+                entries: [
+                  {
+                    type: 'expense',
+                    accountId,
+                    category: matchedCategory,
+                    amount,
+                    utr: d.utr || '',
+                    date: d.date || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date()),
+                    notes: expenseNotes,
+                  },
+                ],
+                modelUsed: d.modelUsed || targetMsg.modelUsed,
+              },
+            }
+          : m,
+      ),
+    )
+
+    if (rememberRule && payee && typeof addAiMemory === 'function') {
+      try {
+        await addAiMemory({
+          rule: `Always mark "${payee}" payments as ${matchedCategory} expense (not customer receipt)`,
+          category: 'error_correction',
+          source: 'ui_correction',
+          metadata: { payeeName: payee, expenseCategory: matchedCategory },
+          structured: {
+            type: 'expense_payee_rule',
+            actionType: 'expense',
+            payeeName: payee,
+            expenseCategory: matchedCategory,
+          },
+        })
+        toast.success(`Switched to Expense Card & learned rule for ${payee}`)
+      } catch (err) {
+        console.warn('Failed to persist payee expense rule:', err)
+        toast.success('Switched to Expense Card')
+      }
+    } else {
+      toast.success('Switched to Expense Card')
+    }
+  }
+
   // Quick WhatsApp share for order
   const handleShareOrderWhatsApp = (order) => {
     const phone = order.mobile || order.phone || ''
     const clean = phone.replace(/\D/g, '')
     const targetPhone = clean.length === 10 ? '91' + clean : clean
-    const msg = `Anjani Water Delivery Update for Order #${order.orderId || order.id}: Scheduled for ${order.time || 'today'}. Address: ${order.address || order.location || ''}`
+    const contactSuffix = order.deliveryContactPerson ? `, Contact: ${order.deliveryContactPerson}` : ''
+    const msg = `Anjani Water Delivery Update for Order #${order.orderId || order.id}: Scheduled for ${order.time || 'today'}${contactSuffix}. Address: ${order.address || order.location || ''}`
     window.open(`https://wa.me/${targetPhone}?text=${encodeURIComponent(msg)}`, '_blank')
   }
 
@@ -5806,7 +9845,11 @@ export default function AiAssistantDrawer({
             </button>
             <button
               type="button"
-              onClick={() => setMessages([])}
+              onClick={() => {
+                setMessages([])
+                uploadedImagesRef.current = []
+                persistUploadedImagesToSession([])
+              }}
               className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10 transition-colors"
               title="Clear chat"
             >
@@ -6014,30 +10057,33 @@ export default function AiAssistantDrawer({
                   </div>
                 )}
 
-                {/* Action Buttons & Links */}
-                {msg.chips && msg.chips.length > 0 && (
-                  <div className={`${msg.text ? 'mt-2.5 pt-2 border-t border-gray-100' : ''} flex flex-wrap gap-1.5 items-center`}>
-                    {msg.chips.map((chip, cIdx) => (
-                      <button
-                        key={chip.id || cIdx}
-                        type="button"
-                        disabled={loading}
-                        onClick={() => handleChipClick(chip)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer shadow-2xs active:scale-95 text-left flex items-center gap-1 ${
-                          chip.isPrimary
-                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 font-black shadow-xs'
-                            : chip.isDestructive
-                              ? 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
-                              : chip.color
-                                ? chip.color
-                                : 'bg-gray-50 hover:bg-orange-50 text-gray-800 hover:text-black border-gray-200 hover:border-orange-300'
-                        }`}
-                      >
-                        {chip.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                {/* Action Buttons & Links (never duplicate self-contained card actions or static chips alongside AI To-Do-Next followUps) */}
+                {(() => {
+                  const visibleChips = getVisibleMessageChips(msg, lastAssistantMessage)
+                  return visibleChips.length > 0 ? (
+                    <div className={`${msg.text ? 'mt-2.5 pt-2 border-t border-gray-100' : ''} flex flex-wrap gap-1.5 items-center`}>
+                      {visibleChips.map((chip, cIdx) => (
+                        <button
+                          key={chip.id || cIdx}
+                          type="button"
+                          disabled={loading}
+                          onClick={() => handleChipClick(chip)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer shadow-2xs active:scale-95 text-left flex items-center gap-1 ${
+                            chip.isPrimary
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 font-black shadow-xs'
+                              : chip.isDestructive
+                                ? 'bg-red-50 hover:bg-red-100 text-red-600 border-red-200'
+                                : chip.color
+                                  ? chip.color
+                                  : 'bg-gray-50 hover:bg-orange-50 text-gray-800 hover:text-black border-gray-200 hover:border-orange-300'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null
+                })()}
 
 
                 {/* 1. Interactive Order Draft Card */}
@@ -6063,9 +10109,14 @@ export default function AiAssistantDrawer({
                               <span>📍</span> {msg.data.address || msg.data.location}
                             </p>
                           )}
+                          {msg.data.deliveryContactPerson && (
+                            <p className="text-[11px] text-gray-600 flex items-center gap-1 mt-0.5 font-medium truncate">
+                              <span>👤</span> Contact: {msg.data.deliveryContactPerson}
+                            </p>
+                          )}
                         </div>
                       </div>
-                      {placedOrders[msg.id] ? (
+                      {getPlacedOrderForMsg(msg.id) ? (
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-green-100 text-green-700 flex items-center gap-1 shrink-0">
                           <CheckCircle2 className="w-3.5 h-3.5" /> Placed
                         </span>
@@ -6079,7 +10130,7 @@ export default function AiAssistantDrawer({
                             {it.qty} {it.unit || 'Box'} × {it.sku}
                           </span>
                           <span className="font-bold text-gray-900">
-                            ₹{(it.qty * it.rate).toLocaleString('en-IN')}
+                            ₹{((Number(it.qty) || 0) * (Number(it.rate) || 0)).toLocaleString('en-IN')}
                           </span>
                         </div>
                       ))}
@@ -6094,35 +10145,19 @@ export default function AiAssistantDrawer({
                     <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
-                        disabled={placedOrders[msg.id]}
+                        disabled={Boolean(getPlacedOrderForMsg(msg.id) || inFlightActions[`order:${msg.id}`])}
                         onClick={async (e) => {
                           e.stopPropagation()
-                          try {
-                            const savedOrder = await addOrder({
-                              clientId: msg.data.clientId,
-                              clientName: msg.data.clientName,
-                              mobile: msg.data.mobile,
-                              address: msg.data.address || msg.data.location || '',
-                              location: msg.data.location || msg.data.address || '',
-                              items: msg.data.items,
-                              totalQty: msg.data.totalQty,
-                              totalAmount: msg.data.totalAmount,
-                              status: 'Pending',
-                              date: msg.data.deliveryDate || msg.data.date,
-                              deliveryDate: msg.data.deliveryDate || msg.data.date,
-                              time: normalizeTimeToHHmm(msg.data.deliveryTime || msg.data.time, '11:00'),
-                              deliveryTime: msg.data.deliveryTime || msg.data.time || '11:00',
-                            })
-                            setPlacedOrders((prev) => ({ ...prev, [msg.id]: savedOrder || msg.data }))
-                            toast.success(`Order confirmed for ${msg.data.clientName}!`)
-                          } catch (err) {
-                            toast.error('Failed to place order: ' + err.message)
-                          }
+                          await confirmOrderDraftMsg(msg)
                         }}
                         className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-xs text-xs"
                       >
                         <Check className="w-3.5 h-3.5" />
-                        {placedOrders[msg.id] ? 'Order Placed ✓' : 'Confirm Order Now'}
+                        {getPlacedOrderForMsg(msg.id)
+                          ? 'Order Placed ✓'
+                          : inFlightActions[`order:${msg.id}`]
+                            ? 'Placing Order...'
+                            : 'Confirm Order Now'}
                       </button>
 
                       {onOpenOrderModal && (
@@ -6130,12 +10165,16 @@ export default function AiAssistantDrawer({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation()
-                            const saved = placedOrders[msg.id]
-                            onOpenOrderModal(saved && typeof saved === 'object' ? saved : msg.data)
+                            const saved = getPlacedOrderForMsg(msg.id)
+                            onOpenOrderModal(
+                              saved && typeof saved === 'object'
+                                ? saved
+                                : { ...msg.data, _aiDraftMsgId: msg.id }
+                            )
                           }}
                           className="py-2 px-3 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-semibold transition-colors text-xs cursor-pointer flex items-center gap-1"
                         >
-                          {placedOrders[msg.id] ? (
+                          {getPlacedOrderForMsg(msg.id) ? (
                             <>
                               <ExternalLink className="w-3.5 h-3.5 text-blue-600" />
                               <span>Open Record</span>
@@ -6197,7 +10236,7 @@ export default function AiAssistantDrawer({
                           }}
                           className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-900 focus:bg-white focus:ring-1 focus:ring-emerald-500 outline-none"
                         >
-                          <option value="">{msg.data.clientName || '-- Select Client --'}</option>
+                          <option value="">{msg.data.payerName ? `-- Select Client -- (${msg.data.payerName})` : '-- Select Client --'}</option>
                           {clients.map((c) => (
                             <option key={c.id} value={c.id}>
                               {c.name} {c.outstanding ? `(Due: ₹${Number(c.outstanding).toLocaleString('en-IN')})` : ''}
@@ -6239,7 +10278,10 @@ export default function AiAssistantDrawer({
                                       data: {
                                         ...m.data,
                                         method: val,
-                                        accountId: val === 'cash' ? 'counter' : 'bank',
+                                        accountId:
+                                          val === 'cash'
+                                            ? (m.data.accountId && m.data.accountId !== 'bank' ? m.data.accountId : 'counter')
+                                            : 'bank',
                                       },
                                     }
                                   : m,
@@ -6248,13 +10290,48 @@ export default function AiAssistantDrawer({
                           }}
                           className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-800 focus:bg-white outline-none"
                         >
-                          <option value="online">Online / UPI (Bank)</option>
-                          <option value="cash">Cash (Counter)</option>
+                          <option value="online">Online / UPI</option>
+                          <option value="cash">Cash</option>
                           <option value="cheque">Cheque</option>
                         </select>
                       </div>
 
                       <div>
+                        <label className="text-[10px] uppercase font-bold text-gray-500">Received By / Account</label>
+                        <select
+                          aria-label="Received By / Account"
+                          value={msg.data.accountId || (msg.data.method === 'cash' ? 'counter' : 'bank')}
+                          disabled={recordedPayments[msg.paymentId || msg.id]}
+                          onChange={(e) => {
+                            const accVal = e.target.value
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === msg.id
+                                  ? {
+                                      ...m,
+                                      data: {
+                                        ...m.data,
+                                        accountId: accVal,
+                                        method: accVal === 'bank' ? (m.data.method === 'cheque' ? 'cheque' : 'online') : 'cash',
+                                      },
+                                    }
+                                  : m,
+                              ),
+                            )
+                          }}
+                          className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-800 focus:bg-white outline-none"
+                        >
+                          <option value="bank">Bank / UPI</option>
+                          <option value="counter">Counter Cash</option>
+                          {getCustodyAccountEntries().map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.label} (Staff Custody)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-2">
                         <label className="text-[10px] uppercase font-bold text-gray-500">Reference / UTR</label>
                         <input
                           type="text"
@@ -6278,57 +10355,24 @@ export default function AiAssistantDrawer({
                       <button
                         type="button"
                         disabled={
-                          recordedPayments[msg.paymentId || msg.id] ||
+                          Boolean(
+                            recordedPayments[msg.paymentId || msg.id] ||
+                            inFlightActions[`pay:${msg.paymentId || msg.id}`],
+                          ) ||
                           !msg.data.clientId ||
                           Number(msg.data.amount) <= 0
                         }
                         onClick={async () => {
-                          try {
-                            const matchedCli = clients?.find((c) => c.id === msg.data.clientId)
-                            const resolvedName = msg.data.clientName || matchedCli?.name || ''
-                            const pDate = new Date()
-                            const extraNote = msg.data.utr ? `UPI Ref: ${msg.data.utr}` : ''
-                            const narration = formatPaymentNarration(resolvedName, pDate, extraNote)
-                            const savedPay = await addPayment({
-                              clientId: msg.data.clientId,
-                              clientName: resolvedName,
-                              amount: Number(msg.data.amount),
-                              type: 'payment',
-                              method: msg.data.method || 'online',
-                              accountId:
-                                msg.data.accountId ||
-                                (msg.data.method === 'cash' ? 'counter' : 'bank'),
-                              narration,
-                              note: extraNote || narration,
-                              date: pDate,
-                            })
-                            setRecordedPayments((prev) => ({
-                              ...prev,
-                              [msg.paymentId || msg.id]: savedPay || msg.data,
-                            }))
-                            toast.success(
-                              `Payment of ₹${Number(msg.data.amount).toLocaleString('en-IN')} recorded successfully!`,
-                            )
-                            setMessages((prev) => [
-                              ...prev,
-                              {
-                                id: 'asst-' + Date.now(),
-                                sender: 'assistant',
-                                text: `✅ **Payment Recorded & Confirmed**:\n• Customer: **${resolvedName}**\n• Amount: **₹${Number(msg.data.amount).toLocaleString('en-IN')}**\n• Mode: **${msg.data.method || 'online'}**\n• Account: **${msg.data.method === 'cash' ? 'Counter Cash' : 'Bank'}**\nLedger updated ✓`,
-                                type: 'payment_confirmed',
-                                timestamp: new Date(),
-                              },
-                            ])
-                          } catch (err) {
-                            toast.error('Failed to record payment: ' + err.message)
-                          }
+                          await confirmPaymentDraftMsg(msg)
                         }}
                         className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-xs text-xs"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         {recordedPayments[msg.paymentId || msg.id]
                           ? 'Payment Recorded ✓'
-                          : 'Confirm & Record Payment'}
+                          : inFlightActions[`pay:${msg.paymentId || msg.id}`]
+                            ? 'Recording Payment...'
+                            : 'Confirm & Record Payment'}
                       </button>
 
                       {onOpenPaymentModal && (
@@ -6351,8 +10395,240 @@ export default function AiAssistantDrawer({
                         </button>
                       )}
                     </div>
+
+                    {!recordedPayments[msg.paymentId || msg.id] && (
+                      <div
+                        className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-100 text-[11px]"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <span className="text-gray-400 font-medium">Not a client receipt?</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleConvertPaymentToExpenseCard(msg, { rememberRule: false })}
+                            className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold border border-rose-200 transition-colors cursor-pointer"
+                          >
+                            Switch to Expense
+                          </button>
+                          {Boolean(msg.data?.payerName) && typeof addAiMemory === 'function' && (
+                            <button
+                              type="button"
+                              onClick={() => handleConvertPaymentToExpenseCard(msg, { rememberRule: true })}
+                              className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold border border-amber-200 transition-colors cursor-pointer"
+                              title="Convert to Expense Card and remember this payee for future scans"
+                            >
+                              Expense &amp; Remember
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
+
+                {/* 2.2. Interactive Salary Advance Card (from Vision UPI / Receipt scan) */}
+                {msg.type === 'staff_advance' && msg.data && (() => {
+                  const isAdvDone = Boolean(recordedAdvances[msg.id])
+                  const staffDir = getAvailableStaffDirectory()
+                  return (
+                    <div className="mt-3 bg-white border border-amber-200 rounded-xl p-3.5 space-y-3 text-xs text-gray-800 shadow-sm transition-all">
+                      <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center font-bold shrink-0">
+                            <IndianRupee className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-bold text-gray-900 text-sm">Staff Salary Advance</p>
+                            <p className="text-[11px] text-gray-500 truncate">
+                              {msg.data.payeeName ? `Paid to: ${msg.data.payeeName}` : 'Staff Advance Receipt'}
+                            </p>
+                          </div>
+                        </div>
+                        {isAdvDone ? (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-green-100 text-green-700 flex items-center gap-1 shrink-0">
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Recorded
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                        <div>
+                          <label className="text-[10px] uppercase font-bold text-gray-500">Employee</label>
+                          <select
+                            aria-label="Employee"
+                            value={msg.data.employeeId || ''}
+                            disabled={isAdvDone}
+                            onChange={(e) => {
+                              const empId = e.target.value
+                              const emp = staffDir.find((s) => s.id === empId)
+                              setMessages((prev) =>
+                                prev.map((m) =>
+                                  m.id === msg.id
+                                    ? {
+                                        ...m,
+                                        data: {
+                                          ...m.data,
+                                          employeeId: empId,
+                                          staffName: emp?.name || empId,
+                                        },
+                                      }
+                                    : m,
+                                ),
+                              )
+                            }}
+                            className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-900 focus:bg-white focus:ring-1 focus:ring-amber-500 outline-none"
+                          >
+                            <option value="">-- Select Employee --</option>
+                            {staffDir.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name || s.id}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] uppercase font-bold text-gray-500">Advance Amount (₹)</label>
+                          <input
+                            type="number"
+                            aria-label="Advance Amount"
+                            value={msg.data.amount || ''}
+                            disabled={isAdvDone}
+                            onChange={(e) => {
+                              const val = Number(e.target.value) || 0
+                              setMessages((prev) =>
+                                prev.map((m) =>
+                                  m.id === msg.id ? { ...m, data: { ...m.data, amount: val } } : m,
+                                ),
+                              )
+                            }}
+                            className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-bold text-gray-900 focus:bg-white outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] uppercase font-bold text-gray-500">Paid From Account</label>
+                          <select
+                            aria-label="Paid From Account"
+                            value={msg.data.sourceAccountId || 'bank'}
+                            disabled={isAdvDone}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              setMessages((prev) =>
+                                prev.map((m) =>
+                                  m.id === msg.id ? { ...m, data: { ...m.data, sourceAccountId: val } } : m,
+                                ),
+                              )
+                            }}
+                            className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-900 focus:bg-white outline-none"
+                          >
+                            <option value="bank">Bank / UPI</option>
+                            <option value="counter">Counter Cash</option>
+                            {staffDir.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                Custody: {s.name || s.id}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] uppercase font-bold text-gray-500">Date</label>
+                          <input
+                            type="date"
+                            aria-label="Advance Date"
+                            value={msg.data.date || getIstTodayStr()}
+                            disabled={isAdvDone}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              setMessages((prev) =>
+                                prev.map((m) =>
+                                  m.id === msg.id ? { ...m, data: { ...m.data, date: val } } : m,
+                                ),
+                              )
+                            }}
+                            className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-700 focus:bg-white outline-none"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="text-[10px] uppercase font-bold text-gray-500">Note / UTR</label>
+                          <input
+                            type="text"
+                            aria-label="Advance Note"
+                            value={msg.data.note || ''}
+                            disabled={isAdvDone}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              setMessages((prev) =>
+                                prev.map((m) =>
+                                  m.id === msg.id ? { ...m, data: { ...m.data, note: val } } : m,
+                                ),
+                              )
+                            }}
+                            className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-700 focus:bg-white outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          disabled={
+                            isAdvDone ||
+                            Boolean(inFlightActions[`adv:${msg.id}`]) ||
+                            !msg.data.employeeId ||
+                            Number(msg.data.amount) <= 0
+                          }
+                          onClick={async () => {
+                            await runIdempotentAction(
+                              `adv:${msg.id}`,
+                              async () => {
+                                try {
+                                  const emp = staffDir.find((s) => s.id === msg.data.employeeId)
+                                  let advDate = new Date()
+                                  if (msg.data.date && /^\d{4}-\d{2}-\d{2}$/.test(msg.data.date.trim())) {
+                                    const [y, mo, d] = msg.data.date.trim().split('-').map(Number)
+                                    const now = new Date()
+                                    if (!(y === now.getFullYear() && mo === now.getMonth() + 1 && d === now.getDate())) {
+                                      advDate = new Date(y, mo - 1, d, now.getHours(), now.getMinutes(), now.getSeconds())
+                                    }
+                                  }
+                                  const saved = await recordStaffAdvance({
+                                    employeeId: msg.data.employeeId,
+                                    employeeName: emp?.name || msg.data.staffName || msg.data.employeeId,
+                                    amount: Number(msg.data.amount),
+                                    sourceAccountId: msg.data.sourceAccountId || 'bank',
+                                    date: advDate,
+                                    note: msg.data.note || 'Salary advance',
+                                  })
+                                  setRecordedAdvances((prev) => ({ ...prev, [msg.id]: saved?.id || true }))
+                                  toast.success(
+                                    `Salary advance of ₹${Number(msg.data.amount).toLocaleString('en-IN')} recorded for ${emp?.name || msg.data.employeeId}!`,
+                                    { icon: '✅' },
+                                  )
+                                  return true
+                                } catch (err) {
+                                  toast.error('Failed to record salary advance: ' + err.message)
+                                  return false
+                                }
+                              },
+                              { alreadyDone: isAdvDone },
+                            )
+                          }}
+                          className="flex-1 py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-xs text-xs"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {isAdvDone
+                            ? 'Advance Recorded ✓'
+                            : inFlightActions[`adv:${msg.id}`]
+                              ? 'Recording Advance...'
+                              : 'Confirm & Record Advance'}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })()}
 
                 {/* 2.5. Neat & Clean Compound Action Card (Client + Order + Payment) */}
                 {msg.type === 'compound_action' && msg.data && (
@@ -6383,9 +10659,29 @@ export default function AiAssistantDrawer({
                                 Existing
                               </span>
                             )}
+                            {msg.data.clientAlternateMobile ? (
+                              <span className="text-gray-500 font-normal text-[11px] ml-1">
+                                / {msg.data.clientAlternateMobile}
+                              </span>
+                            ) : null}
                             {msg.data.clientAddress ? (
                               <span className="block text-[10px] text-gray-500 font-normal truncate max-w-[200px]">
                                 📍 {msg.data.clientAddress}
+                              </span>
+                            ) : null}
+                            {msg.data.clientMapLink ? (
+                              <a
+                                href={msg.data.clientMapLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-block text-[10px] text-emerald-700 font-semibold hover:underline"
+                              >
+                                📍 Map Link
+                              </a>
+                            ) : null}
+                            {msg.data.clientNotes ? (
+                              <span className="block text-[10px] text-gray-500 font-normal truncate max-w-[220px]">
+                                📝 {msg.data.clientNotes}
                               </span>
                             ) : null}
                           </span>
@@ -6408,7 +10704,7 @@ export default function AiAssistantDrawer({
                               </span>
                             </span>
                           </div>
-                          {(msg.data.order.deliveryDate || msg.data.order.deliveryTime || msg.data.order.location) ? (
+                          {(msg.data.order.deliveryDate || msg.data.order.deliveryTime || msg.data.order.location || msg.data.order.deliveryContactPerson || msg.data.order.mapLink) ? (
                             <div className="flex flex-wrap items-center justify-end gap-x-2 text-[10px] text-gray-500">
                               {msg.data.order.deliveryDate ? (
                                 <span>📅 {msg.data.order.deliveryDate}</span>
@@ -6418,6 +10714,19 @@ export default function AiAssistantDrawer({
                               ) : null}
                               {msg.data.order.location ? (
                                 <span className="truncate max-w-[180px]">📍 {msg.data.order.location}</span>
+                              ) : null}
+                              {msg.data.order.deliveryContactPerson ? (
+                                <span className="truncate max-w-[160px]">👤 {msg.data.order.deliveryContactPerson}</span>
+                              ) : null}
+                              {msg.data.order.mapLink ? (
+                                <a
+                                  href={msg.data.order.mapLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-emerald-700 font-semibold hover:underline"
+                                >
+                                  🗺️ Map
+                                </a>
                               ) : null}
                             </div>
                           ) : null}
@@ -6518,139 +10827,166 @@ export default function AiAssistantDrawer({
                       ) : (
                         <button
                           type="button"
-                          disabled={executingCompoundId === (msg.compoundId || msg.id)}
+                          disabled={
+                            Boolean(
+                              executedCompounds[msg.compoundId || msg.id] ||
+                              executingCompoundId === (msg.compoundId || msg.id) ||
+                              inFlightActions[`compound:${msg.compoundId || msg.id}`],
+                            )
+                          }
                           onClick={async () => {
                             const d = msg.data || {}
                             const cId = msg.compoundId || msg.id
-                            setExecutingCompoundId(cId)
-                            try {
-                              let finalClientId = d.clientId
-                              let finalClientName = d.clientName
-                              let createdClientObj = null
+                            await runIdempotentAction(
+                              `compound:${cId}`,
+                              async () => {
+                                setExecutingCompoundId(cId)
+                                try {
+                                  let finalClientId = d.clientId
+                                  let finalClientName = d.clientName
+                                  let createdClientObj = null
 
-                              // 1. Create client if new
-                              if (d.isNewClient && !finalClientId && d.clientName) {
-                                finalClientId = await addClient({
-                                  name: d.clientName,
-                                  mobile: d.clientMobile || '',
-                                  address: d.clientAddress || '',
-                                  location: d.clientAddress || '',
-                                  rate: Number(d.order?.rate) || 130,
-                                  notes: d.payment?.onlineProvider ? `Created via ${d.payment.onlineProvider} transaction` : 'Created via order request',
-                                })
-                                createdClientObj = {
-                                  id: finalClientId,
-                                  name: d.clientName,
-                                  mobile: d.clientMobile || '',
-                                  address: d.clientAddress || '',
-                                  location: d.clientAddress || '',
-                                  rate: Number(d.order?.rate) || 130,
-                                }
-                              } else if (finalClientId) {
-                                createdClientObj = clients.find((c) => c.id === finalClientId) || {
-                                  id: finalClientId,
-                                  name: finalClientName,
-                                }
-                              } else if (d.clientName) {
-                                const matchedExisting = findBestExistingClientMatch(d.clientName, clients, { mobile: d.clientMobile })
-                                if (matchedExisting) {
-                                  finalClientId = matchedExisting.id
-                                  finalClientName = matchedExisting.name
-                                  createdClientObj = matchedExisting
-                                }
-                              }
+                                  // 1. Create client if new
+                                  if (d.isNewClient && !finalClientId && d.clientName) {
+                                    finalClientId = await addClient({
+                                      name: d.clientName,
+                                      ...(d.clientContactPerson ? { contactPerson: d.clientContactPerson } : {}),
+                                      mobile: d.clientMobile || '',
+                                      ...(d.clientAlternateMobile ? { alternateMobile: d.clientAlternateMobile } : {}),
+                                      address: d.clientAddress || '',
+                                      location: d.clientLocation || d.clientAddress || '',
+                                      mapLink: d.clientMapLink || d.order?.mapLink || '',
+                                      locationLat: d.order?.locationLat ?? null,
+                                      locationLng: d.order?.locationLng ?? null,
+                                      rate: Number(d.order?.rate) || 130,
+                                      notes: d.clientNotes || (d.payment?.onlineProvider ? `Created via ${d.payment.onlineProvider} transaction` : 'Created via order request'),
+                                    })
+                                    createdClientObj = {
+                                      id: finalClientId,
+                                      name: d.clientName,
+                                      ...(d.clientContactPerson ? { contactPerson: d.clientContactPerson } : {}),
+                                      mobile: d.clientMobile || '',
+                                      ...(d.clientAlternateMobile ? { alternateMobile: d.clientAlternateMobile } : {}),
+                                      address: d.clientAddress || '',
+                                      location: d.clientLocation || d.clientAddress || '',
+                                      mapLink: d.clientMapLink || d.order?.mapLink || '',
+                                      notes: d.clientNotes || '',
+                                      rate: Number(d.order?.rate) || 130,
+                                    }
+                                  } else if (finalClientId) {
+                                    createdClientObj = clients.find((c) => c.id === finalClientId) || {
+                                      id: finalClientId,
+                                      name: finalClientName,
+                                    }
+                                  } else if (d.clientName) {
+                                    const matchedExisting = findMatchingClient(d.clientName, clients, { mobile: d.clientMobile })?.client || null
+                                    if (matchedExisting) {
+                                      finalClientId = matchedExisting.id
+                                      finalClientName = matchedExisting.name
+                                      createdClientObj = matchedExisting
+                                    }
+                                  }
 
-                              // 2. Add Order if order present
-                              let createdOrderObj = null
-                              if (d.order) {
-                                const now = new Date()
-                                const yyyy = now.getFullYear()
-                                const mm = String(now.getMonth() + 1).padStart(2, '0')
-                                const dd = String(now.getDate()).padStart(2, '0')
-                                const fallbackDate = `${yyyy}-${mm}-${dd}`
-                                const fallbackTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+                                  // 2. Add Order if order present
+                                  let createdOrderObj = null
+                                  if (d.order) {
+                                    const now = new Date()
+                                    const fallbackDate = getIstTodayStr()
+                                    const fallbackTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 
-                                const orderDate = d.order.deliveryDate || d.order.date || fallbackDate
-                                const rawOrderTime = d.order.deliveryTime || d.order.time || fallbackTime
-                                const orderTime = normalizeTimeToHHmm(rawOrderTime, fallbackTime)
+                                    const orderDate = d.order.deliveryDate || d.order.date || fallbackDate
+                                    const rawOrderTime = d.order.deliveryTime || d.order.time || fallbackTime
+                                    const orderTime = normalizeTimeToHHmm(rawOrderTime, fallbackTime)
 
-                                const qty = Number(d.order.qty) || 1
-                                const rate = Number(d.order.rate) || 130
-                                const sku = d.order.sku || 'Anjani 200ml'
-                                const totalAmount = Number(d.order.totalAmount) || qty * rate
+                                    const qty = Number(d.order.qty) || 1
+                                    const rate = Number(d.order.rate) || 130
+                                    const skuMeta = findMatchingSku(d.order.sku || 'Anjani 200ml').sku || getSkuMeta(d.order.sku || 'Anjani 200ml')
+                                    const sku = skuMeta.label
+                                    const totalAmount = Number(d.order.totalAmount) || qty * rate
 
-                                const orderPayload = {
-                                  clientId: finalClientId || '',
-                                  clientName: finalClientName || 'Customer',
-                                  mobile: d.clientMobile || '',
-                                  items: [
-                                    {
-                                      sku,
+                                    const orderPayload = {
+                                      clientId: finalClientId || '',
+                                      clientName: finalClientName || 'Customer',
+                                      mobile: d.clientMobile || '',
+                                      items: [
+                                        {
+                                          sku,
+                                          qty,
+                                          rate,
+                                          amount: totalAmount,
+                                          unit: skuMeta.unit || 'Box',
+                                        },
+                                      ],
+                                      totalQty: qty,
+                                      totalAmount,
                                       qty,
                                       rate,
-                                      amount: totalAmount,
-                                      unit: 'Box',
+                                      sku,
+                                      address: d.order.location || d.order.address || d.clientAddress || '',
+                                      location: d.order.location || d.order.address || d.clientAddress || '',
+                                      deliveryContactPerson: String(d.order.deliveryContactPerson || '').trim(),
+                                      mapLink: d.order.mapLink || '',
+                                      locationLat: d.order.locationLat ?? null,
+                                      locationLng: d.order.locationLng ?? null,
+                                      notes: d.order.notes || '',
+                                      status: 'Pending',
+                                      date: orderDate,
+                                      time: orderTime,
+                                      deliveryDate: orderDate,
+                                      deliveryTime: d.order.deliveryTime || d.order.time || orderTime,
+                                    }
+
+                                    const res = await addOrder(orderPayload)
+                                    createdOrderObj = res || { ...orderPayload }
+                                  }
+
+                                  // 3. Add Payment if payment present
+                                  let createdPaymentObj = null
+                                  if (d.payment && Number(d.payment.amount) > 0) {
+                                    const paymentAmount = Number(d.payment.amount)
+                                    const pDate = new Date()
+                                    const extraNote = d.payment.utr ? `UPI Ref: ${d.payment.utr}` : ''
+                                    const narration = formatPaymentNarration(finalClientName, pDate, extraNote)
+                                    const payMethod = ['cash', 'online', 'cheque'].includes(d.payment.paymentMode)
+                                      ? d.payment.paymentMode
+                                      : 'online'
+                                    const payPayload = {
+                                      clientId: finalClientId || '',
+                                      clientName: finalClientName || 'Customer',
+                                      amount: paymentAmount,
+                                      type: 'payment',
+                                      method: payMethod,
+                                      accountId: payMethod === 'cash' ? 'counter' : 'bank',
+                                      narration,
+                                      note: extraNote || narration,
+                                      date: pDate,
+                                    }
+                                    const res = await addPayment(payPayload)
+                                    createdPaymentObj = res || { ...payPayload }
+                                  }
+
+                                  setExecutedCompounds((prev) => ({
+                                    ...prev,
+                                    [cId]: {
+                                      order: createdOrderObj,
+                                      payment: createdPaymentObj,
+                                      client: createdClientObj,
                                     },
-                                  ],
-                                  totalQty: qty,
-                                  totalAmount,
-                                  qty,
-                                  rate,
-                                  sku,
-                                  address: d.order.location || d.order.address || d.clientAddress || '',
-                                  location: d.order.location || d.order.address || d.clientAddress || '',
-                                  mapLink: d.order.mapLink || '',
-                                  notes: d.order.notes || '',
-                                  status: 'Pending',
-                                  date: orderDate,
-                                  time: orderTime,
-                                  deliveryDate: orderDate,
-                                  deliveryTime: d.order.deliveryTime || d.order.time || orderTime,
+                                  }))
+                                  toast.success('Saved successfully!')
+                                  return true
+                                } catch (err) {
+                                  console.error('Compound execution failed:', err)
+                                  toast.error('Failed to save: ' + err.message)
+                                  return false
+                                } finally {
+                                  setExecutingCompoundId(null)
                                 }
-
-                                const res = await addOrder(orderPayload)
-                                createdOrderObj = res || { ...orderPayload }
-                              }
-
-                              // 3. Add Payment if payment present
-                              let createdPaymentObj = null
-                              if (d.payment && Number(d.payment.amount) > 0) {
-                                const paymentAmount = Number(d.payment.amount)
-                                const pDate = new Date()
-                                const extraNote = d.payment.utr ? `UPI Ref: ${d.payment.utr}` : ''
-                                const narration = formatPaymentNarration(finalClientName, pDate, extraNote)
-                                const payPayload = {
-                                  clientId: finalClientId || '',
-                                  clientName: finalClientName || 'Customer',
-                                  amount: paymentAmount,
-                                  type: 'payment',
-                                  method: d.payment.paymentMode === 'cash' ? 'cash' : 'online',
-                                  accountId: d.payment.paymentMode === 'cash' ? 'counter' : 'bank',
-                                  narration,
-                                  note: extraNote || narration,
-                                  date: pDate,
-                                }
-                                const res = await addPayment(payPayload)
-                                createdPaymentObj = res || { ...payPayload }
-                              }
-
-                              setExecutedCompounds((prev) => ({
-                                ...prev,
-                                [cId]: {
-                                  order: createdOrderObj,
-                                  payment: createdPaymentObj,
-                                  client: createdClientObj,
-                                },
-                              }))
-                              toast.success('Saved successfully!')
-                            } catch (err) {
-                              console.error('Compound execution failed:', err)
-                              toast.error('Failed to save: ' + err.message)
-                            } finally {
-                              setExecutingCompoundId(null)
-                            }
+                              },
+                              { alreadyDone: Boolean(executedCompounds[cId]) },
+                            )
                           }}
-                          className="w-full py-2 px-3 rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-[0.99]"
+                          className="w-full py-2 px-3 rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-[0.99] disabled:opacity-50"
                         >
                           {executingCompoundId === (msg.compoundId || msg.id) ? (
                             <>
@@ -6742,6 +11078,26 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
+                        <label className="text-[10px] uppercase font-bold text-gray-500">Alternate Mobile</label>
+                        <input
+                          type="tel"
+                          maxLength={10}
+                          value={msg.data.alternateMobile || ''}
+                          disabled={createdClients[msg.clientId || msg.id]}
+                          onChange={(e) => {
+                            const val = digitsOnly(e.target.value)
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === msg.id ? { ...m, data: { ...m.data, alternateMobile: val } } : m,
+                              ),
+                            )
+                          }}
+                          className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg font-semibold text-gray-900 focus:bg-white focus:ring-1 focus:ring-amz-orange outline-none"
+                          placeholder="Alternate 10-digit mobile"
+                        />
+                      </div>
+
+                      <div>
                         <label className="text-[10px] uppercase font-bold text-gray-500">Delivery Address</label>
                         <input
                           type="text"
@@ -6790,36 +11146,107 @@ export default function AiAssistantDrawer({
                           placeholder="e.g. 65"
                         />
                       </div>
+
+                      <div>
+                        <label className="text-[10px] uppercase font-bold text-gray-500">Google Maps Link</label>
+                        <input
+                          type="url"
+                          value={msg.data.mapLink || ''}
+                          disabled={createdClients[msg.clientId || msg.id]}
+                          onChange={(e) => {
+                            const val = e.target.value
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === msg.id ? { ...m, data: { ...m.data, mapLink: val } } : m,
+                              ),
+                            )
+                          }}
+                          className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-800 focus:bg-white focus:ring-1 focus:ring-amz-orange outline-none"
+                          placeholder="https://maps.app.goo.gl/..."
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="text-[10px] uppercase font-bold text-gray-500">Notes</label>
+                        <input
+                          type="text"
+                          value={msg.data.notes || ''}
+                          disabled={createdClients[msg.clientId || msg.id]}
+                          onChange={(e) => {
+                            const val = ensureEnglishText(e.target.value)
+                            setMessages((prev) =>
+                              prev.map((m) =>
+                                m.id === msg.id ? { ...m, data: { ...m.data, notes: val } } : m,
+                              ),
+                            )
+                          }}
+                          className="w-full mt-0.5 p-2 bg-gray-50 border border-gray-200 rounded-lg text-gray-800 focus:bg-white focus:ring-1 focus:ring-amz-orange outline-none"
+                          placeholder="Payment terms or delivery notes"
+                        />
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
-                        disabled={createdClients[msg.clientId || msg.id] || !msg.data.name}
+                        disabled={
+                          Boolean(
+                            createdClients[msg.clientId || msg.id] ||
+                            inFlightActions[`client:${msg.clientId || msg.id}`],
+                          ) || !msg.data.name
+                        }
                         onClick={async () => {
-                          try {
-                            const sanitized = sanitizeClientForEnglish(msg.data)
-                            const createdId = await addClient({
-                              name: sanitized.name,
-                              mobile: sanitized.mobile,
-                              address: sanitized.address,
-                              location: sanitized.location || sanitized.address,
-                              rate: Number(sanitized.rate) || 0,
-                            })
-                            const clientRecord = { id: createdId, ...sanitized }
-                            setCreatedClients((prev) => ({
-                              ...prev,
-                              [msg.clientId || msg.id]: clientRecord,
-                            }))
-                            toast.success(`Client "${sanitized.name}" created successfully!`)
-                          } catch (err) {
-                            toast.error('Failed to create client: ' + err.message)
-                          }
+                          const cKey = msg.clientId || msg.id
+                          await runIdempotentAction(
+                            `client:${cKey}`,
+                            async () => {
+                              try {
+                                const sanitized = sanitizeClientForEnglish(msg.data)
+                                const parsedMap = parseGoogleMapsLocation([sanitized.mapLink, sanitized.location, sanitized.address].filter(Boolean).join(' '))
+                                const resolvedMapLink = String(sanitized.mapLink || parsedMap?.mapLink || '').trim()
+                                const createdId = await addClient({
+                                  name: sanitized.name,
+                                  ...(sanitized.displayName ? { displayName: sanitized.displayName } : {}),
+                                  ...(sanitized.contactPerson ? { contactPerson: sanitized.contactPerson } : {}),
+                                  mobile: sanitized.mobile,
+                                  ...(sanitized.alternateMobile ? { alternateMobile: digitsOnly(sanitized.alternateMobile) } : {}),
+                                  address: sanitized.address,
+                                  location: sanitized.location || sanitized.address,
+                                  ...(resolvedMapLink ? { mapLink: resolvedMapLink } : {}),
+                                  ...(parsedMap?.lat !== null && parsedMap?.lat !== undefined ? { locationLat: parsedMap.lat } : {}),
+                                  ...(parsedMap?.lng !== null && parsedMap?.lng !== undefined ? { locationLng: parsedMap.lng } : {}),
+                                  rate: Number(sanitized.rate) || 0,
+                                  ...(sanitized.notes ? { notes: sanitized.notes } : {}),
+                                  isRegular: Boolean(msg.data.isRegular),
+                                  isDefaulter: Boolean(msg.data.isDefaulter),
+                                })
+                                const clientRecord = {
+                                  id: createdId,
+                                  ...sanitized,
+                                  ...(resolvedMapLink ? { mapLink: resolvedMapLink } : {}),
+                                }
+                                setCreatedClients((prev) => ({
+                                  ...prev,
+                                  [cKey]: clientRecord,
+                                }))
+                                toast.success(`Client "${sanitized.name}" created successfully!`)
+                                return true
+                              } catch (err) {
+                                toast.error('Failed to create client: ' + err.message)
+                                return false
+                              }
+                            },
+                            { alreadyDone: Boolean(createdClients[cKey]) },
+                          )
                         }}
                         className="flex-1 py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer shadow-xs text-xs"
                       >
                         <UserPlus className="w-3.5 h-3.5" />
-                        {createdClients[msg.clientId || msg.id] ? 'Client Created ✓' : 'Create Client Now'}
+                        {createdClients[msg.clientId || msg.id]
+                          ? 'Client Created ✓'
+                          : inFlightActions[`client:${msg.clientId || msg.id}`]
+                            ? 'Creating...'
+                            : 'Create Client Now'}
                       </button>
 
                       {(onOpenAddClient || onOpenEditClient) && (
@@ -6858,6 +11285,9 @@ export default function AiAssistantDrawer({
                         <p className="font-bold text-gray-900 text-sm">{msg.data.vendorName}</p>
                         <p className="text-[11px] text-gray-500">
                           Bill #{msg.data.billNumber} • {msg.data.billDate}
+                          {Number(msg.data.totalAmount) > 0
+                            ? ` • ₹${Number(msg.data.totalAmount).toLocaleString('en-IN')}`
+                            : ''}
                         </p>
                       </div>
                       <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded text-[10px] font-bold">
@@ -6873,14 +11303,17 @@ export default function AiAssistantDrawer({
                       {msg.data.items.length === 0 ? (
                         <p className="text-gray-500 italic">No recognized water products found.</p>
                       ) : (
-                        msg.data.items.map((it) => (
+                        msg.data.items.map((it, itemIdx) => (
                           <div
-                            key={it.sku}
+                            key={`${it.sku}-${itemIdx}`}
                             className="flex items-center justify-between bg-white p-2 rounded-lg border border-gray-200"
                           >
                             <div>
                               <span className="font-semibold text-gray-900">{it.sku}</span>
-                              <span className="text-[10px] text-gray-400 block">{it.unit}</span>
+                              <span className="text-[10px] text-gray-400 block">
+                                {it.unit}
+                                {Number(it.rate) > 0 ? ` • ₹${Number(it.rate).toLocaleString('en-IN')}` : ''}
+                              </span>
                             </div>
                             <div className="flex items-center gap-2">
                               {!inwardedBills[msg.id] && (
@@ -6909,7 +11342,7 @@ export default function AiAssistantDrawer({
                     </div>
 
                     {/* Action Button */}
-                    <div className="pt-2">
+                    <div className="pt-2 space-y-1.5">
                       {inwardedBills[msg.id] ? (
                         <div className="w-full bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold py-2 rounded-lg flex items-center justify-center gap-1.5">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600" />
@@ -6918,12 +11351,31 @@ export default function AiAssistantDrawer({
                       ) : (
                         <button
                           type="button"
+                          disabled={Boolean(inwardedBills[msg.id] || inFlightActions[`bill:${msg.id}`])}
                           onClick={() => handleConfirmBillInward(msg.id, msg.data)}
-                          className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                          className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 shadow-sm transition-colors disabled:opacity-50 cursor-pointer"
                         >
                           <Package className="w-4 h-4" />
                           <span>Confirm & Inward to Stock</span>
                         </button>
+                      )}
+                      {Number(msg.data.totalAmount) > 0 && (
+                        loggedBillExpenses[msg.id] ? (
+                          <div className="w-full bg-rose-50 border border-rose-200 text-rose-800 font-bold py-1.5 rounded-lg flex items-center justify-center gap-1 text-[11px]">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-rose-600" />
+                            <span>Bill Expense Logged (₹{Number(msg.data.totalAmount).toLocaleString('en-IN')})</span>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(inFlightActions[`bill_exp:${msg.id}`])}
+                            onClick={() => handleLogVendorBillExpense(msg.id, msg.data)}
+                            className="w-full bg-white hover:bg-rose-50 border border-rose-300 text-rose-700 font-bold py-1.5 px-3 rounded-lg flex items-center justify-center gap-1.5 text-[11px] transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <IndianRupee className="w-3.5 h-3.5" />
+                            <span>Log ₹{Number(msg.data.totalAmount).toLocaleString('en-IN')} Expense</span>
+                          </button>
+                        )
                       )}
                     </div>
                   </div>
@@ -6957,26 +11409,13 @@ export default function AiAssistantDrawer({
                         </div>
 
                         {!isBatchDone ? (
-                          <button
-                            type="button"
-                            disabled={loading || msg.data.sales.length === 0}
-                            onClick={() => handleConfirmRetailSales(msg.id, msg.data)}
-                            className="px-2.5 py-1 bg-[#131921] hover:bg-black text-[#ff9900] rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-xs active:scale-95 transition-all shrink-0 cursor-pointer disabled:opacity-50"
-                          >
-                            <Check size={12} />
-                            Confirm Now
-                          </button>
+                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full text-[9px] font-black uppercase tracking-wider shrink-0">
+                            Ready
+                          </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onNavigateTab?.('orders')
-                              onClose()
-                            }}
-                            className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[9px] font-black uppercase tracking-wider flex items-center gap-1 shrink-0"
-                          >
-                            View in Orders ➔
-                          </button>
+                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full text-[9px] font-black uppercase tracking-wider flex items-center gap-1 shrink-0">
+                            <Check size={10} /> Confirmed
+                          </span>
                         )}
                       </div>
 
@@ -7039,7 +11478,7 @@ export default function AiAssistantDrawer({
                                 </div>
 
                                 {/* Delivery Date / Time / Address Badges */}
-                                {(sale.date || sale.deliveryDate || sale.deliveryTime || sale.address) && (
+                                {(sale.date || sale.deliveryDate || sale.deliveryTime || sale.address || sale.mapLink) && (
                                   <div className="flex flex-wrap items-center gap-1 text-[10px] text-gray-700 bg-amber-50/70 p-1.5 rounded-lg border border-amber-200/60 font-semibold">
                                     {(sale.date || sale.deliveryDate) && (
                                       <span className="inline-flex items-center gap-1 font-black text-amber-900 bg-amber-100 px-1.5 py-0.5 rounded">
@@ -7055,6 +11494,18 @@ export default function AiAssistantDrawer({
                                       <span className="inline-flex items-center gap-1 text-gray-800 truncate max-w-[240px]" title={sale.address}>
                                         📍 {sale.address}
                                       </span>
+                                    )}
+                                    {sale.mapLink && (
+                                      <a
+                                        href={sale.mapLink}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="inline-flex items-center gap-0.5 font-black text-emerald-800 bg-emerald-100 hover:bg-emerald-200 px-1.5 py-0.5 rounded transition-colors"
+                                        title={sale.mapLink}
+                                      >
+                                        📍 Map
+                                      </a>
                                     )}
                                   </div>
                                 )}
@@ -7193,7 +11644,7 @@ export default function AiAssistantDrawer({
                         ) : (
                           <button
                             type="button"
-                            disabled={loading || msg.data.sales.length === 0}
+                            disabled={loading || isBatchDone || Boolean(inFlightActions[`sales:${msg.id}`]) || msg.data.sales.length === 0}
                             onClick={() => handleConfirmRetailSales(msg.id, msg.data)}
                             className="w-full bg-[#131921] hover:bg-black text-[#ff9900] font-black py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50"
                           >
@@ -7225,6 +11676,7 @@ export default function AiAssistantDrawer({
                   const entries = msg.data.entries || []
                   const totalAmt = entries.reduce((s, e) => s + Number(e.amount || 0), 0)
                   const isBatchDone = processedSalesBatches[msg.id]
+                  const isOnlyExpenseCard = entries.length > 0 && entries.every((e) => e.type === 'expense')
 
                   return (
                     <div
@@ -7238,7 +11690,7 @@ export default function AiAssistantDrawer({
                           </span>
                           <div className="min-w-0">
                             <span className="text-[11px] font-black uppercase text-gray-800 tracking-tight block">
-                              Handover Card
+                              {isOnlyExpenseCard ? 'Expense Card' : 'Handover Card'}
                             </span>
                             <span className="text-[10px] text-gray-500 font-bold block truncate">
                               {entries.length} {entries.length === 1 ? 'entry' : 'entries'} • ₹{totalAmt.toLocaleString('en-IN')}
@@ -7247,15 +11699,9 @@ export default function AiAssistantDrawer({
                         </div>
 
                         {!isBatchDone ? (
-                          <button
-                            type="button"
-                            disabled={loading || entries.length === 0}
-                            onClick={() => handleConfirmAccountEntries(msg.id, msg.data)}
-                            className="bg-blue-600 hover:bg-blue-700 text-white font-black text-[10px] py-1 px-2.5 rounded-lg flex items-center gap-1 uppercase tracking-wide cursor-pointer transition-all shadow-2xs active:scale-95 disabled:opacity-50"
-                          >
-                            <Zap className="w-3 h-3 text-amber-300 fill-amber-300" />
-                            Confirm Now
-                          </button>
+                          <span className="text-[10px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full uppercase tracking-wide shrink-0">
+                            Ready
+                          </span>
                         ) : (
                           <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full flex items-center gap-1">
                             <Check className="w-3 h-3 text-emerald-600" /> Logged
@@ -7273,7 +11719,7 @@ export default function AiAssistantDrawer({
                             const isCollection = entry.type === 'collection'
                             const isExpense = entry.type === 'expense'
 
-                            const fromMeta = getAccountMeta(entry.fromAccount || 'nilesh')
+                            const fromMeta = getAccountMeta(entry.fromAccount || 'counter')
                             const toMeta = getAccountMeta(entry.toAccount || 'counter')
                             const acctMeta = getAccountMeta(entry.accountId || 'counter')
 
@@ -7303,6 +11749,51 @@ export default function AiAssistantDrawer({
                                     </div>
                                     {entry.notes && (
                                       <p className="text-[10px] text-gray-400 truncate">{entry.notes}</p>
+                                    )}
+                                    {isExpense && !isBatchDone && (
+                                      <div className="flex flex-wrap gap-1 mt-1" onClick={(e) => e.stopPropagation()}>
+                                        <select
+                                          aria-label="Expense account"
+                                          value={entry.accountId || 'counter'}
+                                          onChange={(e) => handleUpdateAccountEntry(msg.id, eIdx, { accountId: e.target.value })}
+                                          className="text-[10px] bg-white border border-gray-200 rounded px-1.5 py-0.5 font-semibold text-gray-700"
+                                        >
+                                          {DEFAULT_ACCOUNTS.map((acc) => (
+                                            <option key={acc.id} value={acc.id}>
+                                              {acc.name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <select
+                                          aria-label="Expense category"
+                                          value={entry.category || 'Miscellaneous'}
+                                          onChange={(e) => handleUpdateAccountEntry(msg.id, eIdx, { category: e.target.value })}
+                                          className="text-[10px] bg-white border border-gray-200 rounded px-1.5 py-0.5 font-semibold text-gray-700"
+                                        >
+                                          {Array.from(
+                                            new Set([
+                                              ...(Array.isArray(expenseCategories) && expenseCategories.length > 0
+                                                ? expenseCategories
+                                                : [
+                                                    'Fuel / Transport',
+                                                    'Loading / Labor',
+                                                    'Maintenance',
+                                                    'Food & Refreshments',
+                                                    'Salary',
+                                                    'Staff Advance',
+                                                    'Raw Material',
+                                                    'Packaging',
+                                                    'Rent',
+                                                    'Electricity',
+                                                  ]),
+                                              ...(entry.category ? [entry.category] : []),
+                                              'Miscellaneous',
+                                            ]),
+                                          ).map((cat) => (
+                                            <option key={cat} value={cat}>{cat}</option>
+                                          ))}
+                                        </select>
+                                      </div>
                                     )}
                                   </div>
                                 </div>
@@ -7345,7 +11836,7 @@ export default function AiAssistantDrawer({
                         ) : (
                           <button
                             type="button"
-                            disabled={loading || entries.length === 0}
+                            disabled={loading || isBatchDone || Boolean(inFlightActions[`accounts:${msg.id}`]) || entries.length === 0}
                             onClick={() => handleConfirmAccountEntries(msg.id, msg.data)}
                             className="w-full bg-[#131921] hover:bg-black text-[#ff9900] font-black py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all text-xs uppercase tracking-wider cursor-pointer disabled:opacity-50"
                           >
@@ -7357,7 +11848,7 @@ export default function AiAssistantDrawer({
 
                       {/* Small Feedback Button */}
                       <div className="flex items-center justify-between text-[10px] text-gray-400 px-1 pt-0.5">
-                        <span className="truncate">Catering & Retail Orders</span>
+                        <span className="truncate">Accounts & Cash Entries</span>
                         <button
                           type="button"
                           onClick={() => handleOpenFeedbackForMessage(msg)}
@@ -7375,25 +11866,48 @@ export default function AiAssistantDrawer({
                 {/* 2. Interactive Stock Summary Card */}
                 {msg.type === 'stock_summary' && msg.data && (
                   <div className="mt-3 bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {msg.data.stockItems.map((item) => (
-                        <div
-                          key={item.sku}
-                          className="bg-white p-2 rounded-lg border border-gray-200 flex items-center justify-between"
-                        >
-                          <div>
-                            <span className="font-bold text-gray-900 block">{item.label}</span>
-                            <span className="text-[10px] text-gray-400">{item.unit}</span>
-                          </div>
-                          <span
-                            className="font-extrabold text-sm px-2 py-0.5 rounded"
-                            style={{ color: item.color }}
+                    {Array.isArray(msg.data.stockItems) && msg.data.stockItems.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {msg.data.stockItems.map((item) => (
+                          <div
+                            key={item.sku}
+                            className="bg-white p-2 rounded-lg border border-gray-200 flex items-center justify-between"
                           >
-                            {item.qty}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                            <div>
+                              <span className="font-bold text-gray-900 block">{item.label}</span>
+                              <span className="text-[10px] text-gray-400">{item.unit}</span>
+                            </div>
+                            <span
+                              className="font-extrabold text-sm px-2 py-0.5 rounded"
+                              style={{ color: item.color }}
+                            >
+                              {item.qty}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {Array.isArray(msg.data.movements) && msg.data.movements.length > 0 && (
+                      <div className="space-y-1 pt-1 border-t border-gray-200">
+                        <p className="text-[10px] font-black uppercase text-gray-500">
+                          Recent {msg.data.movementType || 'Stock'} Entries
+                        </p>
+                        {msg.data.movements.map((m) => (
+                          <div
+                            key={m.id}
+                            className="bg-white px-2.5 py-1.5 rounded-lg border border-gray-200 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-bold text-gray-900 truncate">{m.narration}</p>
+                              <p className="text-[10px] text-gray-500 truncate">{m.sku} • {m.date}</p>
+                            </div>
+                            <span className={`font-black shrink-0 ${m.qty >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                              {m.qty >= 0 ? '+' : ''}{m.qty}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <div className="pt-1 flex gap-2">
                       <button
                         type="button"
@@ -7412,26 +11926,32 @@ export default function AiAssistantDrawer({
                 {/* 3. Interactive Pending Orders Card (Compact 2-line layout, icon-only) */}
                 {msg.type === 'orders_list' && msg.data?.orders?.length > 0 && (
                   <div className="mt-2 space-y-1.5">
-                    {msg.data.orders.map((ord) => (
+                    {msg.data.orders.map((ord) => {
+                      const ordQty = getOrderBoxes(ord)
+                      const ordSku = ord.sku || ord.items?.[0]?.sku || ord.product || '200ml'
+                      const isOrdDelivered = String(ord.status || '').toLowerCase() === 'delivered'
+                      const ordDate = ord.deliveryDate || ord.date || ''
+                      return (
                       <div
                         key={ord.id}
                         className="bg-white border border-gray-200 rounded-lg p-2 text-xs space-y-1 shadow-2xs hover:shadow-xs transition-all"
                       >
                         <div className="flex items-center justify-between gap-1 min-w-0">
                           <span className="font-bold text-gray-900 truncate">
-                            {ord.clientName || ord.name || 'Customer'}
+                            {ord.clientName || ord.customer || ord.name || 'Customer'}
                           </span>
                           <div className="flex items-center gap-1 shrink-0">
                             <span className="text-[10px] px-1.5 py-0.2 rounded font-bold bg-amber-100 text-amber-800 uppercase">
-                              {ord.qty}x {ord.sku || ord.product || '200ml'}
+                              {ordQty}x {ordSku}
                             </span>
                           </div>
                         </div>
                         <div className="flex items-center justify-between gap-1 pt-0.5">
                           <span className="text-[10px] text-gray-500 truncate flex-1">
-                            {ord.address ? `📍 ${ord.address}` : `⏰ ${ord.time || 'Today'}`}
+                            {ordDate ? `📅 ${ordDate}${ord.address ? ` • 📍 ${ord.address}` : ''}` : ord.address ? `📍 ${ord.address}` : `⏰ ${ord.time || 'Today'}`}
                           </span>
                           <div className="flex items-center gap-1 shrink-0">
+                            {!isOrdDelivered && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -7444,6 +11964,7 @@ export default function AiAssistantDrawer({
                             >
                               <Check className="w-3.5 h-3.5" />
                             </button>
+                            )}
                             {onOpenOrderModal && (
                               <button
                                 type="button"
@@ -7488,7 +12009,112 @@ export default function AiAssistantDrawer({
                           </div>
                         </div>
                       </div>
-                    ))}
+                      )
+                    })}
+                  </div>
+                )}
+
+                {/* 3.8. Interactive Clients Directory Card */}
+                {msg.type === 'clients_list' && Array.isArray(msg.data?.clients) && msg.data.clients.length > 0 && (
+                  <div className="mt-3 space-y-2">
+                    {msg.data.clients.map((cli) => {
+                      const cName = cli.displayName || cli.name || 'Unnamed Client'
+                      const cMobile = (cli.mobile || cli.phone || '').replace(/\D/g, '')
+                      const cLoc = cli.location || cli.address || ''
+                      const cRate = Number(cli.rate) || 0
+                      const cDue = Number(cli.outstanding ?? cli.balance ?? 0)
+
+                      return (
+                        <div
+                          key={cli.id || cName}
+                          className="bg-gray-50 border border-gray-200 rounded-xl p-2.5 text-xs transition-all hover:border-blue-300"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="font-bold text-gray-900 truncate">{cName}</p>
+                                {cli.active === false ? (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-gray-200 text-gray-600 font-bold">
+                                    Inactive
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-bold">
+                                    Active
+                                  </span>
+                                )}
+                                {cli.isRegular && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 font-bold">
+                                    Regular
+                                  </span>
+                                )}
+                                {cli.isDefaulter && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-bold">
+                                    Defaulter
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 mt-0.5 text-[11px] text-gray-600 flex-wrap">
+                                {cMobile && (
+                                  <span className="font-semibold text-gray-700">📱 {cMobile}</span>
+                                )}
+                                {cRate > 0 && (
+                                  <span className="font-bold text-blue-700">₹{cRate}/box</span>
+                                )}
+                                {cDue > 0 && (
+                                  <span className="font-bold text-rose-600">Due: ₹{cDue.toLocaleString('en-IN')}</span>
+                                )}
+                              </div>
+                              {cLoc && (
+                                <p className="text-[10px] text-gray-500 truncate mt-0.5">📍 {cLoc}</p>
+                              )}
+                              {cli.notes && (
+                                <p className="text-[10px] text-purple-700 italic truncate mt-0.5">📝 {cli.notes}</p>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleSend(`Book order for ${cName}`)
+                                }}
+                                className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] transition-colors cursor-pointer"
+                              >
+                                Order
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  handleSend(`Send bill to ${cName}`)
+                                }}
+                                className="px-2 py-1 rounded bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold text-[10px] transition-colors cursor-pointer"
+                              >
+                                Bill
+                              </button>
+                              {(onOpenEditClient || onNavigateTab) && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    if (onOpenEditClient) {
+                                      onOpenEditClient(cli)
+                                    } else if (onNavigateTab) {
+                                      onNavigateTab('clients')
+                                      onClose?.()
+                                    }
+                                  }}
+                                  className="px-2 py-1 rounded bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 font-bold text-[10px] transition-colors cursor-pointer"
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
                   </div>
                 )}
 
@@ -7523,30 +12149,33 @@ export default function AiAssistantDrawer({
                 )}
 
                 {/* 5. Interactive Accounts / Staff Cash Custody Card */}
-                {msg.type === 'accounts_summary' && msg.data?.balances && (
+                {msg.type === 'accounts_summary' && msg.data?.balances && (() => {
+                  const custodyList =
+                    Array.isArray(msg.data.custodyEntries) && msg.data.custodyEntries.length > 0
+                      ? msg.data.custodyEntries
+                      : getCustodyAccountEntries(msg.data.balances)
+                  return (
                   <div className="mt-3 bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2.5 text-xs">
                     <div className="grid grid-cols-2 gap-2">
-                      <div className="bg-white p-2 rounded-lg border border-blue-100 flex flex-col justify-between">
-                        <div className="flex items-center justify-between">
-                          <span className="font-extrabold text-blue-700">Nilesh</span>
-                          <span className="w-2 h-2 rounded-full bg-blue-600" />
+                      {custodyList.map((entry, idx) => (
+                        <div
+                          key={entry.id}
+                          className={`bg-white p-2 rounded-lg border flex flex-col justify-between ${
+                            idx % 2 === 0 ? 'border-blue-100' : 'border-purple-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className={`font-extrabold ${idx % 2 === 0 ? 'text-blue-700' : 'text-purple-700'}`}>
+                              {entry.label}
+                            </span>
+                            <span className={`w-2 h-2 rounded-full ${idx % 2 === 0 ? 'bg-blue-600' : 'bg-purple-600'}`} />
+                          </div>
+                          <span className={`text-sm font-black mt-1 ${idx % 2 === 0 ? 'text-blue-800' : 'text-purple-800'}`}>
+                            ₹{Number(entry.balance || 0).toLocaleString('en-IN')}
+                          </span>
+                          <span className="text-[9px] text-gray-400 font-semibold">Staff Custody</span>
                         </div>
-                        <span className="text-sm font-black text-blue-800 mt-1">
-                          ₹{Number(msg.data.balances.nilesh || 0).toLocaleString('en-IN')}
-                        </span>
-                        <span className="text-[9px] text-gray-400 font-semibold">Staff Custody</span>
-                      </div>
-
-                      <div className="bg-white p-2 rounded-lg border border-purple-100 flex flex-col justify-between">
-                        <div className="flex items-center justify-between">
-                          <span className="font-extrabold text-purple-700">Hiteshbhai</span>
-                          <span className="w-2 h-2 rounded-full bg-purple-600" />
-                        </div>
-                        <span className="text-sm font-black text-purple-800 mt-1">
-                          ₹{Number(msg.data.balances.hiteshbhai || 0).toLocaleString('en-IN')}
-                        </span>
-                        <span className="text-[9px] text-gray-400 font-semibold">Staff Custody</span>
-                      </div>
+                      ))}
 
                       <div className="bg-white p-2 rounded-lg border border-emerald-100 flex flex-col justify-between">
                         <div className="flex items-center justify-between">
@@ -7584,7 +12213,8 @@ export default function AiAssistantDrawer({
                       </button>
                     </div>
                   </div>
-                )}
+                  )
+                })()}
 
                 {/* 5B. Interactive Staff Order Delivery Reminder Card */}
                 {msg.type === 'staff_order_reminder' && msg.data && (() => {
@@ -7640,11 +12270,11 @@ export default function AiAssistantDrawer({
 
                   return (
                     <div className="mt-2 bg-white border border-amber-300 rounded-lg p-2 text-xs space-y-1.5 shadow-2xs">
-                      {/* Compact 1-line reminder bar */}
-                      <div className="flex items-center justify-between gap-1.5 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-200">
-                            📲 Remind {msg.data.assignedStaffName || 'Nilesh'}
+                      {/* Compact header bar with responsive wrap */}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full truncate px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-200">
+                            📲 Remind {msg.data.assignedStaffName || getAvailableStaffDirectory()[0]?.name || 'Staff'}
                           </span>
                           <span className="font-bold text-gray-900 truncate text-[11px]">
                             {Array.isArray(msg.data.orders) && msg.data.orders.length > 0
@@ -7759,13 +12389,13 @@ export default function AiAssistantDrawer({
                     <div
                       className="mt-2 bg-white border border-teal-200 rounded-xl p-2 space-y-1 text-xs text-gray-800 shadow-2xs transition-all"
                     >
-                      {/* Line 1: Staff, Target, Day/Night & Icon-Only Action Buttons */}
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-1.5 py-0.2 rounded text-[10px] font-black uppercase bg-teal-100 text-teal-800">
+                      {/* Line 1: Staff, Target, Day/Night & Action Buttons */}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full truncate px-1.5 py-0.5 rounded text-[10px] font-black uppercase bg-teal-100 text-teal-800">
                             👤 {msg.data.assignedStaffName}
                           </span>
-                          <span className="shrink-0 text-[10px] text-gray-500 font-semibold">
+                          <span className="text-[10px] text-gray-500 font-semibold">
                             🎯 {msg.data.targetLabel || 'Today'}
                           </span>
                           <span
@@ -7960,13 +12590,13 @@ export default function AiAssistantDrawer({
                   return (
                     <div className="mt-2 bg-white border border-blue-200 hover:border-blue-400 rounded-xl p-2.5 space-y-1.5 text-xs text-gray-800 shadow-2xs transition-all">
                       {/* Line 1: Customer Name, Phone, and Action Buttons */}
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-black uppercase bg-blue-100 text-blue-800 flex items-center gap-1">
-                            <User className="w-3 h-3 text-blue-600" />
-                            {msg.data.clientName}
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full truncate px-2 py-0.5 rounded text-[11px] font-black uppercase bg-blue-100 text-blue-800 inline-flex items-center gap-1">
+                            <User className="w-3 h-3 shrink-0 text-blue-600" />
+                            <span className="truncate">{msg.data.clientName}</span>
                           </span>
-                          <span className="shrink-0 text-[11px] text-gray-500 font-medium">
+                          <span className="text-[11px] text-gray-500 font-medium">
                             {displayPhone ? displayPhone : 'No phone'}
                           </span>
                         </div>
@@ -8101,8 +12731,13 @@ export default function AiAssistantDrawer({
                     ) : (
                       <div className="space-y-1.5">
                         {msg.data.tasks.map((task) => {
-                          const staffName = task.assignedStaffName || (task.assignedTo === 'hiteshbhai' ? 'Hiteshbhai' : 'Nilesh')
-                          const staffPhone = task.staffPhone || (staffList || []).find((s) => s.id === task.assignedTo || s.name?.toLowerCase().includes(String(staffName).toLowerCase()))?.mobile || ''
+                          const staffDir = getAvailableStaffDirectory()
+                          const matchedEmp =
+                            staffDir.find((s) => s.id === task.assignedTo) ||
+                            resolveStaffMemberFromText(task.assignedStaffName || task.assignedTo || '')
+                          const staffName = task.assignedStaffName || matchedEmp?.name || task.assignedTo || 'Staff'
+                          const staffPhone = task.staffPhone || matchedEmp?.mobile || ''
+                          const staffIdx = matchedEmp ? staffDir.indexOf(matchedEmp) : 0
                           const followCount = Number(task.followUpCount || 0)
                           const isDone = task.stage === 'complete' || task.stage === 'archived'
 
@@ -8116,15 +12751,15 @@ export default function AiAssistantDrawer({
                               }`}
                             >
                               {/* Line 1: Staff Badge, Truncated Task Text, Due Date & Follow-up Count */}
-                              <div className="flex items-center justify-between gap-1.5 min-w-0">
-                                <span className={`shrink-0 px-1.5 py-0.2 rounded text-[9px] font-black uppercase ${
-                                  task.assignedTo === 'hiteshbhai'
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                                  staffIdx % 2 === 1
                                     ? 'bg-purple-100 text-purple-800'
                                     : 'bg-blue-100 text-blue-800'
                                 }`}>
                                   👤 {staffName}
                                 </span>
-                                <span className="truncate flex-1 font-bold text-xs text-gray-900" title={task.text}>
+                                <span className="truncate flex-1 min-w-[120px] font-bold text-xs text-gray-900" title={task.text}>
                                   {task.text}
                                 </span>
                                 <span className="shrink-0 text-[10px] text-gray-400 font-medium">
@@ -8345,14 +12980,14 @@ export default function AiAssistantDrawer({
                   }
 
                   return (
-                    <div className="mt-2 bg-white border border-emerald-200 hover:border-emerald-400 rounded-xl p-2.5 space-y-1.5 text-xs text-gray-800 shadow-2xs transition-all">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-black uppercase bg-emerald-100 text-emerald-800 flex items-center gap-1">
-                            <FileText className="w-3 h-3 text-emerald-600" />
-                            {invData.clientName}
+                    <div className={`${msg.text ? 'mt-2' : ''} bg-white border border-emerald-200 hover:border-emerald-400 rounded-xl p-2.5 space-y-2 text-xs text-gray-800 shadow-2xs transition-all`}>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full px-2 py-0.5 rounded text-[11px] font-black uppercase bg-emerald-100 text-emerald-800 inline-flex items-center gap-1">
+                            <FileText className="w-3 h-3 shrink-0 text-emerald-600" />
+                            <span className="truncate">{invData.clientName}</span>
                           </span>
-                          <span className="shrink-0 text-[11px] text-gray-500 font-medium">
+                          <span className="text-[11px] text-gray-500 font-medium">
                             {displayPhone || 'No phone'}
                           </span>
                         </div>
@@ -8366,7 +13001,7 @@ export default function AiAssistantDrawer({
                         <div className="text-gray-500 text-[10px]">📅 Date: {invData.order?.deliveryDate || invData.order?.date || 'Today'} • Ref: {invData.order?.orderId || invData.order?.id || 'Direct'}</div>
                       </div>
 
-                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                         <button
                           type="button"
                           aria-label="Download Invoice PDF"
@@ -8442,22 +13077,23 @@ export default function AiAssistantDrawer({
                     }
                   }
 
+                  const stopCount = rData.orders?.length || 0
                   return (
-                    <div className="mt-2 bg-white border border-teal-200 hover:border-teal-400 rounded-xl p-2.5 space-y-1.5 text-xs text-gray-800 shadow-2xs transition-all">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-black uppercase bg-teal-100 text-teal-800 flex items-center gap-1">
-                            <Truck className="w-3 h-3 text-teal-600" />
-                            Dispatch Roster ({rData.targetDate})
+                    <div className={`${msg.text ? 'mt-2' : ''} bg-white border border-teal-200 hover:border-teal-400 rounded-xl p-2.5 space-y-2 text-xs text-gray-800 shadow-2xs transition-all`}>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full px-2 py-0.5 rounded text-[11px] font-black uppercase bg-teal-100 text-teal-800 inline-flex items-center gap-1">
+                            <Truck className="w-3 h-3 shrink-0 text-teal-600" />
+                            <span>Dispatch Roster ({rData.targetDate})</span>
                           </span>
                           {rData.staffName && (
-                            <span className="shrink-0 text-[11px] text-teal-700 font-bold bg-teal-50 px-1.5 py-0.5 rounded border border-teal-200">
+                            <span className="text-[11px] text-teal-700 font-bold bg-teal-50 px-1.5 py-0.5 rounded border border-teal-200">
                               👤 {rData.staffName}
                             </span>
                           )}
                         </div>
-                        <span className="shrink-0 text-[11px] font-black text-gray-700">
-                          📦 {rData.orders?.length || 0} stops ({rData.totalBoxes || 0} bxs)
+                        <span className="text-[11px] font-black text-gray-700 bg-gray-100 px-1.5 py-0.5 rounded">
+                          📦 {stopCount} {stopCount === 1 ? 'stop' : 'stops'} ({rData.totalBoxes || 0} bxs)
                         </span>
                       </div>
 
@@ -8468,6 +13104,9 @@ export default function AiAssistantDrawer({
                               <span className="font-bold text-gray-900">{idx + 1}. {o.clientName || o.name}</span>
                               <span className="text-gray-500 ml-1">({o.qty || o.items?.[0]?.qty || 1} bxs)</span>
                               <div className="text-[10px] text-gray-500 font-sans truncate">📍 {o.address || o.location || 'Vadodara'}</div>
+                              {o.deliveryContactPerson && (
+                                <div className="text-[10px] text-gray-600 font-sans truncate">👤 Contact: {o.deliveryContactPerson}</div>
+                              )}
                             </div>
                           ))
                         ) : (
@@ -8475,7 +13114,7 @@ export default function AiAssistantDrawer({
                         )}
                       </div>
 
-                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                         <button
                           type="button"
                           aria-label="WhatsApp Roster"
@@ -8520,26 +13159,7 @@ export default function AiAssistantDrawer({
                       ? `+91 ${cleanPhone.slice(2)}`
                       : cleanPhone
 
-                  const handleDownloadStatementPdf = async () => {
-                    try {
-                      const clientOrders = (orders || []).filter((o) => (o.clientId === stmtData.clientId) || (o.clientName || '').toLowerCase().includes((stmtData.clientName || '').toLowerCase()))
-                      const file = buildLedgerPdf({
-                        clientName: stmtData.clientName,
-                        clientMobile: stmtData.clientMobile || '',
-                        clientAddress: stmtData.clientAddress || '',
-                        clientId: stmtData.clientId || '',
-                        dateRangeLabel: stmtData.dateRange || 'Current Month',
-                        txns: clientOrders,
-                        openingBalance: 0,
-                        paymentSettings: aiSettings?.paymentSettings,
-                        filename: `statement_${stmtData.clientName.replace(/\s+/g, '_')}.pdf`,
-                      })
-                      await shareOrDownloadPdf(file, `Statement - ${stmtData.clientName}`)
-                      toast.success(`Ledger statement PDF ready for ${stmtData.clientName}!`, { icon: '📊' })
-                    } catch (err) {
-                      toast.error('Failed to generate statement PDF: ' + err.message)
-                    }
-                  }
+                  const handleDownloadStatementPdf = () => downloadCustomerStatementPdf(stmtData)
 
                   const handleWhatsAppStatement = () => {
                     const duesStr = Number(stmtData.dues || 0).toLocaleString('en-IN')
@@ -8552,19 +13172,19 @@ export default function AiAssistantDrawer({
                   }
 
                   return (
-                    <div className="mt-2 bg-white border border-indigo-200 hover:border-indigo-400 rounded-xl p-2.5 space-y-1.5 text-xs text-gray-800 shadow-2xs transition-all">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="shrink-0 px-2 py-0.5 rounded text-[11px] font-black uppercase bg-indigo-100 text-indigo-800 flex items-center gap-1">
-                            <ClipboardList className="w-3 h-3 text-indigo-600" />
-                            {stmtData.clientName}
+                    <div className={`${msg.text ? 'mt-2' : ''} bg-white border border-indigo-200 hover:border-indigo-400 rounded-xl p-2.5 space-y-2 text-xs text-gray-800 shadow-2xs transition-all`}>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full px-2 py-0.5 rounded text-[11px] font-black uppercase bg-indigo-100 text-indigo-800 inline-flex items-center gap-1">
+                            <ClipboardList className="w-3 h-3 shrink-0 text-indigo-600" />
+                            <span className="truncate">{stmtData.clientName}</span>
                           </span>
-                          <span className="shrink-0 text-[11px] text-gray-500 font-medium">
+                          <span className="text-[11px] text-gray-500 font-medium">
                             {displayPhone || 'No phone'}
                           </span>
                         </div>
                         <span className="shrink-0 text-[11px] font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
-                          Due: ₹{Number(stmtData.dues || 0).toLocaleString('en-IN')}
+                          {stmtData.targetType === 'staff' ? 'Advance' : 'Due'}: ₹{Number(stmtData.dues || 0).toLocaleString('en-IN')}
                         </span>
                       </div>
 
@@ -8572,7 +13192,7 @@ export default function AiAssistantDrawer({
                         <div>📊 Period: <span className="font-semibold text-gray-900">{stmtData.dateRange || 'Current Month'}</span></div>
                       </div>
 
-                      <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
                         <button
                           type="button"
                           aria-label="Download Statement PDF"
@@ -8610,6 +13230,269 @@ export default function AiAssistantDrawer({
                     </div>
                   )
                 })()}
+
+                {/* 10b. Interactive Recent Transactions Card */}
+                {msg.type === 'transactions_list' && msg.data && Array.isArray(msg.data.transactions) && msg.data.transactions.length > 0 && (() => {
+                  const txCard = msg.data
+                  const cleanPhone = normalizeIndianPhone(txCard.clientMobile)
+                  const displayPhone =
+                    cleanPhone && cleanPhone.length === 12 && cleanPhone.startsWith('91')
+                      ? `+91 ${cleanPhone.slice(2)}`
+                      : cleanPhone
+
+                  const buildTxShareText = () => {
+                    const lines = txCard.transactions.map((t, idx) => {
+                      const tag = t.delta > 0 ? 'Billed (+Dr)' : 'Credited (-Cr)'
+                      return `${idx + 1}. ${t.dateStr} | ${tag} ₹${Number(t.amount || 0).toLocaleString('en-IN')}${t.method && t.method !== 'SYSTEM' ? ` (${String(t.method).toUpperCase()})` : ''} - ${t.narration}`
+                    })
+                    return `📒 *RECENT TRANSACTIONS - ANJANI WATER*\n*Customer:* ${txCard.clientName}\n*Current Due:* ₹${Number(txCard.dues || 0).toLocaleString('en-IN')}\n\n${lines.join('\n')}`
+                  }
+
+                  const handleWhatsAppTx = () => {
+                    const msgText = buildTxShareText()
+                    const targetUrl = cleanPhone
+                      ? `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(msgText)}`
+                      : `https://wa.me/?text=${encodeURIComponent(msgText)}`
+                    window.open(targetUrl, '_blank')
+                    toast.success(`WhatsApp transactions opened for ${txCard.clientName}!`, { icon: '💬' })
+                  }
+
+                  const handleCopyTx = async () => {
+                    try {
+                      await navigator.clipboard.writeText(buildTxShareText())
+                      toast.success('Transactions copied!', { icon: '📋' })
+                    } catch {
+                      toast.error('Copy failed')
+                    }
+                  }
+
+                  return (
+                    <div className={`${msg.text ? 'mt-2' : ''} bg-white border border-indigo-200 rounded-xl p-2.5 space-y-2 text-xs text-gray-800 shadow-2xs`}>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="max-w-full px-2 py-0.5 rounded text-[11px] font-black uppercase bg-indigo-100 text-indigo-800 truncate">
+                            {txCard.clientName}
+                          </span>
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                            Last {txCard.transactions.length}
+                          </span>
+                          {displayPhone && (
+                            <span className="text-[11px] text-gray-500 font-medium">{displayPhone}</span>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[11px] font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                          Due: ₹{Number(txCard.dues || 0).toLocaleString('en-IN')}
+                        </span>
+                      </div>
+
+                      <div className="divide-y divide-gray-100 rounded-lg border border-gray-100 bg-gray-50/60">
+                        {txCard.transactions.map((t, idx) => {
+                          const isDebit = t.delta > 0
+                          return (
+                            <div key={t.id || idx} className="px-2 py-1.5 flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 text-[11px] font-bold text-gray-800">
+                                  <span>{t.dateStr}</span>
+                                  <span className="text-[9px] uppercase px-1.5 py-0 rounded bg-white border border-gray-200 text-gray-600">
+                                    {t.type === 'invoice' ? 'Billed' : t.type === 'reversal' || t.type === 'adjustment' ? 'Reversal' : (t.method ? String(t.method).toUpperCase() : 'Paid')}
+                                  </span>
+                                </div>
+                                <p className="text-[10px] text-gray-500 truncate">{t.narration}</p>
+                              </div>
+                              <span className={`shrink-0 font-black text-xs tabular-nums ${isDebit ? 'text-red-600' : 'text-emerald-700'}`}>
+                                {isDebit ? '+' : '-'}₹{Number(t.amount || 0).toLocaleString('en-IN')}
+                              </span>
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                        {txCard.clientId && txCard.clientId !== 'all' && (
+                          <button
+                            type="button"
+                            onClick={() => downloadCustomerStatementPdf({
+                              clientId: txCard.clientId,
+                              clientName: txCard.clientName,
+                              clientMobile: txCard.clientMobile,
+                              clientAddress: txCard.clientAddress,
+                              dues: txCard.dues,
+                              dateRange: txCard.dateRange || 'All Time',
+                            })}
+                            className="h-7 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            <span>Statement PDF</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleWhatsAppTx}
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyTx}
+                          className="h-7 px-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200 flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy</span>
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })()}
+
+                {/* 10c. Generic Multi-Turn ReAct Records Card (records_view) */}
+                {msg.type === 'records_view' && msg.data && (() => {
+                  const rv = msg.data
+                  const cleanPhone = normalizeIndianPhone(rv.clientMobile)
+                  const buildShareSummary = () => {
+                    if (rv.shareText) return rv.shareText
+                    const metricLine = (rv.metrics || []).map((m) => `${m.label}: ${m.value}`).join(' | ')
+                    const rowLines = (rv.rows || []).map(
+                      (r, i) => `${i + 1}. ${r.date ? `${r.date} ` : ''}${r.badge ? `[${r.badge}] ` : ''}${r.title}${r.amount ? ` — ${r.amount}` : ''}`,
+                    )
+                    return `*${rv.title || 'Summary'}*${rv.clientName ? `\n*Customer:* ${rv.clientName}` : ''}${metricLine ? `\n${metricLine}` : ''}${rowLines.length ? `\n\n${rowLines.join('\n')}` : ''}`
+                  }
+
+                  const handleWhatsAppShare = () => {
+                    const textBody = buildShareSummary()
+                    const url = cleanPhone
+                      ? `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodeURIComponent(textBody)}`
+                      : `https://wa.me/?text=${encodeURIComponent(textBody)}`
+                    window.open(url, '_blank')
+                    toast.success('WhatsApp opened!', { icon: '💬' })
+                  }
+
+                  const handleCopy = async () => {
+                    try {
+                      await navigator.clipboard.writeText(buildShareSummary())
+                      toast.success('Summary copied!', { icon: '📋' })
+                    } catch {
+                      toast.error('Copy failed')
+                    }
+                  }
+
+                  return (
+                    <div className={`${msg.text ? 'mt-2' : ''} bg-white border border-indigo-200 rounded-xl p-2.5 space-y-2 text-xs text-gray-800 shadow-2xs`}>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <p className="font-black text-indigo-900 text-xs truncate">{rv.title || 'Summary'}</p>
+                          {rv.subtitle && <p className="text-[10px] text-gray-500 font-medium truncate">{rv.subtitle}</p>}
+                        </div>
+                        {rv.currentDue !== undefined && !Number.isNaN(rv.currentDue) && (
+                          <span className="shrink-0 text-[11px] font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                            Due: ₹{Number(rv.currentDue).toLocaleString('en-IN')}
+                          </span>
+                        )}
+                      </div>
+
+                      {Array.isArray(rv.metrics) && rv.metrics.length > 0 && (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {rv.metrics.slice(0, 4).map((m, idx) => (
+                            <div key={idx} className="bg-gray-50 border border-gray-100 rounded-lg px-2 py-1">
+                              <p className="text-[9px] font-bold uppercase text-gray-400">{m.label}</p>
+                              <p className={`text-xs font-black truncate ${
+                                m.tone === 'negative' ? 'text-red-600' : m.tone === 'positive' ? 'text-emerald-700' : 'text-gray-900'
+                              }`}>{m.value}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {Array.isArray(rv.rows) && rv.rows.length > 0 && (
+                        <div className="divide-y divide-gray-100 rounded-lg border border-gray-100 bg-gray-50/60">
+                          {rv.rows.map((r, idx) => (
+                            <div key={idx} className="px-2 py-1.5 flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 text-[11px] font-bold text-gray-800">
+                                  {r.date && <span>{r.date}</span>}
+                                  {r.badge && (
+                                    <span className="text-[9px] uppercase px-1.5 py-0 rounded bg-white border border-gray-200 text-gray-600">
+                                      {r.badge}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{r.title}</span>
+                                </div>
+                                {r.subtitle && <p className="text-[10px] text-gray-500 truncate">{r.subtitle}</p>}
+                              </div>
+                              {r.amount && (
+                                <span className={`shrink-0 font-black text-xs tabular-nums ${
+                                  r.tone === 'negative' ? 'text-red-600' : r.tone === 'positive' ? 'text-emerald-700' : 'text-gray-800'
+                                }`}>
+                                  {r.amount}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                        {rv.clientId && rv.clientName && (
+                          <button
+                            type="button"
+                            onClick={() => downloadCustomerStatementPdf({
+                              clientId: rv.clientId,
+                              clientName: rv.clientName,
+                              clientMobile: rv.clientMobile,
+                              clientAddress: rv.clientAddress,
+                              dues: rv.currentDue || 0,
+                              dateRange: rv.subtitle || 'All Time',
+                            })}
+                            className="h-7 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            <span>Statement PDF</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleWhatsAppShare}
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopy}
+                          className="h-7 px-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200 flex items-center gap-1 text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy</span>
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })()}
+
+                {/* Contextual AI Follow-Up Prompts (Latest Assistant Turn Only, Hidden While Draft Unconfirmed) */}
+                {shouldShowAiFollowUps(msg, lastAssistantMessage) && (
+                    <div className="mt-2.5 pt-2 border-t border-amber-100 space-y-1.5">
+                      <p className="text-[11px] font-semibold text-gray-500 flex items-center gap-1">
+                        <Sparkles className="w-3 h-3 text-[#ff9900]" />
+                        <span>What would you like to do next?</span>
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {msg.followUps.map((promptText, fIdx) => (
+                          <button
+                            key={fIdx}
+                            type="button"
+                            disabled={loading}
+                            onClick={() => handleSend(promptText)}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50/80 hover:bg-[#ff9900] text-amber-950 hover:text-gray-950 border border-amber-200/80 hover:border-[#ff9900] transition-all cursor-pointer active:scale-95 flex items-center gap-1"
+                          >
+                            <span>✨ {promptText}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Tiny Thumbs Down Button on Assistant Output */}
                 {msg.sender === 'assistant' && (

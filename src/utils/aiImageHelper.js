@@ -3,7 +3,7 @@
  * Keeps vision tokens capped at ~258 tokens (~150KB JPEG) to avoid overbilling.
  */
 
-export async function processAiBillImage(file, maxDimension = 1280, quality = 0.85) {
+export async function processAiBillImage(file, maxDimension = 1024, quality = 0.75) {
   if (!file) throw new Error('No file provided')
 
   // Support audio voice notes (WhatsApp .opus, .ogg, .m4a, .mp3, .wav)

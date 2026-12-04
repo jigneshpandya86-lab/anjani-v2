@@ -1378,11 +1378,11 @@ export async function executeFlowSave(flowType, flowData, store = {}) {
     }
 
     case FLOW_TYPES.ORDER: {
-      const { clientId, clientName, sku, qty, rate, address, totalAmount, date, time } = flowData
+      const { clientId, clientName, sku, qty, rate, address, location, mapLink, deliveryContactPerson, locationLat, locationLng, totalAmount, date, time, deliveryTime } = flowData
       if (!store.addOrder) throw new Error('addOrder store method not found')
       const now = new Date()
       const localDate = date || getLocalDateStr(now)
-      const localTime = time || getLocalTimeStr(now)
+      const localTime = deliveryTime || time || getLocalTimeStr(now)
 
       const result = await store.addOrder({
         clientId,
@@ -1400,16 +1400,22 @@ export async function executeFlowSave(flowType, flowData, store = {}) {
         qty: Number(qty) || 1,
         rate: Number(rate) || 0,
         sku: sku || DEFAULT_SKU,
-        address: address || '',
-        location: address || '',
+        address: address || location || '',
+        location: location || address || '',
+        mapLink: mapLink || '',
+        deliveryContactPerson: String(deliveryContactPerson || '').trim(),
+        locationLat: locationLat ?? null,
+        locationLng: locationLng ?? null,
         status: 'Pending',
         date: localDate,
+        deliveryDate: localDate,
         time: localTime,
+        deliveryTime: localTime,
       })
       return {
         success: true,
         result,
-        text: `✅ **Order Placed Successfully!**\n\n• Customer: ${clientName}\n• Order: ${qty} × ${sku} (@ ₹${rate})\n• Total: ₹${Number(totalAmount).toLocaleString('en-IN')}\n• Date: ${localDate} @ ${localTime}\n• Delivery: ${address}`,
+        text: `✅ **Order Placed Successfully!**\n\n• Customer: ${clientName}${deliveryContactPerson ? `\n• Delivery Contact: ${deliveryContactPerson}` : ''}\n• Order: ${qty} × ${sku} (@ ₹${rate})\n• Total: ₹${Number(totalAmount).toLocaleString('en-IN')}\n• Date: ${localDate} @ ${localTime}\n• Delivery: ${address}`,
       }
     }
 

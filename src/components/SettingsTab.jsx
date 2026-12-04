@@ -41,9 +41,15 @@ const ALL_BAILEY_CORRIDORS = [
   'Kapurai',
   'Parivar Char Rasta',
   'Mahavir Char Rasta',
+  'Alkapuri & Race Course',
+  'Gotri & Sevasi',
+  'Manjalpur & Makarpura',
+  'Sama & Karelibaug',
 ]
 
 const ALL_BAILEY_CATEGORIES = [
+  'Caterers & Wedding Event Planners',
+  'Banquet Halls & Party Plots',
   'Restaurants & Dining',
   'Snacks & Farsan Outlets',
   'Cafes & Fast Food',
