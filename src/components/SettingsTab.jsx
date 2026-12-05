@@ -41,9 +41,15 @@ const ALL_BAILEY_CORRIDORS = [
   'Kapurai',
   'Parivar Char Rasta',
   'Mahavir Char Rasta',
+  'Alkapuri & Race Course',
+  'Gotri & Sevasi',
+  'Manjalpur & Makarpura',
+  'Sama & Karelibaug',
 ]
 
 const ALL_BAILEY_CATEGORIES = [
+  'Caterers & Wedding Event Planners',
+  'Banquet Halls & Party Plots',
   'Restaurants & Dining',
   'Snacks & Farsan Outlets',
   'Cafes & Fast Food',
@@ -263,11 +269,12 @@ export default function SettingsTab() {
   const [baileyTargeting, setBaileyTargeting] = useState(true)
   const [selectedCorridors, setSelectedCorridors] = useState(ALL_BAILEY_CORRIDORS)
   const [selectedCategories, setSelectedCategories] = useState(ALL_BAILEY_CATEGORIES)
+  const [leadSearchKeywords, setLeadSearchKeywords] = useState([])
+  const [leadSearchKeywordInput, setLeadSearchKeywordInput] = useState('')
 
   // Staff Tasks Background Follow-Up State
   const [staffTaskFollowUpEnabled, setStaffTaskFollowUpEnabled] = useState(true)
   const [isSearchingLeads, setIsSearchingLeads] = useState(false)
-  const [leadDiscoveryStats, setLeadDiscoveryStats] = useState(null)
 
   useEffect(() => {
     async function loadSettings() {
@@ -343,11 +350,11 @@ export default function SettingsTab() {
           if (Array.isArray(data.categories) && data.categories.length > 0) {
             setSelectedCategories(data.categories)
           }
-          setLeadDiscoveryStats({
-            lastRunDate: data.lastRunDate,
-            lastRunCount: data.lastRunCount,
-            lastRunSeason: data.lastRunSeason,
-          })
+          setLeadSearchKeywords(
+            Array.isArray(data.searchKeywords)
+              ? data.searchKeywords.map((keyword) => String(keyword || '').trim()).filter(Boolean).slice(0, 20)
+              : [],
+          )
         } else {
           setLeadDiscoveryEnabled(true)
           setLeadDiscoveryHour(9)
@@ -356,6 +363,7 @@ export default function SettingsTab() {
           setBaileyTargeting(true)
           setSelectedCorridors(ALL_BAILEY_CORRIDORS)
           setSelectedCategories(ALL_BAILEY_CATEGORIES)
+          setLeadSearchKeywords([])
         }
 
         const taskFollowUpSnap = await getDoc(doc(db, 'config', 'staffTasksFollowUp'))
@@ -595,6 +603,7 @@ export default function SettingsTab() {
           baileyTargeting,
           corridors: selectedCorridors,
           categories: selectedCategories,
+          searchKeywords: leadSearchKeywords.map((keyword) => keyword.trim()).filter(Boolean).slice(0, 20),
           targetProduct: 'Bailey Packaged Drinking Water',
           minute: 0,
         },
@@ -641,6 +650,25 @@ export default function SettingsTab() {
     )
   }
 
+  const addLeadSearchKeyword = () => {
+    const keyword = leadSearchKeywordInput.trim()
+    if (!keyword) return
+    if (leadSearchKeywords.some((item) => item.toLowerCase() === keyword.toLowerCase())) {
+      toast('That search phrase is already listed.', { icon: 'ℹ️' })
+      return
+    }
+    if (leadSearchKeywords.length >= 20) {
+      toast.error('You can add up to 20 search phrases.')
+      return
+    }
+    setLeadSearchKeywords((prev) => [...prev, keyword])
+    setLeadSearchKeywordInput('')
+  }
+
+  const updateLeadSearchKeyword = (index, value) => {
+    setLeadSearchKeywords((prev) => prev.map((keyword, i) => (i === index ? value : keyword)))
+  }
+
   const handleSearchBaileyLeadsNow = async () => {
     setIsSearchingLeads(true)
     try {
@@ -650,6 +678,7 @@ export default function SettingsTab() {
         baileyTargeting,
         corridors: selectedCorridors,
         categories: selectedCategories,
+        searchKeywords: leadSearchKeywords.map((keyword) => keyword.trim()).filter(Boolean).slice(0, 20),
         mode: leadDiscoveryMode,
       })
       const count = res.data?.addedCount || 0
@@ -658,11 +687,6 @@ export default function SettingsTab() {
       } else {
         toast('Scanned selected corridors. All found candidates already exist in your system.', { icon: 'ℹ️' })
       }
-      setLeadDiscoveryStats({
-        lastRunDate: new Date().toISOString().slice(0, 10),
-        lastRunCount: count,
-        lastRunSeason: 'Bailey Water Key Corridor Radar',
-      })
     } catch (err) {
       console.error('Lead search failed:', err)
       toast.error('Search failed: ' + (err.message || 'Check network connection'))
@@ -1120,6 +1144,71 @@ export default function SettingsTab() {
                       </div>
                     </div>
 
+                    <div className="pt-2 border-t border-gray-100 space-y-2">
+                      <div>
+                        <span className="text-[10px] font-black uppercase tracking-wide text-gray-500 block">
+                          Additional Search Phrases
+                        </span>
+                        <p className="mt-0.5 text-[10px] text-gray-500">
+                          Add a business type and location, such as “Caterers in Vadodara”. New leads use the existing MacroDroid SMS automation.
+                        </p>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={leadSearchKeywordInput}
+                          onChange={(e) => setLeadSearchKeywordInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              addLeadSearchKeyword()
+                            }
+                          }}
+                          maxLength={100}
+                          placeholder="e.g. Car Showrooms in Vadodara"
+                          aria-label="New lead search phrase"
+                          className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={addLeadSearchKeyword}
+                          disabled={!leadSearchKeywordInput.trim() || leadSearchKeywords.length >= 20}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[10px] font-black uppercase text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Plus size={12} /> Add
+                        </button>
+                      </div>
+                      {leadSearchKeywords.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {leadSearchKeywords.map((keyword, index) => (
+                            <div key={index} className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={keyword}
+                                onChange={(e) => updateLeadSearchKeyword(index, e.target.value)}
+                                maxLength={100}
+                                aria-label={`Lead search phrase ${index + 1}`}
+                                className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setLeadSearchKeywords((prev) => prev.filter((_, i) => i !== index))}
+                                aria-label={`Remove ${keyword || `search phrase ${index + 1}`}`}
+                                title="Remove search phrase"
+                                className="rounded-lg p-1.5 text-red-500 transition-colors hover:bg-red-50"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[10px] italic text-gray-400">
+                          No additional phrases. The selected categories and corridors remain active.
+                        </p>
+                      )}
+                    </div>
+
                     <div className="pt-2 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <div>
                         <label
@@ -1140,17 +1229,9 @@ export default function SettingsTab() {
                         </select>
                       </div>
 
-                      <div className="flex flex-col justify-end">
-                        <div className="text-[10px] text-gray-500 bg-gray-50 p-2 rounded-lg border border-gray-200">
-                          {leadDiscoveryStats?.lastRunDate ? (
-                            <p>
-                              Last run: <strong>{leadDiscoveryStats.lastRunDate}</strong> ({leadDiscoveryStats.lastRunCount || 0} leads added)
-                            </p>
-                          ) : (
-                            <p className="italic">Scheduled automated weekly scan or run on-demand below.</p>
-                          )}
-                        </div>
-                      </div>
+                      <p className="rounded-lg border border-gray-200 bg-gray-50 p-2 text-[10px] text-gray-500">
+                        Runs quietly in the background at the selected time. Failures are recorded in the function logs.
+                      </p>
                     </div>
                   </div>
 
