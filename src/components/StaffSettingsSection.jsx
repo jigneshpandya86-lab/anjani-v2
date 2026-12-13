@@ -60,6 +60,7 @@ export default function StaffSettingsSection() {
   // Form Fields
   const [formName, setFormName] = useState('')
   const [formMobile, setFormMobile] = useState('')
+  const [formLoginEmail, setFormLoginEmail] = useState('')
   const [formRole, setFormRole] = useState('Delivery Staff & Driver')
   const [customRole, setCustomRole] = useState('')
   const [formBaseSalary, setFormBaseSalary] = useState(15000)
@@ -75,6 +76,7 @@ export default function StaffSettingsSection() {
     setEditingStaffId(null)
     setFormName('')
     setFormMobile('')
+    setFormLoginEmail('')
     setFormRole('Delivery Staff & Driver')
     setCustomRole('')
     setFormBaseSalary(15000)
@@ -88,6 +90,7 @@ export default function StaffSettingsSection() {
     setEditingStaffId(staff.id)
     setFormName(staff.name || '')
     setFormMobile(staff.mobile || '')
+    setFormLoginEmail(staff.loginEmail || '')
     if (ROLE_OPTIONS.includes(staff.role)) {
       setFormRole(staff.role)
       setCustomRole('')
@@ -132,6 +135,7 @@ export default function StaffSettingsSection() {
         await updateStaffProfile(editingStaffId, {
           name: trimmedName,
           mobile: cleanMobile,
+          loginEmail: formLoginEmail.trim().toLowerCase(),
           role: finalRole,
           baseSalary: numSalary,
           salaryType: formSalaryType,
@@ -143,6 +147,7 @@ export default function StaffSettingsSection() {
         await addStaffMember({
           name: trimmedName,
           mobile: cleanMobile,
+          loginEmail: formLoginEmail.trim().toLowerCase(),
           role: finalRole,
           baseSalary: numSalary,
           salaryType: formSalaryType,
@@ -273,6 +278,11 @@ export default function StaffSettingsSection() {
                           <Briefcase size={12} className="text-gray-400 shrink-0" />
                           <span className="truncate">{staff.role || 'Staff Member'}</span>
                         </p>
+                        {staff.loginEmail && (
+                          <p className="text-[11px] text-blue-600 font-medium mt-0.5 truncate">
+                            🔔 App Login: {staff.loginEmail}
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -442,6 +452,21 @@ export default function StaffSettingsSection() {
                   <Phone size={11} className="text-gray-400 shrink-0" />
                   Auto-fills recipient in Cash Handover MacroDroid SMS & WhatsApp salary slip.
                 </p>
+              </div>
+
+              {/* App Login Email */}
+              <div>
+                <label htmlFor="staff-login-email" className="block text-xs font-bold text-gray-700 mb-1">
+                  App Login Email (for Task Push Notifications)
+                </label>
+                <input
+                  id="staff-login-email"
+                  type="email"
+                  value={formLoginEmail}
+                  onChange={(e) => setFormLoginEmail(e.target.value)}
+                  placeholder="e.g. nilesh@gmail.com"
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-gray-300 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-hidden font-medium"
+                />
               </div>
 
               {/* Role / Designation */}

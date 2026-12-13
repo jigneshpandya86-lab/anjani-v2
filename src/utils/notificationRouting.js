@@ -24,6 +24,7 @@ const SYSTEM_TAGS = new Set([
   'ai-code-deployed',
   'dormant-clients-archived',
   'order-alert',
+  'staff-task',
 ])
 
 const KEYWORD_ROUTES = [

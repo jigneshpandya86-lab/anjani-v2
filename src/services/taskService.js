@@ -355,12 +355,16 @@ export async function createStaffTaskInDb({
   assignedTo = 'nilesh',
   assignedStaffName = null,
   staffPhone = null,
+  assignedLoginEmail = null,
+  assignedUserId = null,
+  staffList = null,
   dueDate = null,
   stage = 'new',
   isFollowUp = false,
   parentTaskId = null,
   priority = 'normal',
   sendNotificationSms = false,
+  notifyViaApp = true,
   macroUrl = null,
   forceOutsideDaytime = false,
 }) {
@@ -369,9 +373,11 @@ export async function createStaffTaskInDb({
   }
 
   const cleanText = text.trim()
-  const staff = resolveStaffMember(assignedTo)
+  const staff = resolveStaffMember(assignedTo, staffList || DEFAULT_STAFF)
   const resolvedStaffName = assignedStaffName || staff?.name || 'Nilesh'
   const resolvedPhone = staffPhone || staff?.mobile || '7990943652'
+  const resolvedLoginEmail = String(assignedLoginEmail || staff?.loginEmail || '').trim().toLowerCase()
+  const resolvedUserId = String(assignedUserId || staff?.authUid || '').trim()
 
   let resolvedDueDate
   if (dueDate && typeof dueDate.toDate === 'function') {
@@ -394,6 +400,9 @@ export async function createStaffTaskInDb({
     assignedTo: staff?.id || assignedTo || 'nilesh',
     assignedStaffName: resolvedStaffName,
     staffPhone: resolvedPhone,
+    ...(resolvedLoginEmail ? { assignedLoginEmail: resolvedLoginEmail } : {}),
+    ...(resolvedUserId ? { assignedUserId: resolvedUserId } : {}),
+    notifyViaApp: notifyViaApp !== false,
     isFollowUp: Boolean(isFollowUp),
     parentTaskId: parentTaskId || null,
     priority,

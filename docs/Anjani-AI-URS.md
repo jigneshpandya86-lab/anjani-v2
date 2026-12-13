@@ -250,6 +250,25 @@ Post-Feedback Completion Workflow (Living URS Rule):
 - Assign staff reminders/tasks (`staff_reminder`), list pending/completed tasks
   (`query_tasks`), and update task stage, details, due date, assignee, or archive
   state (`update_staff_task`).
+- **Staff App-Notification Assignment & Auto-Reminders:**
+  - Staff profiles support an optional `loginEmail` (e.g. `nilesh@gmail.com`) and
+    `authUid` in [StaffSettingsSection.jsx](file:///home/jigneshpandya86/anjani-v2/src/components/StaffSettingsSection.jsx)
+    so `functions/taskNotifications.js` dynamically resolves Firebase Auth UIDs and
+    active FCM device tokens (`userDevices/{uid}/tokens`).
+  - Creating or reassigning a task in `Jobs` triggers `onStaffTaskCreated` /
+    `onStaffTaskUpdated` to send an automatic FCM push + targeted `notifications`
+    document (`targetRole: 'staff'`, `targetUserId`, `targetTab: 'tasks'`, `taskId`)
+    while keeping `targetRole: 'admin'` alerts isolated from staff.
+  - Background auto-reminders (`processStaffTasksBackgroundFollowUp`) are purely
+    automatic (no manual app-remind button on task cards), respect daytime bounds
+    (9 AM – 8 PM IST), and read configurable **frequency preset / custom daytime
+    hours**, **active weekdays**, **max reminders per task**, and **delivery channels**
+    (`both`: App Notification + SMS, `app`, or `sms`) from `config/staffTasksFollowUp`
+    configured in Settings (`SettingsTab.jsx`).
+  - Staff logins (`staff` / `driver` roles) have scoped access to `orders` and
+    `tasks` (`STAFF_ALLOWED_TABS`), see only their assigned tasks in `TasksPage.tsx`,
+    and can mark tasks **Done** (`stage: 'complete'`), which notifies admins via
+    `sendNotificationToAdmins`.
 
 ================================================================================
 8. LEADS & CELEBRATIONS MODULE

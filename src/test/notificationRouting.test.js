@@ -66,4 +66,13 @@ describe('notificationRouting (Bell & Push Notification Click Navigation)', () =
       resolveNotificationDestination({ targetTab: 'clients', title: 'Customer Alert' }, { userRole: 'staff' }),
     ).toEqual({ targetTab: 'orders', orderId: '' })
   })
+
+  it('routes staff task notifications to tasks tab for staff users without treating staff-task as an orderId', () => {
+    expect(
+      resolveNotificationDestination(
+        { targetTab: 'tasks', tag: 'staff-task', title: 'New Task Assigned', taskId: 'job-99' },
+        { userRole: 'staff' },
+      ),
+    ).toEqual({ targetTab: 'tasks', orderId: '' })
+  })
 })

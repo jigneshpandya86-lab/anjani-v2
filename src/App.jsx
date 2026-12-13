@@ -33,8 +33,10 @@ import {
 import {
   collection,
   getDocs,
+  onSnapshot,
   query,
   orderBy,
+  where,
   limit,
 } from 'firebase/firestore'
 import { db, auth } from './firebase-config'
@@ -63,7 +65,7 @@ import NetworkStatusBar from './components/NetworkStatusBar'
 import ConfirmDialogHost from './components/ConfirmDialogHost'
 import { showPromptDialog } from './utils/confirmDialog'
 import { resolveNotificationDestination } from './utils/notificationRouting'
-import { isAdminRole, sanitizeTabForRole, canAccessAi } from './utils/roleAccess'
+import { isAdminRole, isStaffRole, sanitizeTabForRole, canAccessAi } from './utils/roleAccess'
 import {
   parseShareTargetUrl,
   peekLatestSharedRecord,
@@ -199,6 +201,7 @@ function App() {
   )
   const [pendingLeadAction, setPendingLeadAction] = useState(null)
   const [incomingSharedLead, setIncomingSharedLead] = useState(null)
+  const [highlightTaskId, setHighlightTaskId] = useState('')
   const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState(false)
 
   useEffect(() => subscribePwaUpdate(setPwaUpdateAvailable), [])
@@ -522,12 +525,11 @@ function App() {
 
   const visibleNotifications = useMemo(() => {
     return notifications.filter((item) => {
-      if (item.targetRole === 'admin' && userRole !== 'admin') {
-        return false
-      }
-      return true
+      if (isAdminRole(userRole)) return true
+      if (item.targetRole === 'admin') return false
+      return item.targetUserId === user?.uid
     })
-  }, [notifications, userRole])
+  }, [notifications, userRole, user?.uid])
 
   const unreadNotificationCount = useMemo(() => {
     return visibleNotifications.reduce(
@@ -708,6 +710,9 @@ function App() {
       const { targetTab, orderId } = resolveNotificationDestination(item, { userRole })
       setNotificationPanelOpen(false)
       setActiveTab(targetTab)
+      if (targetTab === 'tasks' && item.taskId) {
+        setHighlightTaskId(String(item.taskId))
+      }
       if (isAdminRole(userRole) && openOrderModal && orderId && Array.isArray(orders)) {
         const matched = orders.find((o) => o && (o.id === orderId || o.orderId === orderId))
         if (matched) {
@@ -758,30 +763,37 @@ function App() {
   }, [readStorageKey])
 
   useEffect(() => {
-    if (!user) return undefined
+    if (!user || !userRole) return undefined
 
-    const notificationQuery = query(
-      collection(db, 'notifications'),
-      orderBy('timestamp', 'desc'),
-      limit(20),
+    const isAdminUser = isAdminRole(userRole)
+    const notificationQuery = isAdminUser
+      ? query(collection(db, 'notifications'), orderBy('timestamp', 'desc'), limit(20))
+      : query(collection(db, 'notifications'), where('targetUserId', '==', user.uid), limit(30))
+
+    const toMillis = (val) =>
+      val?.toMillis?.() ||
+      val?.toDate?.()?.getTime?.() ||
+      (typeof val?.seconds === 'number' ? val.seconds * 1000 : new Date(val || 0).getTime()) ||
+      0
+
+    const unsubscribe = onSnapshot(
+      notificationQuery,
+      (snapshot) => {
+        const fetchedNotifications = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
+        if (!isAdminUser) {
+          fetchedNotifications.sort((a, b) => toMillis(b.timestamp) - toMillis(a.timestamp))
+        }
+        setNotifications(fetchedNotifications.slice(0, 20))
+      },
+      (error) => {
+        console.error('Failed to subscribe to notifications:', error)
+      },
     )
 
-    let ignoreUpdates = false
-
-    getDocs(notificationQuery)
-      .then((snapshot) => {
-        if (ignoreUpdates) return
-        const fetchedNotifications = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
-        setNotifications(fetchedNotifications)
-      })
-      .catch((error) => {
-        console.error('Failed to load notifications:', error)
-      })
-
     return () => {
-      ignoreUpdates = true
+      unsubscribe()
     }
-  }, [user])
+  }, [user, userRole])
 
   useEffect(() => {
     if (!notificationPanelOpen) return undefined
@@ -846,9 +858,10 @@ function App() {
 
   const navItems = [
     { id: 'orders', label: 'Orders', icon: <ShoppingCart size={20} /> },
+    ...(isStaffRole(userRole) ? [{ id: 'tasks', label: 'Tasks', icon: <CheckSquare size={20} /> }] : []),
     { id: 'clients', label: 'Clients', icon: <Users size={20} /> },
     { id: 'ai', label: 'AI', icon: <Bot size={20} /> },
-  ].filter((item) => isAdminRole(userRole) || item.id === 'orders')
+  ].filter((item) => isAdminRole(userRole) || item.id === 'orders' || (isStaffRole(userRole) && item.id === 'tasks'))
 
   const drawerNavItems = [
     isAdminRole(userRole) && {
@@ -861,7 +874,7 @@ function App() {
       label: 'Stock',
       icon: <Package size={20} />,
     },
-    isAdminRole(userRole) && { id: 'tasks', label: 'Tasks', icon: <CheckSquare size={20} /> },
+    (isAdminRole(userRole) || isStaffRole(userRole)) && { id: 'tasks', label: 'Tasks', icon: <CheckSquare size={20} /> },
     isAdminRole(userRole) && {
       id: 'accounts',
       label: 'Accounts & Staff Cash',
@@ -1607,7 +1620,12 @@ function App() {
               )}
               {activeTab === 'tasks' && (
                 <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Tasks...</div>}>
-                  <TasksPage onOpenAiAssistant={() => setAiDrawerOpen(true)} />
+                  <TasksPage
+                    onOpenAiAssistant={canAccessAi(userRole) ? () => setAiDrawerOpen(true) : undefined}
+                    userRole={userRole || 'admin'}
+                    currentUser={user}
+                    highlightTaskId={highlightTaskId}
+                  />
                 </Suspense>
               )}
               {activeTab === 'intelligence' && (

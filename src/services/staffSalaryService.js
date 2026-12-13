@@ -100,6 +100,9 @@ export async function updateStaffProfile(employeeId, data) {
   if (cleanData.role !== undefined) {
     cleanData.role = String(cleanData.role || '').trim()
   }
+  if (cleanData.loginEmail !== undefined) {
+    cleanData.loginEmail = String(cleanData.loginEmail || '').trim().toLowerCase()
+  }
   const ref = doc(db, 'staff', employeeId)
   await setDoc(ref, { ...cleanData, updatedAt: serverTimestamp() }, { merge: true })
 }
@@ -110,6 +113,7 @@ export async function updateStaffProfile(employeeId, data) {
 export async function addStaffMember({
   name,
   mobile = '',
+  loginEmail = '',
   role = 'Delivery Staff & Driver',
   baseSalary = 15000,
   salaryType = 'monthly',
@@ -138,6 +142,7 @@ export async function addStaffMember({
     id,
     name: cleanName,
     mobile: cleanMobile,
+    loginEmail: String(loginEmail || '').trim().toLowerCase(),
     role: String(role || 'Delivery Staff & Driver').trim(),
     baseSalary: Number(baseSalary) || 0,
     salaryType: salaryType || 'monthly',

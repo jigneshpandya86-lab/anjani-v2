@@ -36,6 +36,14 @@ import { useClientStore } from '../store/clientStore'
 import { processUploadedQrFile, DEFAULT_UPI_ID, DEFAULT_PAYEE_NAME } from '../utils/qrHelper'
 import { usePersistedState } from '../utils/persistedState'
 import StaffSettingsSection from './StaffSettingsSection'
+import {
+  DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG,
+  STAFF_TASK_DAYTIME_HOURS,
+  STAFF_TASK_FREQUENCY_PRESETS,
+  STAFF_TASK_CHANNEL_OPTIONS,
+  formatDaytimeHourLabel,
+  normalizeStaffTasksFollowUpConfig,
+} from '../utils/taskReminderConfig'
 
 const DEFAULT_LEAD_CORRIDORS = [
   'Ajwa Road',
@@ -317,7 +325,20 @@ export default function SettingsTab() {
   const [leadSearchKeywordInput, setLeadSearchKeywordInput] = useState('')
 
   // Staff Tasks Background Follow-Up State
-  const [staffTaskFollowUpEnabled, setStaffTaskFollowUpEnabled] = useState(true)
+  const [staffTaskFollowUpEnabled, setStaffTaskFollowUpEnabled] = useState(
+    DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.enabled,
+  )
+  const [staffTaskFrequencyPreset, setStaffTaskFrequencyPreset] = useState(
+    DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.frequencyPreset,
+  )
+  const [staffTaskHours, setStaffTaskHours] = useState(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.hours)
+  const [staffTaskDays, setStaffTaskDays] = useState(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.days)
+  const [staffTaskMaxFollowUps, setStaffTaskMaxFollowUps] = useState(
+    DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.maxFollowUps,
+  )
+  const [staffTaskChannels, setStaffTaskChannels] = useState(
+    DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.channels,
+  )
   // AI Feedback Auto-Check Scheduler State
   const [feedbackSchedulerEnabled, setFeedbackSchedulerEnabled] = useState(true)
   const [feedbackSchedulerHour, setFeedbackSchedulerHour] = useState(21)
@@ -439,10 +460,20 @@ export default function SettingsTab() {
 
         const taskFollowUpSnap = await getDoc(doc(db, 'config', 'staffTasksFollowUp'))
         if (taskFollowUpSnap.exists()) {
-          const data = taskFollowUpSnap.data()
-          setStaffTaskFollowUpEnabled(data.enabled !== undefined ? !!data.enabled : true)
+          const normalized = normalizeStaffTasksFollowUpConfig(taskFollowUpSnap.data())
+          setStaffTaskFollowUpEnabled(normalized.enabled)
+          setStaffTaskFrequencyPreset(normalized.frequencyPreset)
+          setStaffTaskHours(normalized.hours)
+          setStaffTaskDays(normalized.days)
+          setStaffTaskMaxFollowUps(normalized.maxFollowUps)
+          setStaffTaskChannels(normalized.channels)
         } else {
-          setStaffTaskFollowUpEnabled(true)
+          setStaffTaskFollowUpEnabled(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.enabled)
+          setStaffTaskFrequencyPreset(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.frequencyPreset)
+          setStaffTaskHours(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.hours)
+          setStaffTaskDays(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.days)
+          setStaffTaskMaxFollowUps(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.maxFollowUps)
+          setStaffTaskChannels(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.channels)
         }
 
         const fbSchedSnap = await getDoc(doc(db, 'config', 'feedbackSchedulerConfig'))
@@ -704,13 +735,17 @@ export default function SettingsTab() {
       )
 
       // 7. Save Staff Tasks Background Follow-Up settings
+      const normalizedTaskFollowUp = normalizeStaffTasksFollowUpConfig({
+        enabled: staffTaskFollowUpEnabled,
+        frequencyPreset: staffTaskFrequencyPreset,
+        hours: staffTaskHours,
+        days: staffTaskDays,
+        maxFollowUps: staffTaskMaxFollowUps,
+        channels: staffTaskChannels,
+      })
       await setDoc(
         doc(db, 'config', 'staffTasksFollowUp'),
-        {
-          enabled: staffTaskFollowUpEnabled,
-          hours: [11, 16],
-          maxFollowUps: 3,
-        },
+        normalizedTaskFollowUp,
         { merge: true },
       )
 
@@ -1528,10 +1563,12 @@ export default function SettingsTab() {
                   </div>
                   <div>
                     <h3 className="text-sm font-bold text-gray-900">
-                      Staff Tasks Background Follow-Up
+                      Staff Tasks Auto-Reminder & Follow-Up
                     </h3>
                     <p className="text-[11px] text-gray-500">
-                      Twice daily daytime follow-up check (11:00 AM & 4:00 PM IST)
+                      {STAFF_TASK_FREQUENCY_PRESETS.find((p) => p.id === staffTaskFrequencyPreset)?.label ||
+                        `${staffTaskHours.map(formatDaytimeHourLabel).join(', ')} IST`}{' '}
+                      • Max {staffTaskMaxFollowUps} reminder{Number(staffTaskMaxFollowUps) > 1 ? 's' : ''}
                     </p>
                   </div>
                 </div>
@@ -1548,14 +1585,151 @@ export default function SettingsTab() {
               </div>
 
               {staffTaskFollowUpEnabled ? (
-                <div className="rounded-lg border border-teal-100 bg-teal-50/50 p-2.5 text-xs text-teal-900 space-y-1">
-                  <div className="flex items-center gap-1.5 font-bold">
-                    <span>☀️ Safe Daytime Auto Follow-Up (11 AM & 4 PM IST)</span>
+                <div className="rounded-lg border border-teal-100 bg-teal-50/40 p-3 text-xs text-teal-950 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="staffTaskFrequencySelect"
+                        className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600"
+                      >
+                        Reminder Frequency
+                      </label>
+                      <select
+                        id="staffTaskFrequencySelect"
+                        value={staffTaskFrequencyPreset}
+                        onChange={(e) => {
+                          const nextPresetId = e.target.value
+                          setStaffTaskFrequencyPreset(nextPresetId)
+                          const preset = STAFF_TASK_FREQUENCY_PRESETS.find((p) => p.id === nextPresetId)
+                          if (preset && nextPresetId !== 'custom') {
+                            setStaffTaskHours(preset.hours)
+                          }
+                        }}
+                        className="w-full rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-bold text-gray-900 outline-none focus:ring-1 focus:ring-teal-500"
+                      >
+                        {STAFF_TASK_FREQUENCY_PRESETS.map((preset) => (
+                          <option key={preset.id} value={preset.id}>
+                            {preset.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="staffTaskChannelSelect"
+                        className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600"
+                      >
+                        Delivery Channel
+                      </label>
+                      <select
+                        id="staffTaskChannelSelect"
+                        value={staffTaskChannels}
+                        onChange={(e) => setStaffTaskChannels(e.target.value)}
+                        className="w-full rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-bold text-gray-900 outline-none focus:ring-1 focus:ring-teal-500"
+                      >
+                        {STAFF_TASK_CHANNEL_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="staffTaskMaxRemindersSelect"
+                        className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600"
+                      >
+                        Max Auto Reminders / Task
+                      </label>
+                      <select
+                        id="staffTaskMaxRemindersSelect"
+                        value={staffTaskMaxFollowUps}
+                        onChange={(e) => setStaffTaskMaxFollowUps(Number(e.target.value))}
+                        className="w-full rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-bold text-gray-900 outline-none focus:ring-1 focus:ring-teal-500"
+                      >
+                        {[1, 2, 3, 5, 10].map((count) => (
+                          <option key={count} value={count}>
+                            {count} {count === 1 ? 'reminder' : 'reminders'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
+
+                  {staffTaskFrequencyPreset === 'custom' && (
+                    <div>
+                      <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600">
+                        Custom Daytime Hours (9:00 AM – 7:00 PM IST)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {STAFF_TASK_DAYTIME_HOURS.map((hr) => {
+                          const active = staffTaskHours.includes(hr)
+                          return (
+                            <button
+                              key={hr}
+                              type="button"
+                              onClick={() =>
+                                setStaffTaskHours((prev) =>
+                                  prev.includes(hr)
+                                    ? prev.length > 1
+                                      ? prev.filter((x) => x !== hr)
+                                      : prev
+                                    : [...prev, hr].sort((a, b) => a - b),
+                                )
+                              }
+                              className={`rounded-md px-2 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-teal-600 text-white shadow-2xs'
+                                  : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'
+                              }`}
+                            >
+                              {formatDaytimeHourLabel(hr)}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600">
+                      Active Reminder Weekdays
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DAYS_OF_WEEK.map((d) => {
+                        const active = staffTaskDays.includes(d.value)
+                        return (
+                          <button
+                            key={d.value}
+                            type="button"
+                            onClick={() =>
+                              setStaffTaskDays((prev) =>
+                                prev.includes(d.value)
+                                  ? prev.length > 1
+                                    ? prev.filter((x) => x !== d.value)
+                                    : prev
+                                  : [...prev, d.value].sort((a, b) => a - b),
+                              )
+                            }
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-teal-700 text-white shadow-2xs'
+                                : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
                   <p className="text-[11px] text-gray-600 leading-relaxed">
-                    Automatically checks pending and overdue tasks for assigned staff (Nileshbhai &
-                    Hiteshbhai) twice daily. Dispatches respectful Gujlish follow-ups with daytime
-                    safety (9:00 AM – 8:00 PM IST).
+                    New tasks send an instant app notification on assignment, and pending/overdue tasks
+                    automatically remind staff during daytime working hours (9:00 AM – 8:00 PM IST)
+                    at the selected frequency.
                   </p>
                 </div>
               ) : (

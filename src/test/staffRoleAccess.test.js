@@ -11,8 +11,8 @@ describe('roleAccess (Staff zero-AI & Orders view-only boundaries)', () => {
     expect(sanitizeTabForRole('expenses', 'admin')).toBe('expenses')
   })
 
-  it('denies AI and all non-order tabs for staff and unset roles', () => {
-    for (const role of ['staff', 'driver', '', null, undefined]) {
+  it('allows only orders and tasks for staff/driver roles while denying AI and all admin tabs', () => {
+    for (const role of ['staff', 'driver']) {
       expect(isAdminRole(role)).toBe(false)
       expect(canAccessAi(role)).toBe(false)
       expect(sanitizeTabForRole('ai', role)).toBe('orders')
@@ -20,11 +20,19 @@ describe('roleAccess (Staff zero-AI & Orders view-only boundaries)', () => {
       expect(sanitizeTabForRole('payments', role)).toBe('orders')
       expect(sanitizeTabForRole('expenses', role)).toBe('orders')
       expect(sanitizeTabForRole('accounts', role)).toBe('orders')
-      expect(sanitizeTabForRole('tasks', role)).toBe('orders')
+      expect(sanitizeTabForRole('tasks', role)).toBe('tasks')
       expect(sanitizeTabForRole('leads', role)).toBe('orders')
       expect(sanitizeTabForRole('intelligence', role)).toBe('orders')
       expect(sanitizeTabForRole('settings', role)).toBe('orders')
       expect(sanitizeTabForRole('orders', role)).toBe('orders')
+    }
+
+    for (const unsetRole of ['', null, undefined]) {
+      expect(isAdminRole(unsetRole)).toBe(false)
+      expect(canAccessAi(unsetRole)).toBe(false)
+      expect(sanitizeTabForRole('tasks', unsetRole)).toBe('orders')
+      expect(sanitizeTabForRole('ai', unsetRole)).toBe('orders')
+      expect(sanitizeTabForRole('orders', unsetRole)).toBe('orders')
     }
   })
 })

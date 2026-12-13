@@ -52,6 +52,14 @@ const {
   extractYmdFromField,
   runInactiveClientDeactivation,
 } = require('./clientLifecycle')
+const {
+  normalizeStaffTasksFollowUpConfig,
+  isStaffTaskReminderWindow,
+  isStaffTaskEligibleForReminder,
+  buildStaffTaskFollowUpMessage,
+  buildStaffTaskAssignmentBody,
+  dispatchStaffTaskAppNotification,
+} = require('./taskNotifications')
 
 admin.initializeApp()
 
@@ -1084,16 +1092,19 @@ async function sendNotificationToUser(
   userId,
   message,
   title = 'Anjani Alert',
-  _tag = 'user-notification',
+  tag = 'user-notification',
+  options = {},
 ) {
   const db = admin.firestore()
   try {
     const snapshot = await db.collection('userDevices').doc(userId).collection('tokens').get()
     const tokens = []
+    const tokenRefs = []
     snapshot.forEach((doc) => {
       const data = doc.data()
       if (data.token && data.status !== 'invalid') {
         tokens.push(data.token)
+        tokenRefs.push(doc.ref)
       }
     })
 
@@ -1101,8 +1112,14 @@ async function sendNotificationToUser(
 
     if (tokens.length === 0) {
       logger.info(`sendNotificationToUser (${userId}): No active tokens found.`)
-      return
+      return { successCount: 0, failureCount: 0, tokenCount: 0 }
     }
+
+    const targetTab = String(options.targetTab || '').trim()
+    const taskId = String(options.taskId || '').trim()
+    const clickAction =
+      String(options.clickAction || '').trim() ||
+      (targetTab ? `https://anjaniappnew.web.app/#${targetTab}` : 'https://anjaniappnew.web.app')
 
     const messages = tokens.map((token) => ({
       token,
@@ -1110,14 +1127,36 @@ async function sendNotificationToUser(
       data: {
         title,
         body: message,
-        click_action: 'https://app1.anjaniwater.in',
+        tag: String(tag || 'user-notification'),
+        ...(targetTab ? { targetTab } : {}),
+        ...(taskId ? { taskId } : {}),
+        click_action: clickAction,
+      },
+      webpush: {
+        fcmOptions: { link: clickAction },
       },
     }))
 
     const response = await admin.messaging().sendEach(messages)
+    if (Array.isArray(response?.responses)) {
+      const invalidCleanup = []
+      response.responses.forEach((resp, idx) => {
+        const code = resp?.error?.code
+        if (
+          !resp?.success &&
+          (code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token')
+        ) {
+          invalidCleanup.push(tokenRefs[idx]?.delete?.().catch(() => {}))
+        }
+      })
+      if (invalidCleanup.length > 0) await Promise.all(invalidCleanup)
+    }
     logger.info(`sendNotificationToUser (${userId}): Successfully sent ${response.successCount} messages; failures: ${response.failureCount}`)
+    return { successCount: response.successCount, failureCount: response.failureCount, tokenCount: tokens.length }
   } catch (error) {
     logger.error(`Error in sendNotificationToUser for user ${userId}:`, error)
+    return { successCount: 0, failureCount: 0, tokenCount: 0 }
   }
 }
 
@@ -1138,14 +1177,17 @@ function resolveServerNotificationRoute(tag = '', title = '', message = '') {
     'ai-feedback-resolved',
     'ai-code-deployed',
     'dormant-clients-archived',
+    'staff-task',
   ])
   const orderId = cleanTag && !systemTags.has(lowerTag) ? cleanTag : ''
+  if (lowerTag === 'staff-task') return { targetTab: 'tasks', orderId: '' }
   if (lowerTag === 'daily-expense-summary') return { targetTab: 'expenses', orderId: '' }
   if (lowerTag === 'ai-feedback-resolved' || lowerTag === 'ai-code-deployed') return { targetTab: 'ai', orderId: '' }
   if (lowerTag === 'dormant-clients-archived') return { targetTab: 'clients', orderId: '' }
   if (orderId) return { targetTab: 'orders', orderId }
 
   const text = `${cleanTag} ${title || ''} ${message || ''}`.toLowerCase()
+  if (/(staff task|follow-up|task reminder|task assigned|task completed)/i.test(text)) return { targetTab: 'tasks', orderId: '' }
   if (/(expense|daily expense|fuel|labour)/i.test(text)) return { targetTab: 'expenses', orderId: '' }
   if (/(feedback|correction deployed)/i.test(text)) return { targetTab: 'ai', orderId: '' }
   if (/(dormant client|inactive client|defaulter)/i.test(text)) return { targetTab: 'clients', orderId: '' }
@@ -6797,106 +6839,72 @@ async function processDefaulterPaymentReminders(db, currentHour, currentDayOfWee
  * Evaluates pending/due tasks twice daily (e.g. at 11:00 AM and 4:00 PM / 16:00 IST),
  * strictly within safe daytime hours (9:00 AM – 8:00 PM IST).
  */
-async function processStaffTasksBackgroundFollowUp(db, currentHour) {
+async function processStaffTasksBackgroundFollowUp(db, currentHour, currentDayOfWeek = null) {
   try {
-    // 1. Daytime safety check (9 AM to 8 PM IST)
-    if (currentHour < 9 || currentHour >= 20) {
-      logger.info(`Staff Tasks Follow-Up: Current hour ${currentHour}:00 is outside daytime (9 AM - 8 PM IST). Skipping.`);
-      return;
+    const configRef = db.collection('config').doc('staffTasksFollowUp')
+    const configDoc = await configRef.get()
+    const rawConfig = configDoc.exists ? configDoc.data() : {}
+    const config = normalizeStaffTasksFollowUpConfig(rawConfig)
+
+    const windowCheck = isStaffTaskReminderWindow(config, currentHour, currentDayOfWeek)
+    if (!windowCheck.allowed) {
+      logger.info(`Staff Tasks Follow-Up: Skipping (${windowCheck.reason}) at ${currentHour}:00 IST.`)
+      return
     }
 
-    const configRef = db.collection('config').doc('staffTasksFollowUp');
-    const configDoc = await configRef.get();
-    const configData = configDoc.exists ? configDoc.data() : { enabled: true, hours: [11, 16], maxFollowUps: 3 };
-
-    if (configData.enabled === false) {
-      logger.info("Staff tasks automated follow-up is disabled in config. Skipping.");
-      return;
-    }
-
-    const scheduledHours = Array.isArray(configData.hours) ? configData.hours : [11, 16];
-    if (!scheduledHours.includes(currentHour)) {
-      logger.info(`Staff Tasks Follow-Up: Current hour (${currentHour}) not in scheduled hours [${scheduledHours.join(', ')}]. Skipping.`);
-      return;
-    }
-
-    const maxFollowUps = Number(configData.maxFollowUps || 3);
-
-    // 2. Fetch active tasks in 'Jobs'
-    const jobsSnap = await db.collection('Jobs')
-      .where('stage', 'in', ['new', 'due'])
-      .get();
-
+    // Fetch active tasks in 'Jobs'
+    const jobsSnap = await db.collection('Jobs').where('stage', 'in', ['new', 'due']).get()
     if (jobsSnap.empty) {
-      logger.info("Staff Tasks Follow-Up: No pending/due tasks found. Skipping.");
-      return;
+      logger.info('Staff Tasks Follow-Up: No pending/due tasks found. Skipping.')
+      return
     }
 
-    const now = new Date();
-    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
-
-    let followedUpCount = 0;
+    const now = new Date()
+    let followedUpCount = 0
 
     for (const jobDoc of jobsSnap.docs) {
-      const job = jobDoc.data();
-      const followUpCount = Number(job.followUpCount || 0);
+      const job = jobDoc.data() || {}
+      const { eligible, dueDateStr } = isStaffTaskEligibleForReminder(job, config, now)
+      if (!eligible) continue
 
-      if (followUpCount >= maxFollowUps) continue;
+      const followUpCount = Number(job.followUpCount || 0)
+      const message = buildStaffTaskFollowUpMessage(job, followUpCount, dueDateStr)
+      const staffName = job.assignedStaffName || (job.assignedTo === 'hiteshbhai' ? 'Hiteshbhai' : 'Nilesh')
+      const staffPhone = job.staffPhone || (job.assignedTo === 'hiteshbhai' ? '7778077617' : '7990943652')
 
-      if (job.lastFollowUpAt) {
-        const lastDate = job.lastFollowUpAt.toDate ? job.lastFollowUpAt.toDate() : new Date(job.lastFollowUpAt);
-        const lastFollowUpDayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(lastDate);
-        if (lastFollowUpDayStr === todayStr) {
-          continue;
-        }
-      }
-
-      let isEligible = true;
-      let dueDateStr = '';
-      if (job.dueDate) {
-        const due = job.dueDate.toDate ? job.dueDate.toDate() : new Date(job.dueDate);
-        dueDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(due);
-        if (dueDateStr > todayStr && !job.isFollowUp) {
-          isEligible = false;
-        }
-      }
-
-      if (!isEligible) continue;
-
-      const staffName = job.assignedStaffName || (job.assignedTo === 'hiteshbhai' ? 'Hiteshbhai' : 'Nilesh');
-      const staffPhone = job.staffPhone || (job.assignedTo === 'hiteshbhai' ? '7778077617' : '7990943652');
-      const cleanStaff = staffName.trim();
-      const salutationName = /bhai/i.test(cleanStaff) ? cleanStaff : `${cleanStaff}bhai`;
-      const cleanTask = String(job.text || '').trim().replace(/[\r\n]+/g, ' ');
-      const core = cleanTask.replace(/[?.!]+$/, '').trim();
-
-      let message = '';
-      if (followUpCount >= 2) {
-        message = `${salutationName}, ${core} thayu ke nahi? Jaldi patavjo ane keje mane...`;
-      } else if (followUpCount === 1) {
-        message = `${salutationName}, ${core} ketle pahochyu? Keje mane update...`;
-      } else {
-        const coreLower = core.toLowerCase();
-        let body = `${core} kari dejo, ane thay aetle keje mane...`;
-        if (/(?:karjo|dejo|aavjo|levjo|mokljo|aapjo|rakhjo)$/i.test(coreLower)) {
-          body = `${core}, ane thay aetle keje mane...`;
-        } else if (
-          cleanTask.endsWith('?') ||
-          /(?:aapyu|apiyu|didhu|lidhu|thayu|patavyu|pataavyu|moklyu|lidho|pahochyu|avyu|gayu)$/i.test(coreLower)
-        ) {
-          body = `${core} ke nahi, keje mane...`;
-        }
-        message = `${salutationName}, ${body}${dueDateStr ? ` (Target: ${dueDateStr})` : ''}`;
-      }
-
+      let appSent = false
+      let smsSent = false
       try {
-        await sendBackgroundSms({
-          macroUrl: MACRODROID_URL,
-          phone: staffPhone,
-          message,
-        });
+        if (config.channels === 'both' || config.channels === 'app') {
+          const appRes = await dispatchStaffTaskAppNotification(db, admin.messaging(), admin, {
+            jobId: jobDoc.id,
+            job,
+            title: followUpCount >= 2 ? 'Urgent Task Reminder' : 'Task Reminder',
+            body: message,
+            tag: 'staff-task',
+          })
+          appSent = (appRes.notificationDocIds?.length || 0) > 0 || (appRes.tokensNotified || 0) > 0
+        }
 
-        const newFollowCount = followUpCount + 1;
+        if (config.channels === 'both' || config.channels === 'sms') {
+          await sendBackgroundSms({
+            macroUrl: MACRODROID_URL,
+            phone: staffPhone,
+            message,
+          })
+          smsSent = true
+        }
+
+        if (!appSent && !smsSent) continue
+
+        const newFollowCount = followUpCount + 1
+        const channelTag =
+          appSent && smsSent
+            ? 'system_auto_app_and_sms'
+            : appSent
+              ? 'system_auto_app'
+              : 'system_background_sms'
+
         await jobDoc.ref.update({
           followUpCount: admin.firestore.FieldValue.increment(1),
           lastFollowUpAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -6904,31 +6912,119 @@ async function processStaffTasksBackgroundFollowUp(db, currentHour) {
           followUpHistory: admin.firestore.FieldValue.arrayUnion({
             timestamp: new Date().toISOString(),
             message,
-            channel: 'system_background_sms',
+            channel: channelTag,
             followUpNumber: newFollowCount,
             sentAt: `${currentHour}:00 IST`,
-            sender: 'System Background Scheduler',
+            sender: 'System Auto Reminder',
           }),
           stage: 'due',
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        })
 
-        followedUpCount++;
-        logger.info(`Staff task follow-up #${newFollowCount} sent to ${staffName} (${staffPhone}): "${message}"`);
+        followedUpCount++
+        logger.info(
+          `Staff task auto reminder #${newFollowCount} (${channelTag}) sent to ${staffName}: "${message}"`,
+        )
       } catch (err) {
-        logger.error(`Error sending staff task follow-up for job ${jobDoc.id}:`, err);
+        logger.error(`Error sending staff task follow-up for job ${jobDoc.id}:`, err)
       }
     }
 
     await recordSchedulerRun(db, 'staffTasksFollowUp', {
       sentCount: followedUpCount,
       status: followedUpCount > 0 ? 'sent' : 'no_due_tasks',
-    });
-    logger.info(`Staff Tasks Follow-Up completed: Sent ${followedUpCount} follow-up(s).`);
+    })
+    logger.info(`Staff Tasks Follow-Up completed: Sent ${followedUpCount} follow-up(s).`)
   } catch (error) {
-    logger.error("Error in processStaffTasksBackgroundFollowUp:", error);
+    logger.error('Error in processStaffTasksBackgroundFollowUp:', error)
   }
 }
+
+exports.onStaffTaskCreated = onDocumentCreated(
+  {
+    document: 'Jobs/{jobId}',
+    region: 'asia-south1',
+  },
+  async (event) => {
+    const snap = event.data
+    if (!snap) return
+    const job = snap.data() || {}
+    if (job.notifyViaApp === false || job.stage === 'complete' || job.stage === 'archived') {
+      return
+    }
+    const db = admin.firestore()
+    let dueDateStr = ''
+    if (job.dueDate) {
+      const due = job.dueDate.toDate ? job.dueDate.toDate() : new Date(job.dueDate)
+      if (!Number.isNaN(due.getTime())) {
+        dueDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(due)
+      }
+    }
+    const body = buildStaffTaskAssignmentBody(job, dueDateStr)
+    const result = await dispatchStaffTaskAppNotification(db, admin.messaging(), admin, {
+      jobId: event.params.jobId,
+      job,
+      title: job.isFollowUp ? 'Follow-up Task Assigned' : 'New Task Assigned',
+      body,
+      tag: 'staff-task',
+    })
+    if (result?.targetInfo?.uids?.length > 0 && !job.assignedUserId) {
+      await snap.ref.update({
+        assignedUserId: result.targetInfo.uids[0],
+        ...(result.targetInfo.email && !job.assignedLoginEmail
+          ? { assignedLoginEmail: result.targetInfo.email }
+          : {}),
+      }).catch(() => {})
+    }
+  },
+)
+
+exports.onStaffTaskUpdated = onDocumentUpdated(
+  {
+    document: 'Jobs/{jobId}',
+    region: 'asia-south1',
+  },
+  async (event) => {
+    const before = event.data?.before?.data() || {}
+    const after = event.data?.after?.data() || {}
+    const db = admin.firestore()
+
+    if (before.stage !== 'complete' && after.stage === 'complete') {
+      const staffName = after.assignedStaffName || after.assignedTo || 'Staff'
+      const taskText = String(after.text || '').trim()
+      await sendNotificationToAdmins(
+        `✅ Task completed by ${staffName}: ${taskText}`,
+        'Staff Task Completed',
+        `✅ ${staffName} completed task: ${taskText}`,
+        'staff-task',
+      )
+      return
+    }
+
+    if (
+      before.assignedTo !== after.assignedTo &&
+      after.stage !== 'complete' &&
+      after.stage !== 'archived' &&
+      after.notifyViaApp !== false
+    ) {
+      let dueDateStr = ''
+      if (after.dueDate) {
+        const due = after.dueDate.toDate ? after.dueDate.toDate() : new Date(after.dueDate)
+        if (!Number.isNaN(due.getTime())) {
+          dueDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(due)
+        }
+      }
+      const body = buildStaffTaskAssignmentBody(after, dueDateStr)
+      await dispatchStaffTaskAppNotification(db, admin.messaging(), admin, {
+        jobId: event.params.jobId,
+        job: after,
+        title: 'Task Assigned to You',
+        body,
+        tag: 'staff-task',
+      })
+    }
+  },
+)
 
 /**
  * Unified Hourly SMS Scheduler
@@ -6976,7 +7072,7 @@ exports.hourlySmsScheduler = onSchedule(
         processDailyExpenseReport(db, currentHour),
         processRecurringExpenses(db, currentHour),
         processDynamicLeadDiscovery(db, currentHour, currentDayOfWeek),
-        processStaffTasksBackgroundFollowUp(db, currentHour)
+        processStaffTasksBackgroundFollowUp(db, currentHour, currentDayOfWeek)
       ]);
 
       logger.info("Unified hourly SMS scheduler completed.");

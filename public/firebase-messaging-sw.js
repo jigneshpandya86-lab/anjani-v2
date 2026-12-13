@@ -84,7 +84,7 @@ self.addEventListener('notificationclick', (event) => {
   if (event.action === 'dismiss') return;
 
   const data = event.notification.data || {};
-  const clickAction = data.click_action || (data.orderId ? '/#orders' : '/');
+  const clickAction = data.click_action || (data.targetTab ? `/#${data.targetTab}` : (data.orderId ? '/#orders' : '/'));
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
       for (const client of windowClients) {

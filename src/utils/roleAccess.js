@@ -1,4 +1,4 @@
-export const STAFF_ALLOWED_TABS = new Set(['orders'])
+export const STAFF_ALLOWED_TABS = new Set(['orders', 'tasks'])
 
 /**
  * Normalizes a resolved userRole string and determines whether administrator
@@ -8,15 +8,23 @@ export function isAdminRole(userRole) {
   return String(userRole || '').trim().toLowerCase() === 'admin'
 }
 
+export function isStaffRole(userRole) {
+  const norm = String(userRole || '').trim().toLowerCase()
+  return norm === 'staff' || norm === 'driver'
+}
+
 /**
- * Restricts active tab routing: non-admin users (staff) only have view access
- * to Orders and are denied AI and every other operational/financial screen.
+ * Restricts active tab routing: non-admin users (staff/driver) have access
+ * to Orders and Tasks only, and are denied AI and all financial/admin screens.
  */
 export function sanitizeTabForRole(requestedTab, userRole) {
   if (isAdminRole(userRole)) {
     return requestedTab || 'orders'
   }
-  return STAFF_ALLOWED_TABS.has(requestedTab) ? requestedTab : 'orders'
+  if (isStaffRole(userRole)) {
+    return STAFF_ALLOWED_TABS.has(requestedTab) ? requestedTab : 'orders'
+  }
+  return 'orders'
 }
 
 /**
