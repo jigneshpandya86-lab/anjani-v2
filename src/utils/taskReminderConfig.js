@@ -62,7 +62,6 @@ export const DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG = {
   frequencyPreset: 'twice_daily',
   hours: [11, 16],
   days: [0, 1, 2, 3, 4, 5, 6],
-  maxFollowUps: 3,
   minGapHours: 4,
   channels: 'both',
 }
@@ -112,9 +111,6 @@ export function normalizeStaffTasksFollowUpConfig(raw = {}) {
   const days = [...new Set(rawDays.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort(
     (a, b) => a - b,
   )
-  const rawMax = Number(src.maxFollowUps)
-  const maxFollowUps = Number.isFinite(rawMax) && rawMax >= 1 && rawMax <= 20 ? Math.round(rawMax) : 3
-
   const rawChannels = String(src.channels || 'both').toLowerCase().trim()
   const channels = ['both', 'app', 'sms'].includes(rawChannels) ? rawChannels : 'both'
 
@@ -129,7 +125,6 @@ export function normalizeStaffTasksFollowUpConfig(raw = {}) {
     frequencyPreset,
     hours,
     days: days.length > 0 ? days : [...DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.days],
-    maxFollowUps,
     minGapHours,
     channels,
   }

@@ -232,10 +232,11 @@ describe('taskService', () => {
   })
 
   describe('createStaffTaskInDb', () => {
-    it('creates a task document in Firestore with resolved staff details', async () => {
+    it('creates a task document in Firestore with resolved staff details and optional remindUntilDate', async () => {
       const task = await createStaffTaskInDb({
         text: 'Deliver 10 boxes to Ramesh Store',
         assignedTo: 'nilesh',
+        remindUntilDate: '2026-12-20',
         isFollowUp: true,
       })
 
@@ -244,6 +245,7 @@ describe('taskService', () => {
       expect(task.assignedStaffName).toBe('Nilesh')
       expect(task.staffPhone).toBe('7990943652')
       expect(task.isFollowUp).toBe(true)
+      expect(task.remindUntilDate).toBeDefined()
     })
   })
 })

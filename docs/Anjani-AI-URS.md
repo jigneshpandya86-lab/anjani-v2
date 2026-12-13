@@ -261,9 +261,11 @@ Post-Feedback Completion Workflow (Living URS Rule):
     while keeping `targetRole: 'admin'` alerts isolated from staff.
   - Background auto-reminders (`processStaffTasksBackgroundFollowUp`) are purely
     automatic (no manual app-remind button on task cards), respect daytime bounds
-    (9 AM – 8 PM IST), and read configurable **frequency preset / custom daytime
-    hours**, **active weekdays**, **max reminders per task**, and **delivery channels**
-    (`both`: App Notification + SMS, `app`, or `sms`) from `config/staffTasksFollowUp`
+    (9 AM – 8 PM IST), have no fixed count cap so pending/due tasks keep reminding
+    until marked complete (or until an optional per-task `remindUntilDate` cutoff
+    set in `TasksPage.tsx`), and read configurable **frequency preset / custom
+    daytime hours**, **active weekdays**, and **delivery channels** (`both`: App
+    Notification + SMS, `app`, or `sms`) from `config/staffTasksFollowUp`
     configured in Settings (`SettingsTab.jsx`).
   - Staff logins (`staff` / `driver` roles) have scoped access to `orders` and
     `tasks` (`STAFF_ALLOWED_TABS`), see only their assigned tasks in `TasksPage.tsx`,

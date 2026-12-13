@@ -53,9 +53,6 @@ function normalizeStaffTasksFollowUpConfig(raw = {}) {
     (a, b) => a - b,
   )
 
-  const rawMax = Number(src.maxFollowUps)
-  const maxFollowUps = Number.isFinite(rawMax) && rawMax >= 1 && rawMax <= 20 ? Math.round(rawMax) : 3
-
   const rawChannels = String(src.channels || 'both').toLowerCase().trim()
   const channels = ['both', 'app', 'sms'].includes(rawChannels) ? rawChannels : 'both'
 
@@ -70,7 +67,6 @@ function normalizeStaffTasksFollowUpConfig(raw = {}) {
     frequencyPreset,
     hours,
     days: days.length > 0 ? days : [0, 1, 2, 3, 4, 5, 6],
-    maxFollowUps,
     minGapHours,
     channels,
   }
@@ -117,12 +113,14 @@ function isStaffTaskEligibleForReminder(job = {}, config = {}, nowDate = new Dat
   }
 
   const normalized = normalizeStaffTasksFollowUpConfig(config)
-  const followUpCount = Number(job.followUpCount || 0)
-  if (followUpCount >= normalized.maxFollowUps) {
-    return { eligible: false, dueDateStr: '' }
-  }
-
   const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(nowDate)
+  const remindUntil = toJsDate(job.remindUntilDate)
+  if (remindUntil) {
+    const remindUntilStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(remindUntil)
+    if (todayStr > remindUntilStr) {
+      return { eligible: false, dueDateStr: '' }
+    }
+  }
   const lastDate = toJsDate(job.lastFollowUpAt)
   if (lastDate) {
     const elapsedHours = (nowDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60)

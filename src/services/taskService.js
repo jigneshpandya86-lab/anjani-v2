@@ -359,6 +359,7 @@ export async function createStaffTaskInDb({
   assignedUserId = null,
   staffList = null,
   dueDate = null,
+  remindUntilDate = null,
   stage = 'new',
   isFollowUp = false,
   parentTaskId = null,
@@ -391,12 +392,23 @@ export async function createStaffTaskInDb({
     resolvedDueDate = Timestamp.now()
   }
 
+  let resolvedRemindUntilDate = null
+  if (remindUntilDate && typeof remindUntilDate.toDate === 'function') {
+    resolvedRemindUntilDate = remindUntilDate
+  } else if (remindUntilDate instanceof Date) {
+    resolvedRemindUntilDate = Timestamp.fromDate(remindUntilDate)
+  } else if (typeof remindUntilDate === 'string' && remindUntilDate.trim()) {
+    const parsed = new Date(remindUntilDate.trim())
+    resolvedRemindUntilDate = !isNaN(parsed.getTime()) ? Timestamp.fromDate(parsed) : null
+  }
+
   const dateStr = resolvedDueDate.toDate().toISOString().split('T')[0]
 
   const docPayload = {
     text: cleanText,
     stage,
     dueDate: resolvedDueDate,
+    ...(resolvedRemindUntilDate ? { remindUntilDate: resolvedRemindUntilDate } : {}),
     assignedTo: staff?.id || assignedTo || 'nilesh',
     assignedStaffName: resolvedStaffName,
     staffPhone: resolvedPhone,

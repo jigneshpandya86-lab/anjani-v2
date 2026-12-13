@@ -333,9 +333,6 @@ export default function SettingsTab() {
   )
   const [staffTaskHours, setStaffTaskHours] = useState(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.hours)
   const [staffTaskDays, setStaffTaskDays] = useState(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.days)
-  const [staffTaskMaxFollowUps, setStaffTaskMaxFollowUps] = useState(
-    DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.maxFollowUps,
-  )
   const [staffTaskChannels, setStaffTaskChannels] = useState(
     DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.channels,
   )
@@ -465,14 +462,12 @@ export default function SettingsTab() {
           setStaffTaskFrequencyPreset(normalized.frequencyPreset)
           setStaffTaskHours(normalized.hours)
           setStaffTaskDays(normalized.days)
-          setStaffTaskMaxFollowUps(normalized.maxFollowUps)
           setStaffTaskChannels(normalized.channels)
         } else {
           setStaffTaskFollowUpEnabled(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.enabled)
           setStaffTaskFrequencyPreset(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.frequencyPreset)
           setStaffTaskHours(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.hours)
           setStaffTaskDays(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.days)
-          setStaffTaskMaxFollowUps(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.maxFollowUps)
           setStaffTaskChannels(DEFAULT_STAFF_TASKS_FOLLOWUP_CONFIG.channels)
         }
 
@@ -740,7 +735,6 @@ export default function SettingsTab() {
         frequencyPreset: staffTaskFrequencyPreset,
         hours: staffTaskHours,
         days: staffTaskDays,
-        maxFollowUps: staffTaskMaxFollowUps,
         channels: staffTaskChannels,
       })
       await setDoc(
@@ -1568,7 +1562,7 @@ export default function SettingsTab() {
                     <p className="text-[11px] text-gray-500">
                       {STAFF_TASK_FREQUENCY_PRESETS.find((p) => p.id === staffTaskFrequencyPreset)?.label ||
                         `${staffTaskHours.map(formatDaytimeHourLabel).join(', ')} IST`}{' '}
-                      • Max {staffTaskMaxFollowUps} reminder{Number(staffTaskMaxFollowUps) > 1 ? 's' : ''}
+                      • Auto-reminds until completed or optional Remind Until date
                     </p>
                   </div>
                 </div>
@@ -1586,7 +1580,7 @@ export default function SettingsTab() {
 
               {staffTaskFollowUpEnabled ? (
                 <div className="rounded-lg border border-teal-100 bg-teal-50/40 p-3 text-xs text-teal-950 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label
                         htmlFor="staffTaskFrequencySelect"
@@ -1631,27 +1625,6 @@ export default function SettingsTab() {
                         {STAFF_TASK_CHANNEL_OPTIONS.map((opt) => (
                           <option key={opt.id} value={opt.id}>
                             {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="staffTaskMaxRemindersSelect"
-                        className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-600"
-                      >
-                        Max Auto Reminders / Task
-                      </label>
-                      <select
-                        id="staffTaskMaxRemindersSelect"
-                        value={staffTaskMaxFollowUps}
-                        onChange={(e) => setStaffTaskMaxFollowUps(Number(e.target.value))}
-                        className="w-full rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-bold text-gray-900 outline-none focus:ring-1 focus:ring-teal-500"
-                      >
-                        {[1, 2, 3, 5, 10].map((count) => (
-                          <option key={count} value={count}>
-                            {count} {count === 1 ? 'reminder' : 'reminders'}
                           </option>
                         ))}
                       </select>
@@ -1729,7 +1702,7 @@ export default function SettingsTab() {
                   <p className="text-[11px] text-gray-600 leading-relaxed">
                     New tasks send an instant app notification on assignment, and pending/overdue tasks
                     automatically remind staff during daytime working hours (9:00 AM – 8:00 PM IST)
-                    at the selected frequency.
+                    at the selected frequency until marked complete (or until an optional Remind Until date).
                   </p>
                 </div>
               ) : (

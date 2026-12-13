@@ -42,6 +42,7 @@ export interface Job {
   text: string
   stage: 'new' | 'due' | 'complete' | 'archived'
   dueDate: any
+  remindUntilDate?: any
   leadId?: string
   assignedTo?: string
   assignedStaffName?: string
@@ -105,6 +106,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
   const [editForm, setEditForm] = useState({
     text: '',
     dueDate: '',
+    remindUntilDate: '',
     assignedTo: 'nilesh',
     isFollowUp: false,
   })
@@ -112,6 +114,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
   const [newTaskForm, setNewTaskForm] = useState({
     text: '',
     dueDate: '',
+    remindUntilDate: '',
     assignedTo: 'nilesh',
     isFollowUp: false,
     sendSmsNotification: false,
@@ -178,21 +181,22 @@ const TasksPage: React.FC<TasksPageProps> = ({
     }
   }
 
+  const toDateInputValue = (val: any) => {
+    if (!val) return ''
+    try {
+      const d = typeof val?.toDate === 'function' ? val.toDate() : new Date(val)
+      return isNaN(d.getTime()) ? '' : d.toISOString().split('T')[0]
+    } catch {
+      return ''
+    }
+  }
+
   const startEditing = (job: Job) => {
     setEditingId(job.id)
-    let dateStr = ''
-    if (job.dueDate?.toDate) {
-      dateStr = job.dueDate.toDate().toISOString().split('T')[0]
-    } else if (job.dueDate) {
-      try {
-        dateStr = new Date(job.dueDate).toISOString().split('T')[0]
-      } catch {
-        dateStr = ''
-      }
-    }
     setEditForm({
       text: job.text || '',
-      dueDate: dateStr,
+      dueDate: toDateInputValue(job.dueDate),
+      remindUntilDate: toDateInputValue(job.remindUntilDate),
       assignedTo: job.assignedTo || 'nilesh',
       isFollowUp: Boolean(job.isFollowUp),
     })
@@ -202,11 +206,17 @@ const TasksPage: React.FC<TasksPageProps> = ({
     try {
       const jobRef = doc(db, 'Jobs', id)
       const newDate = editForm.dueDate ? new Date(editForm.dueDate) : new Date()
+      const parsedRemindUntil = editForm.remindUntilDate ? new Date(editForm.remindUntilDate) : null
+      const remindUntilTs =
+        parsedRemindUntil && !isNaN(parsedRemindUntil.getTime())
+          ? Timestamp.fromDate(parsedRemindUntil)
+          : null
       const staff = resolveStaffMember(editForm.assignedTo, activeStaffList)
 
       await updateDoc(jobRef, {
         text: editForm.text,
         dueDate: Timestamp.fromDate(newDate),
+        remindUntilDate: remindUntilTs,
         assignedTo: staff?.id || editForm.assignedTo,
         assignedStaffName: staff?.name || 'Nilesh',
         staffPhone: staff?.mobile || '7990943652',
@@ -259,6 +269,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
         assignedUserId: staff?.authUid || '',
         staffList: activeStaffList,
         dueDate: newTaskForm.dueDate || new Date(),
+        remindUntilDate: newTaskForm.remindUntilDate || null,
         isFollowUp: newTaskForm.isFollowUp,
         sendNotificationSms: newTaskForm.sendSmsNotification,
         notifyViaApp: true,
@@ -269,6 +280,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
       setNewTaskForm({
         text: '',
         dueDate: '',
+        remindUntilDate: '',
         assignedTo: 'nilesh',
         isFollowUp: false,
         sendSmsNotification: false,
@@ -420,8 +432,29 @@ const TasksPage: React.FC<TasksPageProps> = ({
                       type="date"
                       value={editForm.dueDate}
                       onChange={(e) => setEditForm({ ...editForm, dueDate: e.target.value })}
+                      title="Due Date"
                       className="p-1 border rounded text-xs"
                     />
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-[11px] font-semibold text-gray-600">
+                      Remind Until (Optional):
+                    </span>
+                    <input
+                      type="date"
+                      value={editForm.remindUntilDate}
+                      onChange={(e) => setEditForm({ ...editForm, remindUntilDate: e.target.value })}
+                      className="p-1 border rounded text-xs"
+                    />
+                    {editForm.remindUntilDate && (
+                      <button
+                        type="button"
+                        onClick={() => setEditForm({ ...editForm, remindUntilDate: '' })}
+                        className="text-[11px] text-gray-500 underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
                   </div>
                   <label className="text-xs flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -458,6 +491,15 @@ const TasksPage: React.FC<TasksPageProps> = ({
                       {followCount > 0 && (
                         <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-teal-100 text-teal-800">
                           🔔 Follow-ups: {followCount}
+                        </span>
+                      )}
+                      {job.remindUntilDate && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                          ⏳ Until{' '}
+                          {(typeof job.remindUntilDate?.toDate === 'function'
+                            ? job.remindUntilDate.toDate()
+                            : new Date(job.remindUntilDate)
+                          ).toLocaleDateString('en-IN')}
                         </span>
                       )}
                     </div>
@@ -634,6 +676,20 @@ const TasksPage: React.FC<TasksPageProps> = ({
                 className="w-full p-2 border border-gray-300 rounded-lg text-xs font-semibold outline-none"
               />
             </div>
+
+            <div>
+              <label className="text-xs font-bold text-gray-700 block mb-1">
+                Remind Until Date (Optional):
+              </label>
+              <input
+                type="date"
+                value={newTaskForm.remindUntilDate}
+                onChange={(e) =>
+                  setNewTaskForm({ ...newTaskForm, remindUntilDate: e.target.value })
+                }
+                className="w-full p-2 border border-gray-300 rounded-lg text-xs font-semibold outline-none"
+              />
+            </div>
           </div>
 
           <div className="flex flex-col gap-1.5 my-2 text-xs font-semibold">
@@ -663,6 +719,7 @@ const TasksPage: React.FC<TasksPageProps> = ({
                 setNewTaskForm({
                   text: '',
                   dueDate: '',
+                  remindUntilDate: '',
                   assignedTo: 'nilesh',
                   isFollowUp: false,
                   sendSmsNotification: false,

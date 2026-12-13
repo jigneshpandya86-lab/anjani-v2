@@ -117,11 +117,10 @@ describe('Staff task app notifications, configurable auto-reminder frequency & r
       frequencyPreset: 'every_2_hours',
       hours: [10, 12, 14, 16, 18],
       days: [1, 2, 3, 4, 5, 6],
-      maxFollowUps: 5,
       channels: 'both',
     })
     expect(cfg.channels).toBe('both')
-    expect(cfg.maxFollowUps).toBe(5)
+    expect(cfg).not.toHaveProperty('maxFollowUps')
     expect(cfg.minGapHours).toBe(1.5)
 
     // Window check respects daytime bounds, weekday list, and configured hours
@@ -140,7 +139,6 @@ describe('Staff task app notifications, configurable auto-reminder frequency & r
       enabled: true,
       frequencyPreset: 'every_2_hours',
       hours: [10, 12, 14, 16, 18],
-      maxFollowUps: 5,
       minGapHours: 1.5,
       channels: 'both',
     }
@@ -149,7 +147,7 @@ describe('Staff task app notifications, configurable auto-reminder frequency & r
       isStaffTaskEligibleForReminder(
         {
           stage: 'due',
-          followUpCount: 1,
+          followUpCount: 15, // no arbitrary count cap when remindUntilDate is unset
           lastFollowUpAt: twoHoursAgo,
           dueDate: new Date('2026-12-13T03:00:00Z'),
         },
@@ -170,6 +168,33 @@ describe('Staff task app notifications, configurable auto-reminder frequency & r
         now,
       ).eligible,
     ).toBe(false)
+
+    // Optional remindUntilDate stops reminders after the cutoff date while allowing through the date itself
+    expect(
+      isStaffTaskEligibleForReminder(
+        {
+          stage: 'due',
+          followUpCount: 2,
+          dueDate: new Date('2026-12-10T03:00:00Z'),
+          remindUntilDate: new Date('2026-12-12T12:00:00Z'),
+        },
+        every2hCfg,
+        now,
+      ).eligible,
+    ).toBe(false)
+
+    expect(
+      isStaffTaskEligibleForReminder(
+        {
+          stage: 'due',
+          followUpCount: 2,
+          dueDate: new Date('2026-12-10T03:00:00Z'),
+          remindUntilDate: new Date('2026-12-13T12:00:00Z'),
+        },
+        every2hCfg,
+        now,
+      ).eligible,
+    ).toBe(true)
   })
 
   it('resolves nilesh@gmail.com dynamically and dispatches targeted FCM push + notification doc', async () => {
