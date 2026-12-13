@@ -94,7 +94,12 @@ export default function Login() {
           <ToastBar toast={t}>
             {({ icon, message }) => (
               <div
+                role="button"
+                tabIndex={0}
                 onClick={() => toast.dismiss(t.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') toast.dismiss(t.id)
+                }}
                 className="flex items-center gap-2 cursor-pointer w-full select-none"
               >
                 {icon}

@@ -5,6 +5,7 @@ import {
   extractGoogleMapsUrl,
   isValidCoordinate,
   isValidMapLink,
+  isShareGoogleUrl,
   normalizeCoordinate,
 } from '../utils/locationUtils'
 
@@ -100,5 +101,14 @@ describe('locationUtils', () => {
     expect(normalizeCoordinate('0')).toBeNull()
     expect(normalizeCoordinate('22.3072')).toBe(22.3072)
     expect(normalizeCoordinate(22.3072)).toBe(22.3072)
+
+    expect(isShareGoogleUrl('https://share.google/abc123xyz')).toBe(true)
+    expect(isShareGoogleUrl('https://maps.app.goo.gl/abcdef12345')).toBe(false)
+    expect(isValidMapLink('null')).toBe(false)
+    expect(isValidMapLink('undefined')).toBe(false)
+    expect(isValidMapLink('https://www.google.com/maps/search/?api=1&query=null')).toBe(false)
+    expect(isValidMapLink('https://www.google.com/maps?q=null')).toBe(false)
+    expect(buildGoogleMapsUrl(null, null, 'null')).toBeNull()
+    expect(buildGoogleMapsUrl('', '', 'undefined')).toBeNull()
   })
 })

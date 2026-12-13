@@ -5,6 +5,8 @@ import {
   parseShareTargetUrl,
   checkNumberCollisions,
   getLatestSharedRecord,
+  peekLatestSharedRecord,
+  clearLatestSharedRecord,
   saveSharedRecord,
   SHARE_DB_NAME,
   SHARE_STORE_NAME,
@@ -269,6 +271,18 @@ describe('shareTargetUtils', () => {
         // Second retrieval returns null because it was consumed and deleted
         const secondRetrieved = await getLatestSharedRecord()
         expect(secondRetrieved).toBeNull()
+
+        // Non-destructive peek preserves record until explicitly cleared
+        await saveSharedRecord(record)
+        const peeked1 = await peekLatestSharedRecord()
+        const peeked2 = await peekLatestSharedRecord()
+        expect(peeked1).not.toBeNull()
+        expect(peeked2).not.toBeNull()
+        expect(peeked2.fileName).toBe('gpay_receipt_1300.jpg')
+
+        const cleared = await clearLatestSharedRecord()
+        expect(cleared).toBe(true)
+        expect(await peekLatestSharedRecord()).toBeNull()
       } finally {
         globalThis.indexedDB = origIndexedDb
       }

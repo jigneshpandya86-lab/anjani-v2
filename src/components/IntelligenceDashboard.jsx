@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { collection, query, orderBy, limit, onSnapshot } from 'firebase/firestore'
 import { getFunctions, httpsCallable } from 'firebase/functions'
 import { db, app } from '../firebase-config'
@@ -16,17 +16,20 @@ import {
   X,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { usePersistedState } from '../utils/persistedState'
 
 const IntelligenceDashboard = () => {
   const [report, setReport] = useState(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [dateRange, setDateRange] = useState('month') // today, week, month
+  const [dateRange, setDateRange] = usePersistedState('anjani_intelligence_date_range_v1', 'month', (v) => ['today', 'week', 'month'].includes(v)) // today, week, month
   const [selectedDetail, setSelectedDetail] = useState(null) // 'revenue', 'orders', 'outstanding', null
   const [selectedSegment, setSelectedSegment] = useState(null) // 'Champion', 'Regular', 'New', 'At Risk', null
+  const refreshingRef = useRef(false)
 
-  const runAnalysis = async (silent = false) => {
-    if (refreshing) return
+  const runAnalysis = useCallback(async (silent = false) => {
+    if (refreshingRef.current) return
+    refreshingRef.current = true
     setRefreshing(true)
     let toastId
     if (!silent) toastId = toast.loading('Python engine is crunching numbers...')
@@ -45,9 +48,10 @@ const IntelligenceDashboard = () => {
       console.error('Error running analysis:', error)
       if (!silent) toast.error('Intelligence engine offline: ' + error.message, { id: toastId })
     } finally {
+      refreshingRef.current = false
       setRefreshing(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     const q = query(collection(db, 'intelligence_reports'), orderBy('timestamp', 'desc'), limit(1))
@@ -84,7 +88,7 @@ const IntelligenceDashboard = () => {
         runAnalysis(true)
       }
     }
-  }, [loading, report])
+  }, [loading, refreshing, report, runAnalysis])
 
   const formatCurrency = (value) => {
     return new Intl.NumberFormat('en-IN', {

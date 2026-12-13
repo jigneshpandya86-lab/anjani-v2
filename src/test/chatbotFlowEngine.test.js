@@ -14,7 +14,6 @@ import {
   getLocalDateStr,
   getLocalTimeStr,
   getMostUsedClients,
-  getMostUsedPaymentClients,
   getPopularRatesForSku,
   FLOW_TYPES,
   MAIN_MENU_CHIPS,

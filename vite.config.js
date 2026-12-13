@@ -94,8 +94,53 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         skipWaiting: false,
         clientsClaim: false,
+        navigationPreload: true,
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/__/, /firebase-messaging-sw\.js/, /sw-share-target\.js/, /^\/share-target/],
+        runtimeCaching: [
+          {
+            urlPattern: /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'anjani-google-fonts',
+              expiration: { maxEntries: 30, maxAgeSeconds: 60 * 60 * 24 * 365 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*/i,
+            handler: 'StaleWhileRevalidate',
+            options: {
+              cacheName: 'anjani-storage-media',
+              expiration: { maxEntries: 100, maxAgeSeconds: 60 * 60 * 24 * 30 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/nominatim\.openstreetmap\.org\/.*/i,
+            handler: 'StaleWhileRevalidate',
+            options: {
+              cacheName: 'anjani-osm-geocode',
+              expiration: { maxEntries: 100, maxAgeSeconds: 60 * 60 * 24 * 7 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/trigger\.macrodroid\.com\/.*/i,
+            handler: 'NetworkOnly',
+            method: 'GET',
+            options: {
+              backgroundSync: {
+                name: 'anjani-macrodroid-sms-queue',
+                options: { maxRetentionTime: 24 * 60 },
+              },
+            },
+          },
+          {
+            urlPattern: /^https:\/\/(?:.*cloudfunctions\.net|.*\.run\.app)\/.*/i,
+            handler: 'NetworkOnly',
+          },
+        ],
       },
     }),
   ],

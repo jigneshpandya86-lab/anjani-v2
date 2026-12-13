@@ -75,7 +75,10 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
           {/* Amount Input */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <label
+              htmlFor="give-advance-amount"
+              className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+            >
               Advance Amount (₹) *
             </label>
             <div className="relative">
@@ -83,6 +86,7 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
                 ₹
               </span>
               <input
+                id="give-advance-amount"
                 type="number"
                 required
                 min="1"
@@ -91,16 +95,15 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="e.g. 2000"
                 className="w-full pl-8 pr-3.5 py-2.5 text-base font-black rounded-xl border border-gray-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 text-gray-900 placeholder:font-normal placeholder:text-gray-300"
-                autoFocus
               />
             </div>
           </div>
 
           {/* Source Account Options */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <span className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
               Disbursed From (Source) *
-            </label>
+            </span>
             <div className="space-y-2">
               {/* Option 1: Counter Cash Drawer */}
               <label
@@ -196,7 +199,10 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
 
           {/* Date Picker */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <label
+              htmlFor="give-advance-date"
+              className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+            >
               Advance Date
             </label>
             <div className="relative">
@@ -204,6 +210,7 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
                 <Calendar size={15} />
               </span>
               <input
+                id="give-advance-date"
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
@@ -214,7 +221,10 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
 
           {/* Reason / Note */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <label
+              htmlFor="give-advance-note"
+              className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+            >
               Reason / Narration (Optional)
             </label>
             <div className="relative">
@@ -222,6 +232,7 @@ export default function GiveAdvanceModal({ isOpen, onClose, employee, accountsSu
                 <FileText size={15} />
               </span>
               <input
+                id="give-advance-note"
                 type="text"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}

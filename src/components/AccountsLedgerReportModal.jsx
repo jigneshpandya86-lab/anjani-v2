@@ -376,12 +376,18 @@ export default function AccountsLedgerReportModal({
 
   return (
     <div
+      role="presentation"
       className="fixed inset-0 bg-black/60 backdrop-blur-xs z-[1000] flex items-end sm:items-center justify-center p-3 sm:p-4"
       onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose()
+      }}
     >
       <div
+        role="presentation"
         className="relative bg-white rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-gray-100 p-5 space-y-4 text-gray-900"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between pb-3 border-b border-gray-100">
@@ -411,10 +417,10 @@ export default function AccountsLedgerReportModal({
         {/* 1. EMPLOYEE & ACCOUNT SELECTION */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <label className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
+            <span className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
               <Users size={14} className="text-blue-600" />
               1. Employee / Account Section
-            </label>
+            </span>
             <span className="text-[10px] font-bold text-gray-400">
               Select specific employee or all
             </span>
@@ -524,10 +530,10 @@ export default function AccountsLedgerReportModal({
 
         {/* 2. DATE RANGE SELECTION */}
         <div className="space-y-2 pt-2 border-t border-gray-100">
-          <label className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
+          <span className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
             <Calendar size={14} className="text-blue-600" />
             2. Date Range Selection
-          </label>
+          </span>
 
           <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
             {[
@@ -587,10 +593,10 @@ export default function AccountsLedgerReportModal({
 
         {/* 3. TRANSACTION TYPE FILTER */}
         <div className="space-y-1.5 pt-2 border-t border-gray-100">
-          <label className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
+          <span className="text-xs font-black uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
             <Filter size={14} className="text-blue-600" />
             3. Transaction Filter
-          </label>
+          </span>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
             {[
               { id: 'all', label: 'All Entries' },

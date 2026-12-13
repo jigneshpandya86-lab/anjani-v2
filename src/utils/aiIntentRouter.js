@@ -15,7 +15,7 @@ import { getRecentSkuPrice } from './orderUtils'
 import { findMatchingClient } from './clientMatchingUtils'
 import { findMatchingSku } from './skuAliasUtils'
 import { resolveStaffMember, checkIsDayTime } from '../services/taskService'
-import { parseLocalSalesText, consolidateRetailSales, normalizeDateString, normalizeDeliveryTime } from './salesBatchUtils'
+import { parseLocalSalesText, consolidateRetailSales, normalizeDateString } from './salesBatchUtils'
 import { extractGoogleMapsUrl, parseGoogleMapsLocation } from './locationUtils'
 
 // Helper: Match SKU from text
@@ -1211,12 +1211,28 @@ export function tryLocalIntentRoute(query, store = {}) {
     }
 
     // Extract Delivery Time
-    let effectiveTime = '11 AM'
+    let effectiveTime = new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+      .format(now)
+      .toUpperCase()
     const timeMatch = rawQ.match(/\b(\d{1,2}(?::\d{2}|\.\d{2})?)\s*(am|pm)\b/i)
     if (timeMatch) {
       const rawNum = timeMatch[1].replace('.', ':')
       const meridian = timeMatch[2].toUpperCase()
       effectiveTime = `${rawNum} ${meridian}`
+    } else if (/(?:\b(?:now|immediately|immediate|urgent|asap|right\s*now|abhi|turant|hamna)\b|અત્યારે|હમણાં)/i.test(rawQ)) {
+      effectiveTime = new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      })
+        .format(now)
+        .toUpperCase()
     } else if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(rawQ)) {
       effectiveTime = '4 PM'
     } else if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(rawQ)) {

@@ -87,9 +87,10 @@ export default function DefaulterReminderSettings() {
 
   return (
     <div className="bg-white rounded-xl border border-red-100 shadow-sm overflow-hidden transition-all">
-      <div
+      <button
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
-        className="bg-red-50 hover:bg-red-100/70 border-b border-red-100 px-4 py-2.5 flex items-center justify-between cursor-pointer select-none transition-colors"
+        className="w-full text-left bg-red-50 hover:bg-red-100/70 border-b border-red-100 px-4 py-2.5 flex items-center justify-between cursor-pointer select-none transition-colors"
       >
         <div className="flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0" />
@@ -103,7 +104,7 @@ export default function DefaulterReminderSettings() {
         <ChevronDown
           className={`w-4 h-4 text-red-600 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`}
         />
-      </div>
+      </button>
 
       {isOpen && (
         <div className="p-4 space-y-4">

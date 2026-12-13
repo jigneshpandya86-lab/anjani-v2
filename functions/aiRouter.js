@@ -27,15 +27,28 @@ const DOMAIN_TOOL_MAP = {
   READ_LEADS: ['query_leads', 'search_entities'],
   READ_CELEBRATIONS: ['query_celebrations'],
   UI_NAV: ['navigate_ui'],
-  WRITE_ORDER: ['create_order', 'edit_order', 'mark_orders_delivered', 'create_client_and_order', 'location_update', 'generate_invoice', 'send_roster', 'search_entities'],
-  WRITE_PAYMENT: ['receive_payment', 'edit_payment', 'cancel_payment', 'update_price', 'query_dues', 'search_entities'],
-  WRITE_EXPENSE: ['record_expense', 'edit_expense', 'cancel_expense', 'record_staff_advance', 'edit_staff_advance', 'cancel_staff_advance', 'settle_staff_salary', 'search_entities'],
-  WRITE_TRANSFER: ['record_transfer', 'edit_transfer', 'cancel_transfer', 'query_accounts'],
+  WRITE_ORDER: ['create_order', 'edit_order', 'update_draft', 'mark_orders_delivered', 'create_client_and_order', 'location_update', 'generate_invoice', 'send_roster', 'search_entities'],
+  WRITE_PAYMENT: ['receive_payment', 'edit_payment', 'cancel_payment', 'update_draft', 'update_price', 'query_dues', 'search_entities'],
+  WRITE_EXPENSE: ['record_expense', 'edit_expense', 'cancel_expense', 'update_draft', 'record_staff_advance', 'edit_staff_advance', 'cancel_staff_advance', 'settle_staff_salary', 'search_entities'],
+  WRITE_TRANSFER: ['record_transfer', 'edit_transfer', 'cancel_transfer', 'update_draft', 'query_accounts'],
   WRITE_STOCK: ['add_stock', 'record_stock_damage', 'cancel_stock_entry', 'record_vendor_bill', 'query_stock'],
-  WRITE_CLIENT: ['create_client', 'edit_client', 'create_client_and_order', 'update_price', 'search_entities'],
-  WRITE_STAFF: ['staff_reminder', 'update_staff_task', 'manage_staff', 'record_staff_advance', 'edit_staff_advance', 'cancel_staff_advance', 'settle_staff_salary', 'generate_statement', 'send_roster'],
+  WRITE_CLIENT: ['create_client', 'edit_client', 'update_draft', 'create_client_and_order', 'update_price', 'search_entities'],
+  WRITE_STAFF: ['staff_reminder', 'update_staff_task', 'manage_staff', 'update_draft', 'record_staff_advance', 'edit_staff_advance', 'cancel_staff_advance', 'settle_staff_salary', 'generate_statement', 'send_roster'],
   WRITE_LEAD: ['create_lead', 'update_lead', 'convert_lead', 'discover_leads', 'query_leads'],
   WRITE_CELEBRATION: ['add_celebration', 'update_celebration', 'send_celebration_wish', 'query_celebrations'],
+  COMPOUND: [
+    'create_order',
+    'edit_order',
+    'mark_orders_delivered',
+    'create_client',
+    'create_client_and_order',
+    'receive_payment',
+    'record_expense',
+    'record_transfer',
+    'search_entities',
+    'query_orders',
+    'query_dues',
+  ],
   MESSAGE: ['send_client_message', 'staff_reminder', 'send_roster', 'generate_invoice', 'generate_statement', 'send_celebration_wish', 'search_entities'],
   FEEDBACK_MEMORY: ['submit_ai_feedback', 'manage_ai_memory'],
   PRIOR_IMAGE: ['inspect_prior_image'],
@@ -171,17 +184,17 @@ async function classifyIntentMicroRouter({
   const routerPrompt = `Classify Anjani Water ERP query into strict JSON. Today=${istToday}${hasRecentImages ? ', HasPriorImage=true' : ''}.
 Domains:
 READ_LEDGER(customer transactions/payments history/dues/statement)
-READ_ORDERS(view orders/deliveries/boxes)
+READ_ORDERS(view orders/deliveries/boxes, OR total sales queries like "Total sale today?", "Today's sales", "Total sales this month" -> set status:"all")
 READ_STOCK(inventory/stock logs)
 READ_EXPENSES(expense logs/totals)
 READ_ACCOUNTS(cash/bank/driver custody balances)
-READ_ANALYTICS(P&L profit/loss, Intelligence Hub segments, recurring expenses, active SMS schedules & last run, expense categories list)
+READ_ANALYTICS(ONLY explicit profit/loss P&L/margin/net surplus queries, Intelligence Hub segments, recurring expenses, active SMS schedules & last run, expense categories list — NEVER use pnl for "Total sale today?")
 READ_CLIENTS(list/search customers)
 READ_STAFF(staff tasks, salary advances taken/pending, salary slips, settlements, directory)
 READ_LEADS(B2B leads)
 READ_CELEBRATIONS(birthdays/anniversaries)
 UI_NAV(open any UI tab or modal like Settings, Intelligence Hub, Customer/Accounts Ledger modal, Stock Report modal, New Order/Client/Payment/Expense modal)
-WRITE_ORDER(new/edit/deliver/cancel order, invoice PDF, roster)
+WRITE_ORDER(new/edit/deliver/cancel order, any customer/website/WhatsApp order request or inquiry with customer + qty/date/SKU even if asking to confirm price/stock/availability, update unconfirmed sales/order draft, invoice PDF, roster)
 WRITE_PAYMENT(payment received, edit/cancel payment, update rate)
 WRITE_EXPENSE(record/edit/cancel expense/recurring expense/fuel KM, salary advance/edit/settlement/undo)
 WRITE_TRANSFER(cash handover/transfer or direct account balance adjustment)
@@ -190,6 +203,7 @@ WRITE_CLIENT(create/edit client)
 WRITE_STAFF(assign/update staff task/reminder/profile, salary advance record/edit/cancel, settle/edit/delete salary, salary slip)
 WRITE_LEAD(create/update/convert/discover/WhatsApp/SMS leads)
 WRITE_CELEBRATION(add/update/wish celebration)
+COMPOUND(single message spanning 2+ actions across different domains, e.g. delivery marked + payment collected + fuel/expense, or multi-step voice wrap-up -> always set directCard:false)
 MESSAGE(send WhatsApp/SMS to client)
 FEEDBACK_MEMORY(add/check AI feedback or memory rule)
 PRIOR_IMAGE(reclassify prior uploaded image)
@@ -203,14 +217,16 @@ Rules:
 JSON: {"domain":string,"entity":string,"directCard":boolean,"readPlan":{"intent":"transactions"|"dues"|"orders"|"stock"|"expenses"|"accounts"|"pnl"|"intelligence"|"segments"|"recurring_expenses"|"sms_schedules"|"expense_categories","movementType":""|"inward"|"outward"|"all","limit":number,"status":"open"|"delivered"|"all","type":"invoice"|"payment"|"reversal"|"all","dateRange":"today"|"tomorrow"|"yesterday"|"this-month"|"last-month"|"all"}}
 ${lastTurnHint ? `Context:\n${lastTurnHint}\n` : ''}Query: ${String(rawText || '').slice(0, 400)}`
 
+  const genConfig = normalizeGenerationConfigForModel(modelName, {
+    maxOutputTokens: 450,
+    temperature: 0,
+    responseMimeType: 'application/json',
+  })
+
   const res = await generateWithGemini({
     model: modelName,
     contents: [{ role: 'user', parts: [{ text: routerPrompt }] }],
-    generationConfig: {
-      maxOutputTokens: 140,
-      temperature: 0,
-      responseMimeType: 'application/json',
-    },
+    generationConfig: genConfig,
   })
 
   const usage = extractUsageStats(res)
@@ -362,7 +378,7 @@ async function executeFastReadDomain({
         startDate,
         endDate,
         clientName: entity || '',
-        status: readPlan.status === 'delivered' ? 'completed' : (readPlan.status || 'open'),
+        status: readPlan.status === 'delivered' ? 'completed' : (readPlan.status === 'all' ? 'all' : (readPlan.status || 'open')),
       },
       followUps: entity ? [`Check ${entity} dues`, 'Send dispatch roster'] : ['Send dispatch roster', 'Check stock'],
     }
@@ -474,8 +490,171 @@ async function executeFastReadDomain({
   return null
 }
 
+const IMMEDIATE_DELIVERY_TIME_REGEX =
+  /(?:\b(?:now|immediately|immediate|urgent|asap|right\s*now|abhi(?:\s*bhejna)?|turant|hamna)\b|અત્યારે|હમણાં)/i
+
+function normalizeDeliveryTime(rawTime, fallbackNow = '11 AM') {
+  if (!rawTime || typeof rawTime !== 'string' || !rawTime.trim() || rawTime.trim() === 'N/A') {
+    return '11 AM'
+  }
+  const t = rawTime.trim()
+  if (IMMEDIATE_DELIVERY_TIME_REGEX.test(t)) {
+    return fallbackNow || '11 AM'
+  }
+  // Explicit 12-hour clock time (e.g. "8 PM", "evening 8 PM", "7:30 am", "4:00 PM – 5:00 PM") beats vague shift words
+  const amPmMatches = t.match(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi)
+  if (amPmMatches && amPmMatches.length > 0) {
+    const target = amPmMatches.length === 1 ? amPmMatches[0] : t
+    return target
+      .replace(/\s+/g, ' ')
+      .replace(/(\d+)\s*(am|pm)/gi, '$1 $2')
+      .replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase())
+  }
+  // Exact 24-hour clock format (e.g. "20:00" -> "8 PM", "16:30" -> "4:30 PM", "09:00" -> "9 AM")
+  const m24 = t.match(/^([01]?\d|2[0-3]):([0-5]\d)$/)
+  if (m24) {
+    const h24 = parseInt(m24[1], 10)
+    const mins = m24[2]
+    const suffix = h24 >= 12 ? 'PM' : 'AM'
+    const h12 = h24 % 12 || 12
+    return mins === '00' ? `${h12} ${suffix}` : `${h12}:${mins} ${suffix}`
+  }
+  if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(t)) {
+    return '4 PM'
+  }
+  if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(t)) {
+    return '9 AM'
+  }
+  if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(t)) {
+    return '1 PM'
+  }
+  return t
+}
+
+function normalizeOrderCreateArgs(rawArgs = {}, { fallbackNow = '11 AM' } = {}) {
+  const args = { ...(rawArgs || {}) }
+  const rawTimeVal = args.deliveryTime || args.time || ''
+  const canonicalTime = normalizeDeliveryTime(rawTimeVal, fallbackNow)
+  args.deliveryTime = canonicalTime
+  args.time = canonicalTime
+  return args
+}
+
+const CLIENT_CONTEXT_DOMAINS = new Set([
+  'READ_LEDGER',
+  'READ_ORDERS',
+  'READ_CLIENTS',
+  'READ_LEADS',
+  'READ_CELEBRATIONS',
+  'WRITE_ORDER',
+  'WRITE_PAYMENT',
+  'WRITE_CLIENT',
+  'WRITE_LEAD',
+  'WRITE_CELEBRATION',
+  'COMPOUND',
+  'MESSAGE',
+])
+
+function resolveGeminiEndpointLocation(model = '') {
+  return /gemini-4/i.test(String(model || '')) ? 'global' : 'asia-south1'
+}
+
+/**
+ * Selects Gemini 4 thinking depth dynamically per turn:
+ * keeps fast LOW thinking on normal single-domain actions, and escalates
+ * selectively to MEDIUM for multi-domain compound commands, analytical P&L /
+ * ledger audits, multi-slip images, or multi-turn ReAct tool reasoning.
+ */
+function resolveAdaptiveThinkingLevel({
+  domain = '',
+  directCard = false,
+  modelName = '',
+  isMultimodal = false,
+  attachmentCount = 1,
+  reactTurnIdx = 0,
+} = {}) {
+  if (!/gemini-4/i.test(String(modelName || ''))) {
+    return undefined
+  }
+  const d = String(domain || '').trim()
+  if (
+    d === 'COMPOUND' ||
+    d === 'READ_ANALYTICS' ||
+    (d === 'READ_LEDGER' && !directCard) ||
+    Number(attachmentCount) > 1 ||
+    (isMultimodal && d === 'COMPOUND') ||
+    Number(reactTurnIdx) > 0
+  ) {
+    return 'MEDIUM'
+  }
+  return 'LOW'
+}
+
+function normalizeGenerationConfigForModel(model = '', generationConfig = {}) {
+  const m = String(model || '')
+  const config = { ...(generationConfig || {}) }
+  if (/gemini-4/i.test(m)) {
+    // Gemini 4 uses thinkingLevel (LOW..XHIGH) instead of legacy temperature/thinkingBudget
+    delete config.temperature
+    if (!config.thinkingConfig) {
+      config.thinkingConfig = { thinkingLevel: 'LOW' }
+    }
+    if (typeof config.maxOutputTokens === 'number') {
+      config.maxOutputTokens = Math.max(450, config.maxOutputTokens)
+    }
+  } else if (/gemini-3/i.test(m)) {
+    if (!config.thinkingConfig) {
+      config.thinkingConfig = { thinkingLevel: 'MINIMAL' }
+    }
+  } else if (/gemini-2\.5-flash/i.test(m)) {
+    if (!config.thinkingConfig) {
+      config.thinkingConfig = { thinkingBudget: 0 }
+    }
+  }
+  return config
+}
+
+function capPromptSegment(text = '', maxChars = 1200) {
+  const s = String(text || '').trim()
+  if (!s || maxChars <= 0 || s.length <= maxChars) return s
+  const head = s.slice(0, Math.max(40, maxChars - 16)).trimEnd()
+  return `${head}\n...[truncated]`
+}
+
+function buildBoundedRuntimeContext({
+  baseHeader = '',
+  recentImagesBlock = '',
+  memoriesBlock = '',
+  clientsBlock = '',
+  tasksBlock = '',
+  maxChars = 4200,
+} = {}) {
+  const core = `${String(baseHeader || '')}${String(recentImagesBlock || '')}`
+  if (core.length >= maxChars) {
+    return core.slice(0, maxChars)
+  }
+  let out = core
+  const optionalBlocks = [memoriesBlock, clientsBlock, tasksBlock]
+  for (const blk of optionalBlocks) {
+    const str = String(blk || '')
+    if (!str) continue
+    const remaining = maxChars - out.length
+    if (remaining <= 40) break
+    if (str.length <= remaining) {
+      out += str
+    } else {
+      const sliced = str.slice(0, remaining)
+      const lastNewline = sliced.lastIndexOf('\n')
+      out += lastNewline > 80 ? sliced.slice(0, lastNewline) : sliced
+      break
+    }
+  }
+  return out
+}
+
 module.exports = {
   DOMAIN_TOOL_MAP,
+  CLIENT_CONTEXT_DOMAINS,
   compactToolDeclarations,
   selectScopedDeclarations,
   filterRelevantClientNames,
@@ -484,4 +663,11 @@ module.exports = {
   mergeUsageStats,
   classifyIntentMicroRouter,
   executeFastReadDomain,
+  normalizeDeliveryTime,
+  normalizeOrderCreateArgs,
+  resolveGeminiEndpointLocation,
+  resolveAdaptiveThinkingLevel,
+  normalizeGenerationConfigForModel,
+  capPromptSegment,
+  buildBoundedRuntimeContext,
 }

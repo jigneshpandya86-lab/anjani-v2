@@ -9,28 +9,31 @@ description: >-
 
 # Anjani AI Architecture & Natural Language Rules
 
-## 1. Absolute Rule: Never Use Regex for Natural Language
-- **Zero Regex Interceptors:** Never add client-side regular expressions or regex keyword matchers to intercept natural language user prompts in `AiAssistantDrawer.jsx` or client utilities.
-- **Why:** Regex rules cause endless keyword collision, hijack intent (e.g. matching "Nilesh" in *"Ask Nilesh to call Bhavesh"* as a cash custody balance check), and cannot handle natural Gujarati/Hindi variations.
+## 1. Absolute Rule: Never Use Regex for Natural Language & Never Hardwire
+- **Zero Regex Interceptors:** Never add client-side or server-side regular expressions or regex keyword matchers to intercept or route natural language user prompts in `AiAssistantDrawer.jsx`, `functions/aiRouter.js`, or utilities.
+- **Zero Hardwiring:** Never hardwire specific customer names, staff names, phone numbers, vendor names, expense categories, SKU lists, or one-off request templates in prompts, routers, or UI code. Always derive entities dynamically from Firestore / `RUNTIME CONTEXT` and teach general semantic rules to the LLM.
+- **Why:** Regex and hardwired rules cause keyword collision, break on natural Gujarati/Hindi/form variations, and force one-off fixes for every new request.
 - **Sanctioned Architecture:** ALL conversational text typed or dictated by the user MUST flow directly to the backend Cloud Function `askAnjaniAi` (Gemini Tool Calling Agent).
 
 ---
 
 ## 2. Gemini Tool Calling Agent (`functions/index.js` -> `askAnjaniAi`)
-- **Location & Region:** Firebase 2nd Gen Cloud Function in `asia-south1`.
-- **Model:** Primary `gemini-3.5-flash-lite`, fallback `gemini-2.5-flash` (hot-swappable via `config/aiSettings`).
-- **Budget & Guardrails:**
+- **Location & Region:** Firebase 2nd Gen Cloud Function in `asia-south1`, routing Gemini 4 models (`gemini-4-hydrogen`) via Vertex AI `global` (`thinkingLevel: 'LOW'` / adaptive `MEDIUM`) and regional models (`gemini-3.6-flash`, `gemini-3.5-flash-lite`) via `asia-south1`.
+- **Model:** Primary `gemini-4-hydrogen` (`global`, `LOW` thinking), regional fallback `gemini-3.6-flash` (with `gemini-3.5-flash-lite` available as budget option, hot-swappable via `config/aiSettings`).
+- **Prompt Caching, Slicing & Budget Guardrails (`functions/aiSkillPrompt.js`, `functions/aiRouter.js`):**
   - Daily per-user rate/voice caps enforced in IST (defaults: 300 requests/day, dynamic voice cap).
-  - Output token budgets: `maxOutputTokens: 1200` for operational agent tool calls (500 chat cap) and `3500` for structured JSON extraction.
-  - Real-time IST timestamps (`istToday`, `istTomorrow`, `istDayAfter`) injected dynamically.
-- **Function Declarations (`ANJANI_FUNCTION_DECLARATIONS`):**
-  - **Orders & Dispatch:** `query_orders`, `create_order` (normalized to `order_create`), `edit_order` (reschedules date/time and updates qty, rate, location, `deliveryContactPerson`, SKU, paymentMode, notes, or status in place), `mark_orders_delivered` (`sequential: true` supported), `location_update`, `send_roster`.
+  - Compact runtime `SKILL.md` (~6.8 KB, byte-for-byte synced between `src/skills/anjani-operations/SKILL.md` and `functions/skills/anjani-operations/SKILL.md`): `getCoreSkillRules()` (`## 1.` only) feeds zero-tool JSON extractors without tool/UI noise; `getTextAgentSkillRules()` (`## 1.–3.`) feeds Stage 2 text turns as a 100% static `staticSystemInstruction` for prompt caching; `getVisionSkillRules()` (`## 1. + ## 4.`) feeds Vision OCR.
+  - Bounded runtime context (`<= 4,200` chars) protects memories, matched clients, and tasks; dynamic 9-SKU `formatSkuSlangForPrompt()` is injected into turn context *outside* both `staticSystemInstruction` and the 4,200-char client/memory budget so `clientsBlock` is never truncated.
+  - Configurable `maxOutputTokens: 1200` (default) for operational tool calls/thinking and `2500+` for structured JSON extraction; real-time IST timestamps (`istToday`, `istTomorrow`, `istDayAfter`, `istTimeNow`) injected dynamically; `meta/aiUsage_{YYYY-MM-DD}` logs per-model prompt, output, and `cachedTokens` telemetry (auditable via `functions/aiEvalBenchmark.js` & `scripts/evalAiBenchmark.cjs`).
+- **Function Declarations (`ANJANI_FUNCTION_DECLARATIONS` & `READ_AGENT_TOOL_DECLARATIONS`):**
+  - **Composable ReAct Reads & UI:** `search_entities`, `query_records` (`orders`, `payments`, `expenses`, `account_transfers`, `stock`, `staff_transactions`, `salary_settlements`, `staff`, `recurringExpenses`, `intelligence_reports`, `sms_schedules`, `expense_categories`), `present_records_view`, `navigate_ui`.
+  - **Orders & Dispatch:** `query_orders`, `create_order` (normalized to `order_create`, `isExplicitRate` on items, `"11 AM"` default when time unspecified and `istTimeNow` for immediate/now), `edit_order` (saved orders or confirming/cancelling order drafts via `confirm`/`confirmAll`), `update_draft` (in-place edits on unconfirmed `retail_sales`, `order_draft`, `create_client`, `receive_payment`, `accounts_cash`, `staff_advance` cards), `mark_orders_delivered` (`sequential: true` supported), `location_update`, `send_roster`.
   - **Clients & Pricing:** `create_client`, `edit_client`, `query_clients`, `update_price`, `create_client_and_order`.
-  - **Payments, Dues & Documents:** `receive_payment`, `edit_payment`, `cancel_payment`, `query_dues`, `generate_invoice`, `generate_statement`.
-  - **Expenses & Cash Custody:** `record_expense`, `edit_expense`, `cancel_expense`, `query_expenses`, `query_accounts`, `record_transfer`, `cancel_transfer` (internal accounts `counter`, `bank`, plus active staff custody from `staffList`).
-  - **Stock Inventory:** `query_stock`, `add_stock`, `record_stock_damage` across all 9 canonical SKUs (`Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, `Bailey 2 Liter`, `Bisleri 200ml`, `Bisleri 1 Liter`, `Rushi 500ml`, `Rushi 1 Liter`).
-  - **Staff, Leads, Celebrations & Prior Images:** `staff_reminder`, `query_tasks`, `query_staff_balance`, `create_lead`, `query_leads`, `discover_leads`, `convert_lead`, `send_client_message`, `add_celebration`, `update_celebration`, `query_celebrations`, `send_celebration_wish`, `inspect_prior_image`.
-  - **Plain-Text Replies (`chat_reply`):** General questions and business inquiries under 40 words, with optional `---NEXT---` follow-up prompts.
+  - **Payments, Dues & Documents:** `receive_payment`, `edit_payment`, `cancel_payment`, `query_transactions`, `query_dues`, `generate_invoice`, `generate_statement`.
+  - **Expenses, Staff Advances, Salary & Cash Custody:** `record_expense`, `edit_expense`, `cancel_expense`, `query_expenses`, `query_accounts`, `record_transfer`, `edit_transfer`, `cancel_transfer`, `manage_staff`, `query_staff_balance`, `record_staff_advance`, `edit_staff_advance`, `cancel_staff_advance`, `settle_staff_salary`, `staff_reminder`, `update_staff_task`, `query_tasks` (internal accounts `counter`, `bank`, plus active staff custody from `staffList`).
+  - **Stock & Vendor Bills:** `query_stock`, `add_stock`, `cancel_stock_entry`, `record_stock_damage`, `record_vendor_bill` across all 9 canonical SKUs (`Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, `Bailey 2 Liter`, `Bisleri 200ml`, `Bisleri 1 Liter`, `Rushi 500ml`, `Rushi 1 Liter`).
+  - **Leads, Celebrations, Memory & Vision:** `create_lead`, `update_lead`, `query_leads`, `discover_leads`, `convert_lead`, `send_client_message`, `add_celebration`, `update_celebration`, `query_celebrations`, `send_celebration_wish`, `inspect_prior_image`, `manage_ai_memory`, `submit_ai_feedback`.
+  - **Plain-Text & Capability Boundary (`CHAT: []`):** Zero-tool domain for greetings, general questions, and unsupported requests (`"This is beyond my current AI capabilities"` + 1-line reason + `---NEXT---` `- Submit improvement feedback`).
 
 ---
 
@@ -38,9 +41,9 @@ description: >-
 Client-side deterministic logic is strictly reserved for:
 1. **Interactive Chatbot Guided Flows (`src/utils/chatbotFlowEngine.js`):**
    - Clickable multi-step chip flows for `flow_order`, `flow_task`, `flow_payment`, `flow_expense`, `flow_cash`, `flow_staff`.
-2. **Main Menu Quick Action Chips:**
-   - Categorized into 5 domain sections (Orders & Dispatch, Staff Tasks & Operations, Payments & Expenses, Cash & Staff Advances, Reports & Balances).
-   - Direct button clicks execute instant 0ms queries from local store (`clientStore`).
+2. **`menu` / `bot` Command & Guided Flow Chips (`getMainMenuMessage`):**
+   - The empty drawer state is intentionally minimal (`Anjani AI`) with no upfront quick-action chip grid.
+   - Typing `menu` / `bot` / `main menu` (or tapping a `main_menu` chip) invokes `getMainMenuMessage()`, rendering `MAIN_MENU_CHIPS` (organized into 5 domain groups in `MAIN_MENU_GROUPS`) for instant 0ms queries from `clientStore` (`query_orders`, `query_tasks`, `query_dues`, `query_stock`) or launching guided flows.
 3. **Card Action Numeric Select:**
    - When an interactive card sheet has numbered options (`[1] Confirm [2] Reschedule [3] Cancel`), typing `1`, `2`, or `3` triggers that button.
 4. **Autocomplete Menus:**
@@ -51,9 +54,10 @@ Client-side deterministic logic is strictly reserved for:
 
 ## 4. How to Add New AI Capabilities
 When adding or improving AI behavior:
-1. **Update Cloud Function Prompt:** Add the new structured intent in `functions/index.js` under `operationalAgentPrompt` with examples in English, Gujarati, and Hinglish.
-2. **Update Client Response Handler:** In `src/components/AiAssistantDrawer.jsx`, add `else if (resData.type === 'your_intent')` to render the interactive UI card or trigger store updates.
-3. **Never add a regex in the client to bypass Gemini.**
+1. **Declare Tool & Domain Route:** Add the function declaration in `functions/index.js` under `ANJANI_FUNCTION_DECLARATIONS` (or `READ_AGENT_TOOL_DECLARATIONS`) and map it in `functions/aiRouter.js` (`DOMAIN_TOOL_MAP` and Stage 1 classification if needed).
+2. **Update Runtime Skill Rules:** Add concise, zero-hardwiring behavioral/routing rules in `src/skills/anjani-operations/SKILL.md` and keep `functions/skills/anjani-operations/SKILL.md` byte-for-byte identical (`<= 7200` bytes).
+3. **Update Client Response Handler:** In `src/components/AiAssistantDrawer.jsx`, add `else if (resData.type === 'your_intent')` to render the interactive UI card or trigger store updates.
+4. **Never add a regex in the client to bypass Gemini.**
 
 ---
 
@@ -110,15 +114,12 @@ When adding or improving AI behavior:
 ---
 
 ## 12. Full Auto Multimodal OCR & Pure Auto Document Classification
-- **Pure Auto Mode Everywhere**: When any document, photo, or screenshot is shared or attached, the AI drawer defaults to Pure Auto mode.
-- **UI Chip Architecture (`[✨ Auto] [👤 Client] [🛒 Order] [💰 Payment]`):**
-  - The `[✨ Auto]` chip is active by default whenever no specific mode is selected.
-  - Tapping any mode chip provides optional user focus guidance, but never overrides visual reality.
-  - Tapping `[✨ Auto]` instantly resets all modes and returns to pure auto.
-- **Visual Ground Truth Primacy:** Multimodal visual evidence takes precedence over any single selected mode chip. If an attached image is a GPay/UPI payment receipt, the system autonomously classifies it as `receive_payment` with 100% visual fidelity, preventing accidental misclicks on the "Order" or "Client" chip from creating garbage records.
+- **Pure Auto Mode Everywhere (No Mode-Chip Bar):** There is no manual mode-chip bar in the drawer composer. Whenever any document, photo, audio, or screenshot is shared or attached, the AI drawer resets internal mode flags (`isClientMode`, `isSalesMode`, `isPaymentMode`, `isAccountsMode`) and defaults to **Pure Auto** (`apiMode: 'auto'`).
+- **Optional Programmatic `initialMode` Prop:** Callers may still pass `initialMode` (`retail_sales`, `receive_payment`, `create_client`, `accounts_cash`) when launching the drawer from a specific workflow; this hint clears automatically on send or attachment change and never overrides visual reality.
+- **Visual Ground Truth Primacy:** Multimodal visual evidence takes precedence over any `initialMode` hint or text bias. If an attached image is a GPay/UPI payment receipt, the system autonomously classifies it as `receive_payment` with 100% visual fidelity, preventing mode hints from creating garbage records.
 - **On-Demand Compound Actions Only:** Compound multi-entity flows combining client, order, and payment (`compound_action`) trigger **ONLY** if:
   1. The user explicitly requests combination in natural language (*"client + order + payment"*, *"add client and book order with payment"*), or
-  2. The user explicitly selects $\ge 2$ chips simultaneously.
+  2. Multiple programmatic mode hints (`activeModes.length >= 2`) are active simultaneously.
   Standalone payment receipts or single documents never trigger unprompted compound actions or hallucinate orders.
 - **Zero Hardwiring & Candidate Coverage Resolution:**
   - Prohibits static surname databases or artificial typo keyword mappings (`plyus`).

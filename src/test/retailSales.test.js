@@ -657,4 +657,29 @@ Add:- Gangotri Party plot, Sama
     expect(extractDeliveryTimeFromText('20box 200ml\nNow', fixedNow)).toBe('12:49 PM')
     expect(extractDeliveryTimeFromText('Urgent dispatch needed', fixedNow)).toBe('12:49 PM')
   })
+
+  it('preserves amountCollected across consolidateRetailSales for named and retail sales', () => {
+    const enriched = consolidateRetailSales(
+      [
+        {
+          clientName: 'Jay Ambe',
+          date: '2026-12-12',
+          deliveryDate: '2026-12-12',
+          deliveryTime: '11 AM',
+          items: [{ sku: 'Anjani 200ml', qty: 10, rate: 130, isExplicitRate: true }],
+          paymentMode: 'cash',
+          amountCollected: 1000,
+        },
+        {
+          clientName: 'Retail',
+          items: [{ sku: 'Anjani 200ml', qty: 2, rate: 130, isExplicitRate: true }],
+          paymentMode: 'cash',
+          amountCollected: 260,
+        },
+      ],
+      mockClients,
+    )
+    expect(enriched.find((s) => s.clientName === 'Retail')?.amountCollected).toBe(260)
+    expect(enriched.find((s) => s.clientName === 'Jay Ambe Provision')?.amountCollected).toBe(1000)
+  })
 })

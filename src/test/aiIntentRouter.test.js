@@ -22,6 +22,15 @@ describe('aiIntentRouter', () => {
     expect(result.data.clientId).toBe('c1')
     expect(result.data.items[0].qty).toBe(15)
     expect(result.data.items[0].sku).toBe('Anjani 200ml')
+    const currentIstTime = new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
+      .format(new Date())
+      .toUpperCase()
+    expect(result.data.deliveryTime).toBe(currentIstTime)
   })
 
   it('converts piece quantity (nung / bottle) to boxes in order creation intent using 48 pieces = 1 box rule', () => {
@@ -940,7 +949,6 @@ describe('aiIntentRouter', () => {
 
   it('correctly filters today vs tomorrow for open/pending orders queries', () => {
     const now = new Date()
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
     const tm = new Date(now)
     tm.setDate(tm.getDate() + 1)
     const tomorrowStr = `${tm.getFullYear()}-${String(tm.getMonth() + 1).padStart(2, '0')}-${String(tm.getDate()).padStart(2, '0')}`

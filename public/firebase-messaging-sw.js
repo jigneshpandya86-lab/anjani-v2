@@ -12,12 +12,48 @@ firebase.initializeApp({
 
 const messaging = firebase.messaging();
 
+function writeFcmWakeupToIdb(entry) {
+  try {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const req = indexedDB.open('anjani_local_cache_v1', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('kv')) {
+          db.createObjectStore('kv');
+        }
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction('kv', 'readwrite');
+          tx.objectStore('kv').put(entry, 'fcm_wakeup_latest_v1');
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (_e) {
+          resolve(false);
+        }
+      };
+      req.onerror = () => resolve(false);
+    });
+  } catch (_e) {
+    return Promise.resolve(false);
+  }
+}
+
 messaging.onBackgroundMessage((payload) => {
   console.log('[firebase-messaging-sw.js] Received background message ', payload);
   
   const title = payload.notification?.title || payload.data?.title || 'Anjani Water Update';
   const body = payload.notification?.body || payload.data?.body || '';
+  writeFcmWakeupToIdb({
+    title,
+    body,
+    data: payload.data || {},
+    receivedAt: Date.now(),
+  });
   
+  const hasOrder = Boolean(payload.data?.orderId);
   const notificationOptions = {
     body: body,
     icon: '/favicon.svg',
@@ -26,19 +62,38 @@ messaging.onBackgroundMessage((payload) => {
     tag: payload.data?.orderId || payload.data?.tag || 'order-notification',
     renotify: true,
     requireInteraction: true,
-    vibrate: [200, 100, 200]
+    vibrate: [200, 100, 200],
+    actions: hasOrder
+      ? [
+          { action: 'open_order', title: 'Open Order' },
+          { action: 'dismiss', title: 'Dismiss' },
+        ]
+      : [{ action: 'open_app', title: 'Open App' }],
   };
 
-  self.registration.showNotification(title, notificationOptions);
+  return self.registration
+    .showNotification(title, notificationOptions)
+    .catch(() => {
+      const { actions: _dropActions, ...fallbackOptions } = notificationOptions;
+      return self.registration.showNotification(title, fallbackOptions);
+    });
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const clickAction = event.notification.data?.click_action || '/';
+  if (event.action === 'dismiss') return;
+
+  const data = event.notification.data || {};
+  const clickAction = data.click_action || (data.orderId ? '/#orders' : '/');
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
       for (const client of windowClients) {
         if ('focus' in client) {
+          client.postMessage({
+            type: 'ANJANI_NOTIFICATION_ACTION',
+            action: event.action || 'default',
+            data,
+          });
           return client.focus();
         }
       }

@@ -15,6 +15,7 @@ import { MessageSquare, Trash2, Plus, Zap, RefreshCw, Users, ChevronDown, PhoneC
 import toast from 'react-hot-toast'
 import React from 'react'
 import ImportCallLogModal from './ImportCallLogModal'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   DEFAULT_MACRO_URL,
   buildFollowUpSmsMessage,
@@ -193,8 +194,10 @@ export default function LeadsDashboard({
   const updateLead = useClientStore((state) => state.updateLead)
   const addLead = useClientStore((state) => state.addLead)
   const deleteLead = useClientStore((state) => state.deleteLead)
+  const purgeOldLeads = useClientStore((state) => state.purgeOldLeads)
 
   const [loading, setLoading] = useState(true)
+  const [purgingOld, setPurgingOld] = useState(false)
   const [showAddForm, setShowAddForm] = useState(false)
   const [newLeadName, setNewLeadName] = useState('')
   const [newLeadMobile, setNewLeadMobile] = useState('')
@@ -538,6 +541,51 @@ export default function LeadsDashboard({
           <span className="bg-orange-100 text-orange-600 px-2.5 py-1 rounded-lg text-xs font-bold">
             {leads.length}
           </span>
+          {leads.length > 0 && (
+            <button
+              type="button"
+              disabled={purgingOld || leads.length <= 50}
+              onClick={async () => {
+                if (leads.length <= 50) return
+                const purgeCount = leads.length - 50
+                const confirmed = await showConfirmDialog({
+                  title: 'Purge Old Leads?',
+                  message: `Keep the latest 50 leads and purge ${purgeCount} older leads? This cannot be undone.`,
+                  confirmText: 'Purge Leads',
+                  variant: 'danger',
+                })
+                if (!confirmed) {
+                  return
+                }
+                setPurgingOld(true)
+                try {
+                  let deleted = 0
+                  if (typeof purgeOldLeads === 'function') {
+                    deleted = await purgeOldLeads(50)
+                  } else {
+                    const older = leads.slice(50)
+                    await Promise.all(older.map((l) => deleteLead(l.id)))
+                    deleted = older.length
+                  }
+                  toast.success(`Purged ${deleted} older leads (kept latest 50)`)
+                } catch (err) {
+                  toast.error('Failed to purge older leads: ' + err.message)
+                } finally {
+                  setPurgingOld(false)
+                }
+              }}
+              aria-label="Purge older leads and keep latest 50"
+              title={
+                leads.length <= 50
+                  ? 'Keep latest 50 leads (nothing older to purge)'
+                  : `Keep latest 50 leads & purge ${leads.length - 50} older`
+              }
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Trash2 size={11} />
+              <span>{purgingOld ? 'Purging...' : 'Purge'}</span>
+            </button>
+          )}
         </div>
         <button
           type="button"
@@ -710,13 +758,19 @@ export default function LeadsDashboard({
       {/* Add Lead Modal */}
       {showAddForm && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-end md:items-center justify-center p-4"
           onClick={closeAddForm}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') closeAddForm()
+          }}
         >
           <form
+            role="presentation"
             onSubmit={saveManualLead}
             className="bg-white rounded-2xl w-full max-w-lg p-5 shadow-xl space-y-4"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-black uppercase text-gray-800 tracking-wide">Add Lead</h3>

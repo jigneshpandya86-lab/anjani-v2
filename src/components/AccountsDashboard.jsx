@@ -10,6 +10,8 @@ import { db } from '../firebase-config'
 import { useClientStore } from '../store/clientStore'
 import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
 import { formatPaymentNarration } from '../utils/orderUtils'
+import { showConfirmDialog, showPromptDialog } from '../utils/confirmDialog'
+import { usePersistedState } from '../utils/persistedState'
 import CashHandoverModal from './CashHandoverModal'
 import EditAccountEntryModal from './EditAccountEntryModal'
 import toast from 'react-hot-toast'
@@ -39,14 +41,14 @@ export default function AccountsDashboard() {
     staffList,
     fetchStaff,
   } = useClientStore()
-  const [selectedAccountId, setSelectedAccountId] = useState('nilesh')
+  const [selectedAccountId, setSelectedAccountId] = usePersistedState('anjani_accounts_selected_id_v1', 'nilesh', (v) => typeof v === 'string')
   const [entries, setEntries] = useState([])
   const [loadingEntries, setLoadingEntries] = useState(true)
-  const [filterType, setFilterType] = useState('all') // 'all', 'collection', 'expense', 'transfer'
+  const [filterType, setFilterType] = usePersistedState('anjani_accounts_filter_type_v1', 'all', (v) => ['all', 'collection', 'expense', 'transfer'].includes(v)) // 'all', 'collection', 'expense', 'transfer'
   const [handoverModalOpen, setHandoverModalOpen] = useState(false)
   const [handoverSource, setHandoverSource] = useState('nilesh')
   const [editingEntry, setEditingEntry] = useState(null)
-  const [showPassbook, setShowPassbook] = useState(true)
+  const [showPassbook, setShowPassbook] = usePersistedState('anjani_accounts_show_passbook_v1', true, (v) => typeof v === 'boolean')
   const [sendingSmsId, setSendingSmsId] = useState(null)
   const [pdfReportModalOpen, setPdfReportModalOpen] = useState(false)
   const [pdfInitialAccount, setPdfInitialAccount] = useState('all')
@@ -195,16 +197,19 @@ export default function AccountsDashboard() {
     } finally {
       setLoadingEntries(false)
     }
-  }, [selectedAccountId])
+  }, [selectedAccountId, clients])
 
   useEffect(() => {
     fetchLedger()
   }, [fetchLedger])
 
   const handleDeleteEntry = async (item) => {
-    const isOk = window.confirm(
-      `Are you sure you want to delete this ${item.type} of ₹${item.amount.toLocaleString('en-IN')}?\nBalances will be updated automatically.`
-    )
+    const isOk = await showConfirmDialog({
+      title: 'Delete Entry',
+      message: `Are you sure you want to delete this ${item.type} of ₹${item.amount.toLocaleString('en-IN')}?\nBalances will be updated automatically.`,
+      confirmText: 'Delete',
+      variant: 'danger',
+    })
     if (!isOk) return
 
     try {
@@ -262,10 +267,13 @@ export default function AccountsDashboard() {
   }, [entries])
 
   const handlePromptAdjustBalance = async () => {
-    const input = window.prompt(
-      `Set balance for ${selectedMeta.name} (current: ₹${currentBalance}):`,
-      String(currentBalance || 0),
-    )
+    const input = await showPromptDialog({
+      title: `Adjust ${selectedMeta.name}`,
+      message: `Enter new balance (current: ₹${currentBalance}):`,
+      defaultValue: String(currentBalance || 0),
+      inputType: 'number',
+      confirmText: 'Update Balance',
+    })
     if (input === null) return
     const parsed = parseFloat(input)
     if (isNaN(parsed)) {

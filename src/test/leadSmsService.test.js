@@ -4,10 +4,6 @@ import {
   normalizeIndianPhone,
   sendBackgroundSms,
   DEFAULT_MACRO_URL,
-  buildInitialSmsMessage,
-  buildFollowUpSmsMessage,
-  getDueReminderContext,
-  buildInitialSmsUpdate,
   buildLeadWhatsAppMessage,
   sendCashHandoverTransferSms,
 } from '../services/leadSmsService'

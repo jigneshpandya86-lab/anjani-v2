@@ -77,17 +77,19 @@ function formatCompactDirectoryTuple(id, data = {}) {
   const displayName = String(data.displayName || name).trim()
   const contactPerson = String(data.contactPerson || '').trim()
   const mobiles = buildCustomerMobilesArray(data)
+  const primaryMobile = mobiles[0] || ''
+  const anjaniRate = Number(data.skuRates?.['Anjani 200ml'] || data.agreedRate || data.rate || 0)
 
   const baseName = displayName || name
   const extras = []
   if (name && name.toLowerCase() !== baseName.toLowerCase() && !baseName.toLowerCase().includes(name.toLowerCase())) {
     extras.push(name)
   }
-  if (contactPerson && !baseName.toLowerCase().includes(contactPerson.toLowerCase()) && !name.toLowerCase().includes(contactPerson.toLowerCase())) {
-    extras.push(`contact: ${contactPerson}`)
+  if (anjaniRate > 0) {
+    extras.push(`₹${anjaniRate}`)
   }
-  for (const mob of mobiles) {
-    extras.push(mob)
+  if (primaryMobile) {
+    extras.push(primaryMobile)
   }
 
   return {
@@ -96,7 +98,7 @@ function formatCompactDirectoryTuple(id, data = {}) {
     d: displayName,
     c: contactPerson,
     m: mobiles,
-    r: Number(data.rate) || 0,
+    r: anjaniRate,
     o: Number(data.outstanding ?? data.balance ?? 0),
     reg: Boolean(data.isRegular),
     a: data.active !== false,

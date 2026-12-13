@@ -1,10 +1,11 @@
 # Anjani AI — User Requirement Specification (Anjani-AI-URS)
-Last Updated: 2026-12-04
+Last Updated: 2026-12-12
 
 Purpose: Living, module-wise functional specification for Anjani AI (Cloud Functions
-`askAnjaniAi`, `aiRouter.js`, `aiReadTools.js`, `hourlySmsScheduler`, and UI
-`AiAssistantDrawer.jsx`), maintained separately from runtime `SKILL.md` so production
-token usage stays compact (~6.8 KB).
+`askAnjaniAi`, `aiRouter.js`, `aiReadTools.js`, `aiSkillPrompt.js`,
+`aiEvalBenchmark.js`, `hourlySmsScheduler`, and UI `AiAssistantDrawer.jsx`),
+maintained separately from runtime `SKILL.md` so production token usage stays
+compact (~6.8 KB).
 
 Post-Feedback Completion Workflow (Living URS Rule):
 - Whenever pending `ai_feedbacks` entries in Firestore are fixed, verified, deployed,
@@ -35,27 +36,44 @@ Post-Feedback Completion Workflow (Living URS Rule):
 
 1.2 Honest Capability Boundary & Feedback Loop
 - When a user requests an action or capability outside registered AI tools or ERP
-  data, never guess or fabricate random answers.
-- Explicitly respond that the request is beyond current AI capabilities with a short
-  reason and append a clickable `Submit improvement feedback` follow-up prompt.
+  data (`CHAT: []` zero-tool domain), never guess or fabricate random answers.
+- Explicitly respond `"This is beyond my current AI capabilities"` with a 1-line
+  reason and append `---NEXT---` with `- Submit improvement feedback` so the user
+  can trigger feedback in one tap (calling `submit_ai_feedback` when bound for
+  explicit feedback/queue requests).
 - Route all AI bug reports, improvement suggestions, and feedback checks directly to
   `submit_ai_feedback` (`open_form`, `log_feedback`, `check_feedback`) — never to
   customer profile notes.
 - Persist user-taught operational rules dynamically via `manage_ai_memory` (`add`,
   `list`, `delete`) in `ai_memories`.
 
-1.3 Response Clarity, Idempotency & Clickable Follow-Ups
+1.3 Response Clarity, Prompt Caching, Telemetry & Clickable Follow-Ups
 - Keep two-layer UI harmony: never echo card details or action button labels in
   duplicate prose, and suppress redundant chips alongside self-contained cards.
 - Protect every AI confirm/save button against accidental double-taps using
   synchronous `useRef` locks and completion state tracking (`runIdempotentAction`).
+- Post-action and flow-cancellation replies never inject legacy static main-menu chip
+  grids (`MAIN_MENU_CHIPS`); render contextual `followUps` (`What would you like to do
+  next?`) exclusively alongside any imperative card action buttons.
 - Parse and strip trailing follow-up markers (`---NEXT---`, `DEFAULT-NEXT`, `NEXT`,
   `NEXT STEPS`, etc.) from plain-text replies and render them exclusively as
   clickable follow-up pills grounded in the current turn's active entity/date.
+- Keep `SKILL.md` compact (~6.8 KB) and cleanly sliced (`aiSkillPrompt.js`):
+  `getCoreSkillRules()` (`## 1.` only) for zero-tool JSON extractors,
+  `getTextAgentSkillRules()` (`## 1.–3.`) for Stage 2 text turns as a 100% static
+  `staticSystemInstruction` (maximizing Vertex AI prompt cache hits), and
+  `getVisionSkillRules()` (`## 1. + ## 4.`) for Vision OCR; inject dynamic 9-SKU
+  `formatSkuSlangForPrompt()` outside `staticSystemInstruction` and outside
+  `buildBoundedRuntimeContext`'s 4,200-char client/memory budget.
 - Respect the configurable per-chat output token budget (`aiSettings.maxOutputTokens`,
-  default 600 tokens) across Stage 1 classification and Stage 2 tool/ReAct turns.
-- Ensure ReAct read loops (`search_entities`, `query_records`) never leak raw tool
-  names or generic fallback text to the UI; convert tail reads into `records_view`.
+  default 1200 tokens; `2500+` for JSON extraction) across Stage 1 and Stage 2, log
+  prompt/output/`cachedTokens` per model in `meta/aiUsage_{YYYY-MM-DD}` across both
+  text and Vision turns, and verify via `aiEvalBenchmark.js` / `evalAiBenchmark.cjs`.
+- Ensure ReAct read loops (`search_entities`, `query_records` across `orders`,
+  `payments`, `expenses`, `account_transfers`, `stock`, `staff_transactions`,
+  `salary_settlements`, `staff`, `recurringExpenses`, `intelligence_reports`,
+  `sms_schedules`, and `expense_categories`) never leak raw tool names or generic
+  fallback text to the UI; convert tail reads into `records_view`.
 
 ================================================================================
 2. ORDERS & DISPATCH MODULE
@@ -65,23 +83,33 @@ Post-Feedback Completion Workflow (Living URS Rule):
 - Support creating single-SKU and multi-SKU delivery orders (`create_order`) as
   well as atomic new-client + order creation (`create_client_and_order`) without
   bundling payments.
-- Resolve unit rates dynamically (explicit user rate when `isExplicitRate: true` ->
-  client per-SKU `skuRates` -> client default `rate` -> learned memory -> recent
-  order rate -> active catalog default); when no price is written in text or images,
-  emit `rate: 0` with `isExplicitRate: false` so Client Master rates apply first
-  rather than overwriting with catalog defaults. Compute `totalAmount` automatically
-  and convert loose piece counts to boxes using `piecesPerBox` rounding up
-  (`Math.ceil`).
+- Resolve unit rates dynamically across both `retail_sales` and `create_order`
+  (explicit user rate when `isExplicitRate: true` -> client per-SKU `skuRates` ->
+  client default `rate` -> learned memory -> recent order rate -> active catalog
+  default); when no price is written in text or images, emit `rate: 0` with
+  `isExplicitRate: false` so Client Master rates apply first rather than
+  overwriting with catalog defaults. Compute `totalAmount` automatically and convert
+  loose piece counts to boxes using `piecesPerBox` rounding up (`Math.ceil`).
 - Support delivery dates (defaulting undated orders to today IST), times
   (`"Now"` / `"Abhi"` / `"Urgent"` / `"Immediately"` / `"અત્યારે"` -> current IST
-  clock time via `istTimeNow`, Morning 9 AM, Afternoon 1 PM, Evening 4 PM, default
-  11 AM), delivery addresses, Google Maps URLs (`mapLink`), and separate
-  `deliveryContactPerson` (leaving customer billing `contactPerson` untouched).
+  clock time via `istTimeNow`, Morning 9 AM, Afternoon 1 PM, Evening 4 PM, and
+  unspecified -> `"11 AM"` consistently across `create_order`, `textSalesPrompt`, and
+  Vision `retail_sales`), delivery addresses, Google Maps URLs (`mapLink`), and
+  separate `deliveryContactPerson` (leaving customer billing `contactPerson` untouched).
 
 2.2 Order Editing, Draft Mutability & Cancellation
-- Edit unconfirmed order drafts in place (`edit_order` across `qty`, `rate`,
-  `deliveryDate`, `deliveryTime`, `sku`, `location`/`address`, `mapLink`,
-  `deliveryContactPerson`) without confirming prematurely or creating duplicates.
+- Edit any unconfirmed draft card (`retail_sales`, `order_draft`, `create_client`,
+  `receive_payment`, `accounts_cash`, `staff_advance`) in place via `update_draft`
+  (supporting `clientName`, `qty`, `rate`, `sku`, `deliveryDate`, `deliveryTime`,
+  `address`/`location`, `deliveryContactPerson`, `paymentMode`, `staffName`,
+  `payeeName`, `sourceAccountId`, `date`, `utr`, `notes`, `mapLink`) without writing
+  to Firestore; use `edit_order` for saved Firestore orders or when explicitly
+  confirming/cancelling unconfirmed order drafts (`fieldToUpdate: 'confirm'`).
+- Confirming multiple unconfirmed `order_draft` cards (`batch_actions` with separate
+  `edit_order` calls or `edit_order` with `confirmAll: true`) synchronizes placed
+  draft state immediately via `placedOrdersRef` + `runIdempotentAction`, matches
+  optional `targetDate`/qty/location hints, and preserves multi-SKU items so each
+  distinct draft is created exactly once.
 - Edit saved orders directly for rate, time, date, quantity, SKU, address, Google
   Map location (`mapLink`), delivery contact, payment mode, notes, and status.
 - Support both cancelling an order (`status: 'Cancelled'`) and permanent order
@@ -258,8 +286,11 @@ Post-Feedback Completion Workflow (Living URS Rule):
 
 - Process uploaded receipts, purchase bills, handwritten notes, contact cards, and
   chat screenshots automatically without pre-filled manual mode instructions across
-  `receive_payment`, `accounts_cash`, `staff_advance`, `retail_sales`,
-  `create_client`, `compound_action`, and `vendor_bill`.
+  `receive_payment`, `accounts_cash`, `staff_advance` (`sourceAccountId` across
+  `bank`/`counter`/staff custody IDs + `mobile` matching), `retail_sales` (with
+  per-sale `date`, `deliveryDate`, `isExplicitRate`, `amountCollected`, and
+  `piecesPerBox` conversion parity), `create_client`, `compound_action`, and
+  `vendor_bill`.
 - Enforce UPI & Payment Receipt Direction (`From` vs `To`): first extract ordered
   visual fields (`visualActionText`, `fromParty`, `toParty`, `transactionDirection`,
   `suggestedCategory` grounded against `Active Expense Categories` from
@@ -277,3 +308,34 @@ Post-Feedback Completion Workflow (Living URS Rule):
   and re-analyze prior uploads on follow-up instructions (e.g., *"Take from above
   image"*, *"That screenshot is for order, not payment"*) via `inspect_prior_image`
   without confusing generated UI cards/rosters with user-uploaded photos.
+- Route Android Web Share Target Level 2 media shares (GPay image/PDF receipts)
+  reliably into Anjani AI (`#ai`): materialize shared `Blob` bytes in
+  `sw-share-target.js` without cross-window `postMessage` races, peek IndexedDB
+  non-destructively until auth + `userRole` resolve, route to the AI tab with
+  `setAiPrefill` + `clearAiPrefill` before clearing IndexedDB and displaying the
+  confirmation toast, and render a dedicated PDF Receipt preview pill alongside
+  image previews.
+
+================================================================================
+11. PWA UPDATE, REFRESH & DEPLOYMENT CONFIGURATION CONTRACT
+================================================================================
+
+- Keep non-intrusive prompt-based Service Worker lifecycle in `vite.config.js`:
+  `registerType: 'prompt'`, `skipWaiting: false`, `clientsClaim: false`, and
+  `navigateFallback: '/index.html'`, paired with `no-cache, no-store,
+  must-revalidate` for `**` in `firebase.json` so `/sw.js` and `/index.html`
+  always reflect newly deployed builds.
+- `src/main.jsx` initializes `initServiceWorkerUpdateGuard()` (`src/utils/pwaUpdate.js`),
+  which actively invokes `reg.update()` on `sw.ready` and throttled
+  `visibilitychange` (`visible`), `focus`, and `online` events, inspects
+  `reg.waiting`, `reg.installing`, and `updatefound` (including already-`installed`
+  workers), and gates `controllerchange` reloads strictly behind
+  `userRequestedReload` (`applyPendingPwaUpdate()`).
+- `src/App.jsx` subscribes via `subscribePwaUpdate` to display the `"New app update
+  ready"` banner with a 1-tap `"Refresh"` button (`applyPendingPwaUpdate()`), while
+  retaining the manual `"Update / Reload Latest App"` menu action.
+- **Mandatory Configuration & Deploy Regression Gate:** For any configuration or
+  app-shell deployment change (`vite.config.js`, `firebase.json`, service workers,
+  `src/utils/pwaUpdate.js`, `src/main.jsx`, `src/App.jsx`), `src/test/pwaUpdate.test.js`
+  (covering both SW update detection/refresh behavior and config contracts) plus
+  `npm test`, `npm run lint`, and `npm run build` MUST pass before deploying.

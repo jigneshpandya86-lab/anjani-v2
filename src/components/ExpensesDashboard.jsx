@@ -10,6 +10,7 @@ import {
   deleteField,
 } from 'firebase/firestore'
 import { db } from '../firebase-config'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   Tag,
   Plus,
@@ -32,6 +33,7 @@ import {
 import toast from 'react-hot-toast'
 import { useClientStore } from '../store/clientStore'
 import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
+import { usePersistedState } from '../utils/persistedState'
 
 const EMPTY_LIST = []
 
@@ -63,9 +65,9 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
   const [note, setNote] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [showDatePicker, setShowDatePicker] = useState(false)
-  const [accountFilter, setAccountFilter] = useState('all')
+  const [accountFilter, setAccountFilter] = usePersistedState('anjani_expenses_account_filter_v1', 'all', (v) => typeof v === 'string')
 
-  const [subTab, setSubTab] = useState('logs') // 'logs' or 'recurring'
+  const [subTab, setSubTab] = usePersistedState('anjani_expenses_sub_tab_v1', 'logs', (v) => v === 'logs' || v === 'recurring') // 'logs' or 'recurring'
 
   // Modal form additions for recurring/km
   const [editingExpenseId, setEditingExpenseId] = useState(null)
@@ -81,7 +83,7 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
   const [showCatPanel, setShowCatPanel] = useState(false)
 
   // Period filter state: 'this-month', 'last-30', 'this-fy', 'all-time'
-  const [period, setPeriod] = useState('this-month')
+  const [period, setPeriod] = usePersistedState('anjani_expenses_period_v1', 'this-month', (v) => ['this-month', 'last-30', 'this-fy', 'all-time'].includes(v))
 
   // Collapsible P&L Analytics (Default: false / collapsed)
   const [showPnlAnalytics, setShowPnlAnalytics] = useState(() => {
@@ -384,7 +386,13 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
   }
 
   const handleDeleteExpense = async (id, cat, amt) => {
-    if (!window.confirm(`Are you sure you want to delete the expense ₹${amt} (${cat})?`)) return
+    const confirmed = await showConfirmDialog({
+      title: 'Delete Expense?',
+      message: `Are you sure you want to delete the expense ₹${amt} (${cat})?`,
+      confirmText: 'Delete Expense',
+      variant: 'danger',
+    })
+    if (!confirmed) return
     try {
       const expToDelete = expenses.find((e) => e.id === id)
       await deleteDoc(doc(db, 'expenses', id))
@@ -441,7 +449,13 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
       toast.error('At least one category must remain')
       return
     }
-    if (!window.confirm(`Delete category "${catToRemove}"? Expenses already recorded under this will remain unchanged.`)) return
+    const confirmed = await showConfirmDialog({
+      title: 'Delete Category?',
+      message: `Delete category "${catToRemove}"? Expenses already recorded under this will remain unchanged.`,
+      confirmText: 'Delete Category',
+      variant: 'danger',
+    })
+    if (!confirmed) return
 
     const updatedList = categories.filter((c) => c !== catToRemove)
     try {
@@ -843,7 +857,12 @@ export default function ExpensesDashboard({ showAddForm, onOpenAddForm, onCloseA
                         <button
                           type="button"
                           onClick={async () => {
-                            const confirmDelete = window.confirm(`Delete template "${template.note}"?`)
+                            const confirmDelete = await showConfirmDialog({
+                              title: 'Delete Recurring Template?',
+                              message: `Delete template "${template.note}"?`,
+                              confirmText: 'Delete Template',
+                              variant: 'danger',
+                            })
                             if (!confirmDelete) return
                             await deleteDoc(doc(db, 'recurringExpenses', template.id))
                             toast.success('Template deleted')

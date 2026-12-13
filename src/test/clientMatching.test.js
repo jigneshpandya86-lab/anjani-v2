@@ -5,7 +5,6 @@ import {
   findMatchingClients,
   findBestExistingClientMatch,
   similarityRatio,
-  levenshteinDistance,
   extractNameTokens,
   computeCandidateCoverage,
   detectSurnameOnlySubstitution,

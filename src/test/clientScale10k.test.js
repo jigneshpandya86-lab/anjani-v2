@@ -244,5 +244,16 @@ describe('10,000+ Client Architecture (Indexing, Sharding & Instant Search)', ()
 
     const dir = await loadFullCustomerDirectory(db)
     expect(dir).toHaveLength(2)
+
+    const slimTuple = formatCompactDirectoryTuple('c-slim', {
+      name: 'Upendrabhai',
+      displayName: 'Unnati Caterers',
+      contactPerson: 'Sureshbhai',
+      mobile: '9879656042',
+      alternateMobile: '9988776655',
+      skuRates: { 'Anjani 200ml': 125 },
+      active: true,
+    })
+    expect(slimTuple.formatted).toBe('Unnati Caterers [Upendrabhai | ₹125 | 9879656042]')
   })
 })

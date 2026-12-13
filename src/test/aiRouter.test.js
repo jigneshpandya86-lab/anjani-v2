@@ -11,6 +11,14 @@ const {
   mergeUsageStats,
   classifyIntentMicroRouter,
   executeFastReadDomain,
+  normalizeDeliveryTime,
+  normalizeOrderCreateArgs,
+  CLIENT_CONTEXT_DOMAINS,
+  resolveGeminiEndpointLocation,
+  resolveAdaptiveThinkingLevel,
+  normalizeGenerationConfigForModel,
+  capPromptSegment,
+  buildBoundedRuntimeContext,
 } = require('../../functions/aiRouter')
 const { READ_AGENT_TOOL_DECLARATIONS } = require('../../functions/aiReadTools')
 
@@ -51,6 +59,7 @@ describe('functions/aiRouter (Token-Reduction Micro-Router)', () => {
     const chatTools = selectScopedDeclarations(mockAll, 'CHAT')
     expect(chatTools).toEqual([])
     expect(DOMAIN_TOOL_MAP.WRITE_PAYMENT).toContain('receive_payment')
+    expect(DOMAIN_TOOL_MAP.WRITE_TRANSFER).toContain('update_draft')
   })
 
   it('compactToolDeclarations attaches short followUps schema without essay bloat', () => {
@@ -250,5 +259,161 @@ describe('functions/aiRouter (Token-Reduction Micro-Router)', () => {
     expect(DOMAIN_TOOL_MAP.READ_STAFF).toContain('generate_statement')
     expect(DOMAIN_TOOL_MAP.WRITE_STAFF).toContain('edit_staff_advance')
     expect(DOMAIN_TOOL_MAP.WRITE_EXPENSE).toContain('edit_staff_advance')
+
+    const totalSaleRes = await executeFastReadDomain({
+      route: { domain: 'READ_ORDERS', entity: '', directCard: true, readPlan: { intent: 'orders', status: 'all', dateRange: 'today' } },
+      db: makeMockDb(),
+      istToday: '2026-12-05',
+      modelName: 'gemini-3.5-flash-lite',
+    })
+    expect(totalSaleRes.type).toBe('orders_query')
+    expect(totalSaleRes.data.status).toBe('all')
+    expect(totalSaleRes.data.dateFilter).toBe('today')
+  })
+
+  it('instructs micro-router LLM to classify order inquiries into WRITE_ORDER without regex hardwiring', async () => {
+    let capturedPrompt = ''
+    const mockGen = async ({ contents }) => {
+      capturedPrompt = contents?.[0]?.parts?.[0]?.text || ''
+      return {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    domain: 'WRITE_ORDER',
+                    entity: 'AMBE CATERING SERVICE KALOL',
+                    directCard: false,
+                    readPlan: {},
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }
+    }
+
+    const route = await classifyIntentMicroRouter({
+      generateWithGemini: mockGen,
+      modelName: 'gemini-3.5-flash-lite',
+      rawText: `Hi Anjani Water, I would like to submit this request:
+Request: Water Order
+SKU Code: EVT-WED-200
+Quantity: 7000 Pieces
+Required date: 2027-02-22
+Name: AMBE CATERING  SERVICE KALOL
+Phone: 9426534298
+Please confirm price, stock and delivery availability.`,
+      safeHistory: [],
+      istToday: '2026-12-07',
+      parseStructuredJson: JSON.parse,
+    })
+
+    expect(capturedPrompt).toContain('order request or inquiry with customer + qty/date/SKU')
+    expect(route.domain).toBe('WRITE_ORDER')
+    expect(route.directCard).toBe(false)
+  })
+
+  it('normalizeDeliveryTime and normalizeOrderCreateArgs preserve explicit clock times over generic shift defaults', () => {
+    expect(normalizeDeliveryTime('8 PM')).toBe('8 PM')
+    expect(normalizeDeliveryTime('evening 8 PM')).toBe('8 PM')
+    expect(normalizeDeliveryTime('20:00')).toBe('8 PM')
+    expect(normalizeDeliveryTime('16:30')).toBe('4:30 PM')
+    expect(normalizeDeliveryTime('sanje')).toBe('4 PM')
+    expect(normalizeDeliveryTime('')).toBe('11 AM')
+
+    const fromDeliveryTime = normalizeOrderCreateArgs({
+      clientName: 'Upendrabhai - Unnati Caterers',
+      qty: 80,
+      deliveryTime: '8 PM',
+    })
+    expect(fromDeliveryTime.deliveryTime).toBe('8 PM')
+    expect(fromDeliveryTime.time).toBe('8 PM')
+
+    const from24HourTime = normalizeOrderCreateArgs({
+      clientName: 'Upendrabhai - Unnati Caterers',
+      qty: 80,
+      time: '20:00',
+    })
+    expect(from24HourTime.deliveryTime).toBe('8 PM')
+    expect(from24HourTime.time).toBe('8 PM')
+  })
+
+  it('routes gemini-4-hydrogen to global with LOW thinking and strips legacy temperature', () => {
+    expect(resolveGeminiEndpointLocation('gemini-4-hydrogen')).toBe('global')
+    expect(resolveGeminiEndpointLocation('gemini-3.6-flash')).toBe('asia-south1')
+    expect(resolveGeminiEndpointLocation('gemini-3.5-flash-lite')).toBe('asia-south1')
+
+    const hConfig = normalizeGenerationConfigForModel('gemini-4-hydrogen', {
+      maxOutputTokens: 140,
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+    })
+    expect(hConfig.temperature).toBeUndefined()
+    expect(hConfig.thinkingConfig).toEqual({ thinkingLevel: 'LOW' })
+    expect(hConfig.maxOutputTokens).toBe(450)
+    expect(hConfig.responseMimeType).toBe('application/json')
+
+    const g3Config = normalizeGenerationConfigForModel('gemini-3.6-flash', {
+      maxOutputTokens: 600,
+      temperature: 0.15,
+    })
+    expect(g3Config.temperature).toBe(0.15)
+    expect(g3Config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' })
+  })
+
+  it('enforces reasonable input token caps via capPromptSegment, client gating, and buildBoundedRuntimeContext', () => {
+    expect(CLIENT_CONTEXT_DOMAINS.has('WRITE_ORDER')).toBe(true)
+    expect(CLIENT_CONTEXT_DOMAINS.has('WRITE_PAYMENT')).toBe(true)
+    expect(CLIENT_CONTEXT_DOMAINS.has('READ_STOCK')).toBe(false)
+    expect(CLIENT_CONTEXT_DOMAINS.has('WRITE_EXPENSE')).toBe(false)
+
+    const longText = 'word '.repeat(400)
+    const capped = capPromptSegment(longText, 120)
+    expect(capped.length).toBeLessThanOrEqual(120)
+    expect(capped).toContain('[truncated]')
+
+    const bounded = buildBoundedRuntimeContext({
+      baseHeader: '[RUNTIME CONTEXT]\n- Current Date: 2026-12-08',
+      recentImagesBlock: '\n- Images: None',
+      memoriesBlock: '\nRule A\nRule B',
+      clientsBlock: `\n${Array.from({ length: 100 }, (_, i) => `Client ${i} - Very Long Caterer Line`).join('\n')}`,
+      tasksBlock: '\nTasks block',
+      maxChars: 350,
+    })
+    expect(bounded.length).toBeLessThanOrEqual(350)
+    expect(bounded).toContain('Current Date: 2026-12-08')
+    expect(bounded).toContain('Rule A')
+  })
+
+  it('routes multi-domain COMPOUND commands and escalates Hydrogen thinkingLevel selectively', () => {
+    expect(DOMAIN_TOOL_MAP.COMPOUND).toContain('mark_orders_delivered')
+    expect(DOMAIN_TOOL_MAP.COMPOUND).toContain('receive_payment')
+    expect(DOMAIN_TOOL_MAP.COMPOUND).toContain('record_expense')
+    expect(CLIENT_CONTEXT_DOMAINS.has('COMPOUND')).toBe(true)
+
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'WRITE_ORDER', directCard: false, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('LOW')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'COMPOUND', directCard: false, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('MEDIUM')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'READ_ANALYTICS', directCard: false, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('MEDIUM')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'READ_LEDGER', directCard: false, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('MEDIUM')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'WRITE_ORDER', attachmentCount: 2, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('MEDIUM')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'WRITE_ORDER', reactTurnIdx: 1, modelName: 'gemini-4-hydrogen' }),
+    ).toBe('MEDIUM')
+    expect(
+      resolveAdaptiveThinkingLevel({ domain: 'COMPOUND', modelName: 'gemini-3.6-flash' }),
+    ).toBeUndefined()
   })
 })

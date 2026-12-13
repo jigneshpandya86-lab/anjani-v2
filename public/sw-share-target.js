@@ -71,29 +71,32 @@ self.addEventListener('fetch', (event) => {
           const text = formData.get('share_text') || formData.get('text') || ''
           const shareUrl = formData.get('share_url') || formData.get('url') || ''
 
-          // Store in IndexedDB for the app to pick up after redirect
+          // Materialize file bytes into a fresh Blob before storing in IndexedDB
+          // so stream-backed FormData files never become unreadable after redirect.
+          let persistedFile = null
+          if (sharedFile) {
+            if (typeof sharedFile.arrayBuffer === 'function') {
+              const bytes = await sharedFile.arrayBuffer()
+              persistedFile = new Blob([bytes], {
+                type: sharedFile.type || 'image/jpeg',
+              })
+            } else {
+              persistedFile = sharedFile
+            }
+          }
+
+          // Store in IndexedDB for the redirected /?shared=media window to pick up
           await saveSharedRecord({
             timestamp: Date.now(),
-            hasFile: Boolean(sharedFile),
-            file: sharedFile || null,
+            hasFile: Boolean(persistedFile),
+            file: persistedFile,
             fileName: sharedFile?.name || 'gpay_receipt.jpg',
             fileType: sharedFile?.type || 'image/jpeg',
-            fileSize: sharedFile?.size || 0,
+            fileSize: sharedFile?.size || persistedFile?.size || 0,
             title: String(title || ''),
             text: String(text || ''),
             url: String(shareUrl || ''),
           })
-
-          // Notify any active open tabs/windows
-          if (self.clients && self.clients.matchAll) {
-            const clients = await self.clients.matchAll({
-              type: 'window',
-              includeUncontrolled: true,
-            })
-            for (const client of clients) {
-              client.postMessage({ type: 'ANJANI_SHARE_TARGET_RECEIVED' })
-            }
-          }
 
           // HTTP 303: Redirects browser to GET /?shared=media
           return Response.redirect('/?shared=media', 303)

@@ -122,6 +122,7 @@ vi.mock('../services/leadSmsService', async (importOriginal) => {
 })
 
 let mockAiPrefillFile = null
+const mockClearAiPrefill = vi.fn()
 let mockStockEntries = []
 let mockStockSummary = {}
 let mockExtraClients = []
@@ -200,6 +201,7 @@ vi.mock('../store/clientStore', () => ({
       sendStaffJobFollowUp: vi.fn(() => Promise.resolve({ success: true, followUpCount: 1, message: 'Test SMS' })),
       aiSettings: {},
       aiPrefillPrompt: null,
+      clearAiPrefill: mockClearAiPrefill,
       aiMemories: [
         { id: 'm1', rule: 'Royal Hotel rate is 115', category: 'client_rule', active: true }
       ],
@@ -321,8 +323,7 @@ describe('AiAssistantDrawer', () => {
     expect(screen.getByText('Jay Ambe')).toBeInTheDocument()
   })
 
-  it('renders speech language selector defaulting to EN and allows switching to Gujarati and Hindi', () => {
-    localStorage.clear()
+  it('renders WhatsApp-style composer with attachment clip inside pill, no language selector, and dynamic Mic to Send button', () => {
     const { unmount } = render(
       <AiAssistantDrawer
         isOpen={true}
@@ -334,26 +335,25 @@ describe('AiAssistantDrawer', () => {
       />
     )
 
-    // Language toggle button displays EN by default
-    const langBtn = screen.getByRole('button', { name: /switch speech language/i })
-    expect(langBtn).toHaveTextContent('EN')
+    // No language switcher dropdown
+    expect(screen.queryByRole('button', { name: /switch speech language/i })).not.toBeInTheDocument()
 
-    // Open language menu
-    fireEvent.click(langBtn)
-    expect(screen.getByText('Voice Language')).toBeInTheDocument()
-    expect(screen.getByText('ગુજરાતી')).toBeInTheDocument()
-    expect(screen.getByText('हिंदी')).toBeInTheDocument()
+    // Attachment paperclip button inside pill
+    expect(screen.getByRole('button', { name: /attach file/i })).toBeInTheDocument()
 
-    // Select Gujarati
-    fireEvent.click(screen.getByText('ગુજરાતી'))
-    expect(localStorage.getItem('anjani_ai_speech_lang')).toBe('gu-IN')
-    expect(langBtn).toHaveTextContent('GU')
+    // Starts with Mic button when input is empty
+    expect(screen.getByRole('button', { name: /start voice dictation/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /send message/i })).not.toBeInTheDocument()
 
-    // Switch to Hindi
-    fireEvent.click(langBtn)
-    fireEvent.click(screen.getByText('हिंदी'))
-    expect(localStorage.getItem('anjani_ai_speech_lang')).toBe('hi-IN')
-    expect(langBtn).toHaveTextContent('HI')
+    // Entering text dynamically converts Mic into Send button
+    const input = screen.getByPlaceholderText(/Ask bot above, type @client/i)
+    fireEvent.change(input, { target: { value: 'Check stock' } })
+    expect(screen.getByRole('button', { name: /send message/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /start voice dictation/i })).not.toBeInTheDocument()
+
+    // Clearing text converts Send back to Mic button
+    fireEvent.change(input, { target: { value: '' } })
+    expect(screen.getByRole('button', { name: /start voice dictation/i })).toBeInTheDocument()
 
     unmount()
   })
@@ -659,6 +659,36 @@ describe('AiAssistantDrawer', () => {
     // In pure auto mode, no hardwired scan mode chips are displayed
     expect(screen.queryByText('Scan photo as:')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: (content) => content.includes('✨ Auto') })).not.toBeInTheDocument()
+    // Attached receipt preview pill is visible in the input bar and store prefill is cleared once consumed
+    expect(screen.getByText('gpay_receipt.jpg')).toBeInTheDocument()
+    expect(screen.getByAltText('Selected bill')).toBeInTheDocument()
+    expect(mockClearAiPrefill).toHaveBeenCalledTimes(1)
+
+    mockAiPrefillFile = null
+    unmount()
+  })
+
+  it('renders a PDF Receipt preview pill when a shared PDF receipt is prefilled', async () => {
+    mockAiPrefillFile = {
+      dataUrl: 'data:application/pdf;base64,JVBERi0xLjQ=',
+      mimeType: 'application/pdf',
+      fileName: 'gpay_receipt.pdf',
+      sizeKb: 42,
+      isAudio: false,
+    }
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        isPage={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />
+    )
+
+    expect(screen.getByText('gpay_receipt.pdf')).toBeInTheDocument()
+    expect(screen.getByText(/PDF Receipt \(42 KB\)/)).toBeInTheDocument()
+    expect(screen.queryByAltText('Selected bill')).not.toBeInTheDocument()
 
     mockAiPrefillFile = null
     unmount()
@@ -6600,6 +6630,636 @@ describe('AiAssistantDrawer', () => {
     expect(screen.getByText('For Bhaveshbhai')).toBeInTheDocument()
     expect(mockHttpsCallableResponse).not.toHaveBeenCalled()
 
+    unmount()
+  })
+
+  it('handles Fuel Odometer KM follow-up ("km?" / "KM 45210") on accounts_cash Fuel card', async () => {
+    mockHttpsCallableResponse = vi.fn().mockResolvedValueOnce({
+      data: {
+        type: 'accounts_cash',
+        data: {
+          entries: [
+            {
+              type: 'expense',
+              accountId: 'bank',
+              category: 'Fuel / Transport',
+              amount: 1000,
+              date: '2026-12-05',
+              notes: 'Paid to Sanghvi Petroleum',
+            },
+          ],
+        },
+      },
+    })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Scan fuel receipt' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText('Expense Card')).toBeInTheDocument()
+    expect(screen.getByLabelText('Odometer KM')).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: 'km?' } })
+    await fireEvent.submit(input.closest('form'))
+    expect(await screen.findByText(/Enter the.*Start KM/i)).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: 'KM 45210' } })
+    await fireEvent.submit(input.closest('form'))
+    expect(await screen.findByText(/Updated.*45,210/i)).toBeInTheDocument()
+    expect(screen.getByLabelText('Odometer KM')).toHaveValue(45210)
+
+    unmount()
+  })
+
+  it('updates unconfirmed retail_sales draft clientName across rows via update_draft', async () => {
+    mockHttpsCallableResponse
+      .mockResolvedValueOnce({
+        data: {
+          type: 'retail_sales',
+          data: {
+            sales: [
+              {
+                id: 'sale-1',
+                clientName: 'Utsavbahi Patel',
+                mobile: '9825346637',
+                deliveryDate: '2026-12-09',
+                deliveryTime: '4 PM',
+                address: 'Prasang Farm Undera',
+                items: [{ sku: 'Anjani 200ml', qty: 70, rate: 130, unit: 'Box' }],
+                totalQty: 70,
+                totalAmount: 9100,
+              },
+              {
+                id: 'sale-2',
+                clientName: 'Utsavbahi Patel',
+                mobile: '9825346637',
+                deliveryDate: '2026-12-11',
+                deliveryTime: '7 AM',
+                address: 'Satyanarayan Party Plot Gotri',
+                items: [{ sku: 'Anjani 200ml', qty: 130, rate: 130, unit: 'Box' }],
+                totalQty: 130,
+                totalAmount: 16900,
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'update_draft',
+          data: {
+            draftType: 'retail_sales',
+            targetIndex: -1,
+            updates: { clientName: 'Utsavbhai Patel' },
+          },
+        },
+      })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: '09/12 Prasang farm 70 box Utsavbahi Patel' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findAllByText('Utsavbahi Patel')).toHaveLength(2)
+
+    fireEvent.change(input, { target: { value: "I made spell error it's Utsavbhai Patel" } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText(/Draft Updated/i)).toBeInTheDocument()
+    expect(screen.getAllByText('Utsavbhai Patel')).toHaveLength(2)
+
+    unmount()
+  })
+
+  it('shows beyond-capabilities message, copies problem statement, and opens feedback form on unhandled response', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    mockHttpsCallableResponse.mockResolvedValueOnce({
+      data: {
+        type: 'unknown_future_tool',
+        text: '',
+      },
+    })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Export Tally XML automatically every night' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText(/beyond my current capabilities/i)).toBeInTheDocument()
+    expect(writeTextMock).toHaveBeenCalledWith(expect.stringContaining('Export Tally XML automatically every night'))
+    expect(screen.getByPlaceholderText(/Enter your feedback or improvement request/i)).toHaveValue(
+      'User Query: Export Tally XML automatically every night',
+    )
+
+    unmount()
+  })
+
+  it('preserves canonical deliveryTime (e.g. 8 PM) when order_create omits legacy time field', async () => {
+    mockAddOrder.mockClear()
+    mockAddOrder.mockResolvedValueOnce({ id: 'ord-8pm-1' })
+
+    mockHttpsCallableResponse.mockResolvedValueOnce({
+      data: {
+        type: 'order_create',
+        data: {
+          clientName: 'Jay Ambe Provision',
+          qty: 80,
+          sku: 'Anjani 200ml',
+          deliveryDate: '2026-12-08',
+          deliveryTime: '8 PM',
+          location: 'Chhani Leva Patidar Hall',
+        },
+      },
+    })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Jay Ambe 80 Box 8 PM Chhani Leva patidar Hall' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText(/8 PM/)).toBeInTheDocument()
+    const confirmBtn = screen.getByRole('button', { name: 'Confirm Order Now' })
+    fireEvent.click(confirmBtn)
+
+    await waitFor(() => {
+      expect(mockAddOrder).toHaveBeenCalledWith(
+        expect.objectContaining({
+          deliveryTime: '8 PM',
+          time: '20:00',
+          location: 'Chhani Leva Patidar Hall',
+        }),
+      )
+    })
+
+    unmount()
+  })
+
+  it('renders stacked interactive cards when backend returns multi-domain batch_actions', async () => {
+    mockAddOrder.mockClear()
+    mockAddExpense.mockClear()
+    mockAddExpense.mockResolvedValueOnce({ id: 'exp-batch-1' })
+    mockHttpsCallableResponse.mockReset()
+    mockHttpsCallableResponse.mockResolvedValueOnce({
+      data: {
+        type: 'batch_actions',
+        modelUsed: 'gemini-4-hydrogen',
+        data: {
+          actions: [
+            {
+              type: 'order_create',
+              modelUsed: 'gemini-4-hydrogen',
+              data: {
+                clientName: 'Jay Ambe Provision',
+                qty: 20,
+                sku: 'Anjani 200ml',
+                rate: 130,
+                deliveryDate: '2026-12-09',
+                deliveryTime: '11 AM',
+              },
+            },
+            {
+              type: 'record_expense',
+              modelUsed: 'gemini-4-hydrogen',
+              data: {
+                category: 'Fuel / Transport',
+                amount: 350,
+                accountId: 'counter',
+                note: 'Van Petrol',
+                date: '2026-12-09',
+              },
+            },
+          ],
+        },
+        followUps: ['View today orders'],
+      },
+    })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Jay Ambe 20 box order and 350 petrol expense' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText('For Jay Ambe')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(mockAddExpense).toHaveBeenCalledWith(
+        expect.objectContaining({
+          amount: 350,
+          category: 'Fuel / Transport',
+          note: 'Van Petrol',
+        }),
+      )
+    })
+    expect(screen.getByRole('button', { name: 'Confirm Order Now' })).toBeInTheDocument()
+
+    unmount()
+  })
+
+  it('confirms an edited unconfirmed retail_sales draft when user asks to confirm order now via edit_order', async () => {
+    mockCreateBatchSales.mockClear()
+    mockHttpsCallableResponse
+      .mockResolvedValueOnce({
+        data: {
+          type: 'retail_sales',
+          data: {
+            sales: [
+              {
+                id: 'sale-madanbhai-1',
+                clientName: 'Madanbhai Purohit Caterers',
+                mobile: '9825012345',
+                deliveryDate: '2026-12-11',
+                deliveryTime: '11 AM',
+                address: 'Gotri Vadodara',
+                items: [{ sku: 'Anjani 200ml', qty: 30, rate: 130, unit: 'Box' }],
+                totalQty: 30,
+                totalAmount: 3900,
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'update_draft',
+          data: {
+            draftType: 'retail_sales',
+            targetIndex: 0,
+            updates: { qty: 40 },
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'edit_order',
+          data: {
+            clientName: 'MadanbhaiPurohitCaterers',
+            changes: 'Confirm order now',
+            updates: { status: 'Confirmed' },
+          },
+        },
+      })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Book 30 box for Madanbhai Purohit Caterers today 11 AM' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText('Madanbhai Purohit Caterers')).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: 'make it 40 box' } })
+    await fireEvent.submit(input.closest('form'))
+
+    expect(await screen.findByText(/Draft Updated/i)).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: 'Confirm order now' } })
+    await fireEvent.submit(input.closest('form'))
+
+    await waitFor(() => expect(mockCreateBatchSales).toHaveBeenCalledTimes(1))
+    expect(mockCreateBatchSales.mock.calls[0][0][0]).toEqual(
+      expect.objectContaining({
+        clientName: 'Madanbhai Purohit Caterers',
+        totalQty: 40,
+      }),
+    )
+    expect(await screen.findByText(/Order Confirmed for Madanbhai Purohit Caterers/i)).toBeInTheDocument()
+    expect(screen.queryByText(/No open active order found/i)).not.toBeInTheDocument()
+
+    unmount()
+  })
+
+  it('confirms both distinct order_draft cards once each on "Confirm both" without duplicating the same order or rendering old main menu chips', async () => {
+    mockAddOrder.mockClear()
+    mockHttpsCallableResponse
+      .mockResolvedValueOnce({
+        data: {
+          type: 'batch_actions',
+          data: {
+            actions: [
+              {
+                type: 'order_draft',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  qty: 50,
+                  deliveryDate: '2026-12-30',
+                  deliveryTime: '9 AM',
+                  location: 'દર્શનમ પાર્ટી પ્લોટ',
+                  items: [{ sku: 'Anjani 200ml', qty: 50, rate: 135, unit: 'Box' }],
+                },
+              },
+              {
+                type: 'order_draft',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  qty: 100,
+                  deliveryDate: '2026-12-31',
+                  deliveryTime: '9 AM',
+                  location: 'બીસ પાર્ટી પ્લોટ, તરસાલી',
+                  items: [{ sku: 'Anjani 200ml', qty: 100, rate: 135, unit: 'Box' }],
+                },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'batch_actions',
+          followUps: ['Send roster to Nilesh', 'View VijaybhaiPurohit orders'],
+          data: {
+            actions: [
+              {
+                type: 'edit_order',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  fieldToUpdate: 'confirm',
+                  newValue: 'Confirmed',
+                },
+              },
+              {
+                type: 'edit_order',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  fieldToUpdate: 'confirm',
+                  newValue: 'Confirmed',
+                },
+              },
+            ],
+          },
+        },
+      })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'VijaybhaiPurohit 30th 50 box and 31st 100 box' } })
+    await fireEvent.submit(input.closest('form'))
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Confirm Order Now/i })).toHaveLength(2)
+    })
+
+    fireEvent.change(input, { target: { value: 'Confirm both' } })
+    await fireEvent.submit(input.closest('form'))
+
+    await waitFor(() => expect(mockAddOrder).toHaveBeenCalledTimes(2))
+
+    const savedDates = mockAddOrder.mock.calls.map((c) => c[0].deliveryDate).sort()
+    const savedQtys = mockAddOrder.mock.calls.map((c) => c[0].totalQty).sort((a, b) => a - b)
+    expect(savedDates).toEqual(['2026-12-30', '2026-12-31'])
+    expect(savedQtys).toEqual([50, 100])
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Order Placed/i })).toHaveLength(2)
+    })
+
+    // Contextual follow-ups shown; legacy static main menu chips must NOT appear
+    expect(await screen.findByText(/What would you like to do next\?/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Send roster to Nilesh/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /📦 Book Order/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /💸 Record Expense/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /🤝 Cash Handover/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /🚚 Staff Advance/i })).not.toBeInTheDocument()
+
+    unmount()
+  })
+
+  it('confirms all unplaced order_draft cards once each when edit_order returns confirmAll: true', async () => {
+    mockAddOrder.mockClear()
+    mockHttpsCallableResponse
+      .mockResolvedValueOnce({
+        data: {
+          type: 'batch_actions',
+          data: {
+            actions: [
+              {
+                type: 'order_draft',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  qty: 40,
+                  deliveryDate: '2026-12-28',
+                  deliveryTime: '9 AM',
+                  location: 'Plot A',
+                  items: [{ sku: 'Anjani 200ml', qty: 40, rate: 135, unit: 'Box' }],
+                },
+              },
+              {
+                type: 'order_draft',
+                data: {
+                  clientName: 'VijaybhaiPurohit',
+                  qty: 80,
+                  deliveryDate: '2026-12-29',
+                  deliveryTime: '4 PM',
+                  location: 'Plot B',
+                  items: [{ sku: 'Anjani 200ml', qty: 80, rate: 135, unit: 'Box' }],
+                },
+              },
+            ],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'edit_order',
+          followUps: ['View VijaybhaiPurohit orders'],
+          data: {
+            clientName: 'VijaybhaiPurohit',
+            fieldToUpdate: 'confirm',
+            newValue: 'Confirmed',
+            confirmAll: true,
+          },
+        },
+      })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Draft 2 orders for VijaybhaiPurohit' } })
+    await fireEvent.submit(input.closest('form'))
+
+    await waitFor(
+      () => {
+        expect(screen.getAllByRole('button', { name: /Confirm Order Now/i })).toHaveLength(2)
+      },
+      { timeout: 3000 },
+    )
+
+    fireEvent.change(input, { target: { value: 'Confirm all drafts' } })
+    await fireEvent.submit(input.closest('form'))
+
+    await waitFor(() => expect(mockAddOrder).toHaveBeenCalledTimes(2), { timeout: 3000 })
+
+    const savedDates = mockAddOrder.mock.calls.map((c) => c[0].deliveryDate).sort()
+    const savedQtys = mockAddOrder.mock.calls.map((c) => c[0].totalQty).sort((a, b) => a - b)
+    expect(savedDates).toEqual(['2026-12-28', '2026-12-29'])
+    expect(savedQtys).toEqual([40, 80])
+    expect(await screen.findByRole('button', { name: /View VijaybhaiPurohit orders/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /📦 Book Order/i })).not.toBeInTheDocument()
+
+    unmount()
+  })
+
+  it('applies Client Master rate on order_create when isExplicitRate is false and updates order_draft + staff_advance via update_draft', async () => {
+    mockExtraClients = [
+      { id: 'c-master', name: 'Master Rate Client', rate: 118, skuRates: { 'Bailey 500ml': 95 } },
+    ]
+    mockAddOrder.mockClear()
+    mockAddOrder.mockResolvedValueOnce({ id: 'ord-master-1' })
+
+    mockHttpsCallableResponse
+      .mockResolvedValueOnce({
+        data: {
+          type: 'order_create',
+          data: {
+            clientName: 'Master Rate Client',
+            qty: 10,
+            deliveryDate: '2026-12-12',
+            deliveryTime: '11 AM',
+            items: [{ sku: 'Bailey 500ml', qty: 10, rate: 130, isExplicitRate: false }],
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'update_draft',
+          data: {
+            draftType: 'order_draft',
+            updates: {
+              qty: 15,
+              deliveryTime: 'evening',
+              location: 'Akota Garden',
+              deliveryContactPerson: 'Ramesh',
+            },
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'staff_advance',
+          data: {
+            staffName: '',
+            payeeName: 'Unknown Payee',
+            mobile: '7990943652',
+            amount: 2500,
+            sourceAccountId: 'bank',
+            date: '2026-12-12',
+            notes: 'Salary advance',
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          type: 'update_draft',
+          data: {
+            draftType: 'staff_advance',
+            updates: { sourceAccountId: 'counter', notes: 'Cash advance given' },
+          },
+        },
+      })
+
+    const { unmount } = render(
+      <AiAssistantDrawer
+        isOpen={true}
+        onClose={() => {}}
+        onNavigateTab={() => {}}
+      />,
+    )
+
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'Master Rate Client 10 Bailey 500ml' } })
+    await fireEvent.submit(input.closest('form'))
+
+    // Client Master skuRate (₹95 -> ₹950 item + total) applies instead of non-explicit 130
+    expect(await screen.findAllByText(/₹950/)).toHaveLength(2)
+
+    // update_draft modifies order_draft qty/deliveryTime/location/deliveryContactPerson in place
+    fireEvent.change(input, { target: { value: 'make it 15 box evening at Akota Garden contact Ramesh' } })
+    await fireEvent.submit(input.closest('form'))
+    expect(await screen.findByText(/Draft Updated/i)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Order Now' }))
+    await waitFor(() => expect(mockAddOrder).toHaveBeenCalledTimes(1))
+    expect(mockAddOrder.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        totalQty: 15,
+        deliveryTime: '4 PM',
+        location: 'Akota Garden',
+        deliveryContactPerson: 'Ramesh',
+      }),
+    )
+
+    // staff_advance matches Nilesh via mobile when staffName omitted, and update_draft patches sourceAccountId/note
+    fireEvent.change(input, { target: { value: 'advance screenshot' } })
+    await fireEvent.submit(input.closest('form'))
+    expect(await screen.findByText(/Salary Advance Detected/i)).toBeInTheDocument()
+    expect(screen.getByLabelText('Employee')).toHaveValue('nilesh')
+
+    fireEvent.change(input, { target: { value: 'paid from counter' } })
+    await fireEvent.submit(input.closest('form'))
+    await waitFor(() => {
+      expect(screen.getByLabelText('Paid From Account')).toHaveValue('counter')
+      expect(screen.getByLabelText('Advance Note')).toHaveValue('Cash advance given')
+    })
+
+    mockExtraClients = []
     unmount()
   })
 })

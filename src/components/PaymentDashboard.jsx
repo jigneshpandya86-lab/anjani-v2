@@ -5,7 +5,9 @@ import { useClientStore } from '../store/clientStore'
 import { useAnalyticsStore } from '../store/analyticsStore'
 import { fetchPaginatedDocs, getTxDate, resolveLedgerDateRange } from '../utils/ledgerData'
 import { filterClientsBySearchQuery } from '../utils/clientIndexUtils'
+import { usePersistedState } from '../utils/persistedState'
 import toast from 'react-hot-toast'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   IndianRupee,
   Calendar,
@@ -39,7 +41,7 @@ function PaymentDashboard({ onNavigateAccounts }) {
   const deletePayment = useClientStore((state) => state.deletePayment)
   const clientsRef = useRef(clients)
   clientsRef.current = clients
-  const [showLedgerDetails, setShowLedgerDetails] = useState(false)
+  const [showLedgerDetails, setShowLedgerDetails] = usePersistedState('anjani_payments_show_details_v1', false, (v) => typeof v === 'boolean')
 
   const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), [])
   const firstOfMonthStr = useMemo(() => {
@@ -47,11 +49,11 @@ function PaymentDashboard({ onNavigateAccounts }) {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`
   }, [])
 
-  const [customerSearch, setCustomerSearch] = useState('')
-  const [selectedClientId, setSelectedClientId] = useState('')
-  const [datePreset, setDatePreset] = useState('recent')
-  const [customStartDate, setCustomStartDate] = useState(firstOfMonthStr)
-  const [customEndDate, setCustomEndDate] = useState(todayStr)
+  const [customerSearch, setCustomerSearch] = usePersistedState('anjani_payments_search_v1', '', (v) => typeof v === 'string')
+  const [selectedClientId, setSelectedClientId] = usePersistedState('anjani_payments_client_id_v1', '', (v) => typeof v === 'string')
+  const [datePreset, setDatePreset] = usePersistedState('anjani_payments_date_preset_v1', 'recent', (v) => DATE_PRESETS.some((p) => p.id === v))
+  const [customStartDate, setCustomStartDate] = usePersistedState('anjani_payments_start_date_v1', firstOfMonthStr, (v) => typeof v === 'string')
+  const [customEndDate, setCustomEndDate] = usePersistedState('anjani_payments_end_date_v1', todayStr, (v) => typeof v === 'string')
   const [filteredDocs, setFilteredDocs] = useState([])
   const [filterLoading, setFilterLoading] = useState(false)
   const [refreshTick, setRefreshTick] = useState(0)
@@ -178,14 +180,20 @@ function PaymentDashboard({ onNavigateAccounts }) {
 
   const handleDeletePayment = async (tx) => {
     const transactionRef = tx.orderId || tx.id
-    const firstConfirm = window.confirm(
-      `Delete transaction ${transactionRef}? This will update the client balance.`,
-    )
+    const firstConfirm = await showConfirmDialog({
+      title: 'Delete Transaction',
+      message: `Delete transaction ${transactionRef}? This will update the client balance.`,
+      confirmText: 'Continue',
+      variant: 'danger',
+    })
     if (!firstConfirm) return
 
-    const secondConfirm = window.confirm(
-      `Final confirmation: permanently delete ${transactionRef}?`,
-    )
+    const secondConfirm = await showConfirmDialog({
+      title: 'Final Confirmation',
+      message: `Permanently delete ${transactionRef}? This action cannot be undone.`,
+      confirmText: 'Delete',
+      variant: 'danger',
+    })
     if (!secondConfirm) return
 
     try {
@@ -226,9 +234,10 @@ function PaymentDashboard({ onNavigateAccounts }) {
     <div className="space-y-1.5 pb-20">
       {/* Compact Collapsible Ledger Summary */}
       <div className="bg-[#131921] border border-gray-800 rounded-2xl p-2.5 shadow-sm text-white transition-all">
-        <div
+        <button
+          type="button"
           onClick={() => setShowLedgerDetails(!showLedgerDetails)}
-          className="flex items-center justify-between cursor-pointer select-none"
+          className="w-full text-left flex items-center justify-between cursor-pointer select-none"
         >
           <div className="flex items-center gap-2">
             <div className="p-1.5 rounded-lg bg-[#ff9900]/20 text-[#ff9900]">
@@ -258,7 +267,7 @@ function PaymentDashboard({ onNavigateAccounts }) {
               className={`text-gray-400 transition-transform duration-200 ${showLedgerDetails ? 'rotate-180' : ''}`}
             />
           </div>
-        </div>
+        </button>
 
         {/* Expandable full ledger card */}
         {showLedgerDetails && (

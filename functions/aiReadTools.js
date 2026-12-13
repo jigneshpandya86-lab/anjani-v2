@@ -37,14 +37,14 @@ const READ_AGENT_TOOL_DECLARATIONS = [
   {
     name: 'query_records',
     description:
-      'Reads, filters, sorts, and aggregates live Firestore business records (`orders`, `payments`, `expenses`, `account_transfers`, `stock`, `staff_transactions`, `salary_settlements`, `staff`, `recurringExpenses`). Use this for ANY ad-hoc analytical, historical, multi-criteria, or comparison question across dates, customers, staff, SKUs, or categories. Prefer calling `search_entities` first if you need a customer/staff ID.',
+      'Reads, filters, sorts, and aggregates live Firestore business records (`orders`, `payments`, `expenses`, `account_transfers`, `stock`, `staff_transactions`, `salary_settlements`, `staff`, `recurringExpenses`, `intelligence_reports`, `sms_schedules`, `expense_categories`). Use this for ANY ad-hoc analytical, historical, multi-criteria, or comparison question across dates, customers, staff, SKUs, categories, SMS schedules, or expense categories. Prefer calling `search_entities` first if you need a customer/staff ID.',
     parameters: {
       type: 'OBJECT',
       properties: {
         collection: {
           type: 'STRING',
-          enum: ['orders', 'payments', 'expenses', 'account_transfers', 'stock', 'staff_transactions', 'salary_settlements', 'staff', 'recurringExpenses'],
-          description: 'Firestore collection to query',
+          enum: ['orders', 'payments', 'expenses', 'account_transfers', 'stock', 'staff_transactions', 'salary_settlements', 'staff', 'recurringExpenses', 'intelligence_reports', 'sms_schedules', 'expense_categories'],
+          description: 'Firestore collection or config report to query',
         },
         clientId: { type: 'STRING', description: 'Exact customer document ID from search_entities' },
         clientName: { type: 'STRING', description: 'Fallback customer name filter if clientId unknown' },
@@ -154,6 +154,9 @@ function getRecordYmd(col, doc) {
   }
   if (col === 'salary_settlements') {
     return toIstYmd(doc.payoutDate || doc.settledAt || doc.date || doc.createdAt)
+  }
+  if (col === 'intelligence_reports') {
+    return toIstYmd(doc.date || doc.timestamp || doc.createdAt)
   }
   return toIstYmd(doc.date || doc.paymentDate || doc.deliveryDate || doc.createdAt)
 }
@@ -386,9 +389,25 @@ async function executeQueryRecords({ db, args = {} }) {
   const colName = rawCol === 'transfers'
     ? 'account_transfers'
     : (rawCol === 'recurring_expenses' ? 'recurringExpenses' : rawCol)
-  const allowedCols = new Set(['orders', 'payments', 'expenses', 'account_transfers', 'stock', 'staff_transactions', 'salary_settlements', 'staff', 'recurringExpenses'])
+  const allowedCols = new Set(['orders', 'payments', 'expenses', 'account_transfers', 'stock', 'staff_transactions', 'salary_settlements', 'staff', 'recurringExpenses', 'intelligence_reports', 'sms_schedules', 'expense_categories'])
   if (!allowedCols.has(colName)) {
     return { error: `Unsupported collection: ${rawCol}`, records: [], summary: { count: 0 } }
+  }
+
+  if (colName === 'sms_schedules' || colName === 'expense_categories') {
+    const report = await executeBusinessReport({ db, reportType: colName })
+    const rows = Array.isArray(report.rows) ? report.rows : []
+    return {
+      collection: colName,
+      title: report.title,
+      subtitle: report.subtitle,
+      summary: {
+        count: rows.length,
+        metrics: Array.isArray(report.metrics) ? report.metrics : [],
+      },
+      returnedCount: rows.length,
+      records: rows,
+    }
   }
 
   const clientId = String(args.clientId || '').trim()
@@ -498,8 +517,8 @@ async function executeQueryRecords({ db, args = {} }) {
     if (da !== dbDate) {
       return sortOrder === 'asc' ? da.localeCompare(dbDate) : dbDate.localeCompare(da)
     }
-    const ta = a.createdAt?._seconds || a.createdAt?.seconds || 0
-    const tb = b.createdAt?._seconds || b.createdAt?.seconds || 0
+    const ta = a.createdAt?._seconds || a.createdAt?.seconds || a.timestamp?._seconds || a.timestamp?.seconds || 0
+    const tb = b.createdAt?._seconds || b.createdAt?.seconds || b.timestamp?._seconds || b.timestamp?.seconds || 0
     return sortOrder === 'asc' ? ta - tb : tb - ta
   })
 
@@ -582,6 +601,22 @@ async function executeQueryRecords({ db, args = {} }) {
         accountId: r.accountId || '',
         orderId: r.orderId || '',
         narration: r.narration || r.note || '',
+      }
+    }
+    if (colName === 'intelligence_reports') {
+      const segs = Array.isArray(r.customerSegments) ? r.customerSegments : []
+      return {
+        id: r.id,
+        date: ymd,
+        sales: r.sales || {},
+        topSkus: Array.isArray(r.topSkus) ? r.topSkus.slice(0, 6) : [],
+        customerSegments: segs.slice(0, 15).map((c) => ({
+          name: c.name || c.clientName || '',
+          segment: c.segment || '',
+          frequency: c.frequency || 0,
+          recencyDays: c.recency ?? null,
+          monetary: Number(c.monetary || 0),
+        })),
       }
     }
     if (colName === 'account_transfers') {
@@ -679,10 +714,15 @@ async function executeBusinessReport({ db, reportType = 'pnl', dateFrom = '', da
     const topClients = [...segs]
       .sort((a, b) => Number(b.monetary || 0) - Number(a.monetary || 0))
       .slice(0, 8)
+    const todaySales = latest.sales?.today || {}
+    const weekSales = latest.sales?.week || {}
     const monthSales = latest.sales?.month || {}
+    const topSkusText = Array.isArray(latest.topSkus) && latest.topSkus.length > 0
+      ? latest.topSkus.slice(0, 3).map((s) => `${s.sku || s.name}: ${s.qty || s.boxes || 0}`).join(', ')
+      : ''
     return {
       title: reportType === 'segments' ? 'Customer Segments (Intelligence Hub)' : 'Intelligence Hub Summary',
-      subtitle: 'Live Python Intelligence Report',
+      subtitle: topSkusText ? `Week: ₹${Number(weekSales.revenue || 0).toLocaleString('en-IN')} • Top SKUs: ${topSkusText}` : `Today: ₹${Number(todaySales.revenue || 0).toLocaleString('en-IN')} • Week: ₹${Number(weekSales.revenue || 0).toLocaleString('en-IN')}`,
       metrics: [
         { label: 'Month Revenue', value: `₹${Number(monthSales.revenue || 0).toLocaleString('en-IN')}`, tone: 'positive' },
         { label: 'Month Orders', value: String(monthSales.count || 0), tone: 'info' },
@@ -708,6 +748,7 @@ async function executeBusinessReport({ db, reportType = 'pnl', dateFrom = '', da
       { id: 'greetingsConfig', label: 'Birthday & Anniversary Greetings' },
       { id: 'staffTasksFollowUp', label: 'Staff Tasks Daytime Follow-Up' },
       { id: 'leadDiscoveryConfig', label: 'Lead Radar Discovery' },
+      { id: 'feedbackSchedulerConfig', label: 'AI Feedback Auto-Check Scheduler' },
     ]
     const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
     const colRef = db.collection('config')

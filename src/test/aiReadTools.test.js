@@ -183,5 +183,61 @@ describe('functions/aiReadTools (Composable ReAct Read Engine)', () => {
     const catRep = await executeBusinessReport({ db: cfgDb, reportType: 'expense_categories' })
     expect(catRep.title).toBe('Expense Categories')
     expect(catRep.rows.map((r) => r.title)).toEqual(['Salary', 'Fuel / Transport', 'Maintenance'])
+
+    const intelDb = makeMockDb({
+      intelligence_reports: [
+        {
+          id: 'rep-1',
+          timestamp: { seconds: 1700000000 },
+          sales: { today: { revenue: 4500, count: 3 }, week: { revenue: 32000, count: 18 }, month: { revenue: 140000, count: 95 } },
+          topSkus: [{ sku: 'Anjani 200ml', qty: 600 }],
+          customerSegments: [
+            { name: 'Jay Ambe', segment: 'Champion', frequency: 12, recency: 2, monetary: 54000 },
+            { name: 'Royal Palace', segment: 'At Risk', frequency: 4, recency: 35, monetary: 22000 },
+          ],
+        },
+      ],
+    })
+    const intelRecs = await executeQueryRecords({ db: intelDb, args: { collection: 'intelligence_reports' } })
+    expect(intelRecs.records[0].topSkus[0].sku).toBe('Anjani 200ml')
+    expect(intelRecs.records[0].customerSegments).toHaveLength(2)
+
+    const intelRep = await executeBusinessReport({ db: intelDb, reportType: 'intelligence' })
+    expect(intelRep.subtitle).toContain('Anjani 200ml: 600')
+    expect(intelRep.metrics.find((m) => m.label === 'Champions')?.value).toBe('1')
+    expect(intelRep.metrics.find((m) => m.label === 'At Risk')?.value).toBe('1')
+  })
+
+  it('supports sms_schedules and expense_categories directly via Stage 2 query_records', async () => {
+    const cfgDb = makeMockDb({
+      config: [
+        { id: 'defaulterReminder', enabled: true, hour: 16, minute: 0, days: [5], lastRunDate: '2026-12-11', lastRunStatus: 'sent', lastRunSentCount: 2 },
+        { id: 'expenseCategories', categories: ['Salary', 'Fuel / Transport', 'Maintenance'] },
+      ],
+    })
+
+    const schedRes = await executeServerReadTool('query_records', { collection: 'sms_schedules' }, { db: cfgDb })
+    expect(schedRes.error).toBeUndefined()
+    expect(schedRes.collection).toBe('sms_schedules')
+    expect(schedRes.records.some((r) => r.title.includes('Defaulter Payment') && r.badge === 'Active')).toBe(true)
+
+    const catRes = await executeServerReadTool('query_records', { collection: 'expense_categories' }, { db: cfgDb })
+    expect(catRes.error).toBeUndefined()
+    expect(catRes.collection).toBe('expense_categories')
+    expect(catRes.records.map((r) => r.title)).toEqual(['Salary', 'Fuel / Transport', 'Maintenance'])
+
+    const intelDb = makeMockDb({
+      intelligence_reports: [
+        { id: 'rep-old', timestamp: { _seconds: 1700000000 }, sales: { month: { revenue: 50000 } } },
+        { id: 'rep-new', timestamp: { _seconds: 1797070000 }, sales: { month: { revenue: 120000 } } },
+      ],
+    })
+    const intelFiltered = await executeServerReadTool(
+      'query_records',
+      { collection: 'intelligence_reports', dateFrom: '2026-01-01', dateTo: '2027-01-01' },
+      { db: intelDb },
+    )
+    expect(intelFiltered.records).toHaveLength(1)
+    expect(intelFiltered.records[0].id).toBe('rep-new')
   })
 })

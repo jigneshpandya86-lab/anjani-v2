@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { doc, getDoc, setDoc } from 'firebase/firestore'
 import { getFunctions, httpsCallable } from 'firebase/functions'
 import { app, db } from '../firebase-config'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   Calendar,
   Clock,
@@ -33,9 +34,10 @@ import {
 import toast from 'react-hot-toast'
 import { useClientStore } from '../store/clientStore'
 import { processUploadedQrFile, DEFAULT_UPI_ID, DEFAULT_PAYEE_NAME } from '../utils/qrHelper'
+import { usePersistedState } from '../utils/persistedState'
 import StaffSettingsSection from './StaffSettingsSection'
 
-const ALL_BAILEY_CORRIDORS = [
+const DEFAULT_LEAD_CORRIDORS = [
   'Ajwa Road',
   'Waghodia Road',
   'Kapurai',
@@ -47,13 +49,40 @@ const ALL_BAILEY_CORRIDORS = [
   'Sama & Karelibaug',
 ]
 
-const ALL_BAILEY_CATEGORIES = [
+const DEFAULT_LEAD_CATEGORIES = [
   'Caterers & Wedding Event Planners',
   'Banquet Halls & Party Plots',
   'Restaurants & Dining',
   'Snacks & Farsan Outlets',
   'Cafes & Fast Food',
   'Dhabas & Food Points',
+]
+
+const AI_MODEL_PRESETS = [
+  {
+    id: 'gemini-4-hydrogen',
+    badge: 'Quality First • Global',
+    badgeClass: 'bg-emerald-100 text-emerald-800',
+    icon: Sparkles,
+    iconClass: 'text-[#ff9900]',
+    desc: 'Gemini 4 generation via Vertex global endpoint with LOW thinking enabled for maximum Gujlish, OCR, and tool-calling accuracy.',
+  },
+  {
+    id: 'gemini-3.6-flash',
+    badge: 'Mumbai Balanced',
+    badgeClass: 'bg-blue-100 text-blue-800',
+    icon: Bot,
+    iconClass: 'text-blue-600',
+    desc: 'Runs natively in Mumbai (asia-south1) with strong multi-step tool calling, OCR accuracy, and regional fallback reliability.',
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    badge: 'Lowest Cost • Lite',
+    badgeClass: 'bg-gray-100 text-gray-700',
+    icon: Cpu,
+    iconClass: 'text-gray-600',
+    desc: 'Ultra-low-latency Mumbai (asia-south1) lite tier optimized for lowest per-token budget.',
+  },
 ]
 
 const DAYS_OF_WEEK = [
@@ -88,18 +117,26 @@ function SchedulerCard({
     selectedDays.length === 7
       ? 'Daily'
       : selectedDays.length === 0
-      ? 'No days'
-      : selectedDays
-          .map((d) => DAYS_OF_WEEK.find((w) => w.value === d)?.label)
-          .filter(Boolean)
-          .join(', ')
+        ? 'No days'
+        : selectedDays
+            .map((d) => DAYS_OF_WEEK.find((w) => w.value === d)?.label)
+            .filter(Boolean)
+            .join(', ')
 
   const timeSummary = `${String(hour % 12 || 12).padStart(2, '0')}:00 ${hour >= 12 ? 'PM' : 'AM'}`
 
   return (
     <section className="rounded-xl border border-gray-200 bg-white overflow-hidden shadow-xs transition-all">
       <div
+        role="button"
+        tabIndex={0}
         onClick={() => setIsOpen((prev) => !prev)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            setIsOpen((prev) => !prev)
+          }
+        }}
         className="p-3 bg-white hover:bg-gray-50 flex items-center justify-between gap-2 cursor-pointer select-none transition-colors border-b border-gray-100"
       >
         <div className="flex items-center gap-2.5 min-w-0">
@@ -205,7 +242,7 @@ function SchedulerCard({
 }
 
 export default function SettingsTab() {
-  const [subTab, setSubTab] = useState('payment') // 'payment' | 'schedulers' | 'ai'
+  const [subTab, setSubTab] = usePersistedState('anjani_settings_sub_tab_v1', 'schedulers', (v) => ['payment', 'schedulers', 'ai', 'staff'].includes(v)) // 'payment' | 'schedulers' | 'ai' | 'staff'
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
 
@@ -218,10 +255,10 @@ export default function SettingsTab() {
   const fetchAiSettings = useClientStore((state) => state.fetchAiSettings)
   const saveAiSettings = useClientStore((state) => state.saveAiSettings)
   const setAiDrawerOpen = useClientStore((state) => state.setAiDrawerOpen)
-  const [aiActiveModel, setAiActiveModel] = useState('gemini-3.5-flash-lite')
+  const [aiActiveModel, setAiActiveModel] = useState('gemini-4-hydrogen')
   const [aiCustomModel, setAiCustomModel] = useState('')
-  const [aiFallbackModel, setAiFallbackModel] = useState('gemini-2.5-flash')
-  const [aiMaxTokens, setAiMaxTokens] = useState(600)
+  const [aiFallbackModel, setAiFallbackModel] = useState('gemini-3.6-flash')
+  const [aiMaxTokens, setAiMaxTokens] = useState(1200)
   const [savingAi, setSavingAi] = useState(false)
 
   const [qrImageDataUrl, setQrImageDataUrl] = useState(null)
@@ -258,22 +295,34 @@ export default function SettingsTab() {
   const [greetingsEnabled, setGreetingsEnabled] = useState(true)
   const [greetingsHour, setGreetingsHour] = useState(10)
   const [greetingsDays, setGreetingsDays] = useState([0, 1, 2, 3, 4, 5, 6])
-  const [greetingsBirthdayTemplate, setGreetingsBirthdayTemplate] = useState('Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water')
-  const [greetingsAnniversaryTemplate, setGreetingsAnniversaryTemplate] = useState('Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water')
+  const [greetingsBirthdayTemplate, setGreetingsBirthdayTemplate] = useState(
+    'Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water',
+  )
+  const [greetingsAnniversaryTemplate, setGreetingsAnniversaryTemplate] = useState(
+    'Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water',
+  )
 
   // Dynamic AI Lead Discovery State
   const [leadDiscoveryEnabled, setLeadDiscoveryEnabled] = useState(true)
   const [leadDiscoveryHour, setLeadDiscoveryHour] = useState(9)
   const [leadDiscoveryDays, setLeadDiscoveryDays] = useState([1])
   const [leadDiscoveryMode, setLeadDiscoveryMode] = useState('auto') // 'auto', 'aggressive', 'normal'
-  const [baileyTargeting, setBaileyTargeting] = useState(true)
-  const [selectedCorridors, setSelectedCorridors] = useState(ALL_BAILEY_CORRIDORS)
-  const [selectedCategories, setSelectedCategories] = useState(ALL_BAILEY_CATEGORIES)
+  const [leadTargetProduct, setLeadTargetProduct] = useState('Anjani 200ml Packaged Drinking Water')
+  const [leadCities, setLeadCities] = useState(['Vadodara'])
+  const [leadCityInput, setLeadCityInput] = useState('')
+  const [selectedCorridors, setSelectedCorridors] = useState(DEFAULT_LEAD_CORRIDORS)
+  const [selectedCategories, setSelectedCategories] = useState(DEFAULT_LEAD_CATEGORIES)
+  const [leadCategoryInput, setLeadCategoryInput] = useState('')
+  const [leadSearchKeywords, setLeadSearchKeywords] = useState([])
+  const [leadSearchKeywordInput, setLeadSearchKeywordInput] = useState('')
 
   // Staff Tasks Background Follow-Up State
   const [staffTaskFollowUpEnabled, setStaffTaskFollowUpEnabled] = useState(true)
+  // AI Feedback Auto-Check Scheduler State
+  const [feedbackSchedulerEnabled, setFeedbackSchedulerEnabled] = useState(true)
+  const [feedbackSchedulerHour, setFeedbackSchedulerHour] = useState(21)
+  const [feedbackSchedulerDays, setFeedbackSchedulerDays] = useState([0, 1, 2, 3, 4, 5, 6])
   const [isSearchingLeads, setIsSearchingLeads] = useState(false)
-  const [leadDiscoveryStats, setLeadDiscoveryStats] = useState(null)
 
   useEffect(() => {
     async function loadSettings() {
@@ -325,14 +374,24 @@ export default function SettingsTab() {
           setGreetingsEnabled(data.enabled !== undefined ? !!data.enabled : true)
           setGreetingsHour(data.hour !== undefined ? Number(data.hour) : 10)
           setGreetingsDays(Array.isArray(data.days) ? data.days : [0, 1, 2, 3, 4, 5, 6])
-          setGreetingsBirthdayTemplate(data.birthdayTemplate || 'Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water')
-          setGreetingsAnniversaryTemplate(data.anniversaryTemplate || 'Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water')
+          setGreetingsBirthdayTemplate(
+            data.birthdayTemplate ||
+              'Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water',
+          )
+          setGreetingsAnniversaryTemplate(
+            data.anniversaryTemplate ||
+              'Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water',
+          )
         } else {
           setGreetingsEnabled(true)
           setGreetingsHour(10)
           setGreetingsDays([0, 1, 2, 3, 4, 5, 6])
-          setGreetingsBirthdayTemplate('Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water')
-          setGreetingsAnniversaryTemplate('Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water')
+          setGreetingsBirthdayTemplate(
+            'Happy Birthday {name}! Wishing you a wonderful day filled with joy, health, and success. - Anjani Water',
+          )
+          setGreetingsAnniversaryTemplate(
+            'Happy Wedding Anniversary {name}! Wishing you both a lifetime of love, happiness, and companionship. - Anjani Water',
+          )
         }
 
         const leadSnap = await getDoc(doc(db, 'config', 'leadDiscoveryConfig'))
@@ -342,26 +401,40 @@ export default function SettingsTab() {
           setLeadDiscoveryHour(data.hour !== undefined ? Number(data.hour) : 9)
           setLeadDiscoveryDays(Array.isArray(data.days) ? data.days : [1])
           setLeadDiscoveryMode(data.mode || 'auto')
-          setBaileyTargeting(data.baileyTargeting !== undefined ? !!data.baileyTargeting : true)
+          setLeadTargetProduct(
+            typeof data.targetProduct === 'string' && data.targetProduct.trim()
+              ? data.targetProduct
+              : 'Anjani 200ml Packaged Drinking Water',
+          )
+          const savedCities = Array.isArray(data.cities)
+            ? [...new Set(data.cities.map((city) => String(city || '').trim()).filter(Boolean))].slice(0, 20)
+            : []
+          setLeadCities(savedCities.length > 0 ? savedCities : ['Vadodara'])
           if (Array.isArray(data.corridors) && data.corridors.length > 0) {
             setSelectedCorridors(data.corridors)
           }
-          if (Array.isArray(data.categories) && data.categories.length > 0) {
-            setSelectedCategories(data.categories)
-          }
-          setLeadDiscoveryStats({
-            lastRunDate: data.lastRunDate,
-            lastRunCount: data.lastRunCount,
-            lastRunSeason: data.lastRunSeason,
-          })
+          const savedCategories = Array.isArray(data.categories)
+            ? [...new Set(data.categories.map((category) => String(category || '').trim()).filter(Boolean))].slice(0, 30)
+            : []
+          setSelectedCategories(savedCategories.length > 0 ? savedCategories : DEFAULT_LEAD_CATEGORIES)
+          setLeadSearchKeywords(
+            Array.isArray(data.searchKeywords)
+              ? data.searchKeywords
+                  .map((keyword) => String(keyword || '').trim())
+                  .filter(Boolean)
+                  .slice(0, 20)
+              : [],
+          )
         } else {
           setLeadDiscoveryEnabled(true)
           setLeadDiscoveryHour(9)
           setLeadDiscoveryDays([1])
           setLeadDiscoveryMode('auto')
-          setBaileyTargeting(true)
-          setSelectedCorridors(ALL_BAILEY_CORRIDORS)
-          setSelectedCategories(ALL_BAILEY_CATEGORIES)
+          setLeadTargetProduct('Anjani 200ml Packaged Drinking Water')
+          setLeadCities(['Vadodara'])
+          setSelectedCorridors(DEFAULT_LEAD_CORRIDORS)
+          setSelectedCategories(DEFAULT_LEAD_CATEGORIES)
+          setLeadSearchKeywords([])
         }
 
         const taskFollowUpSnap = await getDoc(doc(db, 'config', 'staffTasksFollowUp'))
@@ -370,6 +443,18 @@ export default function SettingsTab() {
           setStaffTaskFollowUpEnabled(data.enabled !== undefined ? !!data.enabled : true)
         } else {
           setStaffTaskFollowUpEnabled(true)
+        }
+
+        const fbSchedSnap = await getDoc(doc(db, 'config', 'feedbackSchedulerConfig'))
+        if (fbSchedSnap.exists()) {
+          const data = fbSchedSnap.data()
+          setFeedbackSchedulerEnabled(data.enabled !== undefined ? !!data.enabled : true)
+          setFeedbackSchedulerHour(data.hour !== undefined ? Number(data.hour) : 21)
+          setFeedbackSchedulerDays(Array.isArray(data.days) ? data.days : [0, 1, 2, 3, 4, 5, 6])
+        } else {
+          setFeedbackSchedulerEnabled(true)
+          setFeedbackSchedulerHour(21)
+          setFeedbackSchedulerDays([0, 1, 2, 3, 4, 5, 6])
         }
 
         await fetchPaymentSettings()
@@ -392,7 +477,7 @@ export default function SettingsTab() {
 
   useEffect(() => {
     if (aiSettings) {
-      const known = ['gemini-3.5-flash-lite', 'gemini-2.5-flash']
+      const known = AI_MODEL_PRESETS.map((p) => p.id)
       if (known.includes(aiSettings.activeModel)) {
         setAiActiveModel(aiSettings.activeModel)
         setAiCustomModel('')
@@ -410,13 +495,11 @@ export default function SettingsTab() {
     setSavingAi(true)
     try {
       const chosenModel =
-        aiActiveModel === 'custom'
-          ? (aiCustomModel.trim() || 'gemini-3.5-flash-lite')
-          : aiActiveModel
+        aiActiveModel === 'custom' ? aiCustomModel.trim() || 'gemini-4-hydrogen' : aiActiveModel
       await saveAiSettings({
         activeModel: chosenModel,
-        fallbackModel: aiFallbackModel.trim() || 'gemini-2.5-flash',
-        maxOutputTokens: Number(aiMaxTokens) || 600,
+        fallbackModel: aiFallbackModel.trim() || 'gemini-3.6-flash',
+        maxOutputTokens: Number(aiMaxTokens) || 1200,
       })
       toast.success(`AI settings saved! Active Model: ${chosenModel}`)
     } catch (err) {
@@ -468,9 +551,12 @@ export default function SettingsTab() {
   }
 
   const handleRemoveQr = async () => {
-    const confirmed = window.confirm(
-      'Remove uploaded QR code? PDF invoices will use default vector QR instead.'
-    )
+    const confirmed = await showConfirmDialog({
+      title: 'Remove QR Code?',
+      message: 'Remove uploaded QR code? PDF invoices will use default vector QR instead.',
+      confirmText: 'Remove QR',
+      variant: 'danger',
+    })
     if (!confirmed) return
     setSavingPayment(true)
     try {
@@ -526,6 +612,12 @@ export default function SettingsTab() {
 
   const handleSave = async (e) => {
     e.preventDefault()
+    const normalizedCities = [...new Set(leadCities.map((city) => city.trim()).filter(Boolean))].slice(0, 20)
+    const normalizedCategories = [...new Set(selectedCategories.map((category) => category.trim()).filter(Boolean))].slice(0, 30)
+    if (normalizedCities.length === 0 || normalizedCategories.length === 0) {
+      toast.error('Add at least one target city and business category before saving.')
+      return
+    }
     setSaving(true)
     try {
       // 1. Save Defaulter settings
@@ -598,10 +690,14 @@ export default function SettingsTab() {
           hour: Number(leadDiscoveryHour),
           days: leadDiscoveryDays,
           mode: leadDiscoveryMode,
-          baileyTargeting,
+          targetProduct: leadTargetProduct,
+          cities: normalizedCities,
           corridors: selectedCorridors,
-          categories: selectedCategories,
-          targetProduct: 'Bailey Packaged Drinking Water',
+          categories: normalizedCategories,
+          searchKeywords: leadSearchKeywords
+            .map((keyword) => keyword.trim())
+            .filter(Boolean)
+            .slice(0, 20),
           minute: 0,
         },
         { merge: true },
@@ -614,6 +710,18 @@ export default function SettingsTab() {
           enabled: staffTaskFollowUpEnabled,
           hours: [11, 16],
           maxFollowUps: 3,
+        },
+        { merge: true },
+      )
+
+      // 8. Save AI Feedback Auto-Check Scheduler settings
+      await setDoc(
+        doc(db, 'config', 'feedbackSchedulerConfig'),
+        {
+          enabled: feedbackSchedulerEnabled,
+          hour: Number(feedbackSchedulerHour),
+          days: feedbackSchedulerDays,
+          minute: 0,
         },
         { merge: true },
       )
@@ -637,38 +745,87 @@ export default function SettingsTab() {
     )
   }
 
-  const toggleCategory = (cat) => {
-    setSelectedCategories((prev) =>
-      prev.includes(cat)
-        ? prev.length > 1
-          ? prev.filter((c) => c !== cat)
-          : prev
-        : [...prev, cat],
-    )
+  const addLeadCity = () => {
+    const city = leadCityInput.trim()
+    if (!city) return
+    if (leadCities.some((item) => item.toLowerCase() === city.toLowerCase())) {
+      toast('That city is already listed.', { icon: 'ℹ️' })
+      return
+    }
+    if (leadCities.length >= 20) {
+      toast.error('You can add up to 20 cities.')
+      return
+    }
+    setLeadCities((prev) => [...prev, city])
+    setLeadCityInput('')
   }
 
-  const handleSearchBaileyLeadsNow = async () => {
+  const addLeadCategory = () => {
+    const category = leadCategoryInput.trim()
+    if (!category) return
+    if (selectedCategories.some((item) => item.toLowerCase() === category.toLowerCase())) {
+      toast('That category is already listed.', { icon: 'ℹ️' })
+      return
+    }
+    if (selectedCategories.length >= 30) {
+      toast.error('You can add up to 30 categories.')
+      return
+    }
+    setSelectedCategories((prev) => [...prev, category])
+    setLeadCategoryInput('')
+  }
+
+  const addLeadSearchKeyword = () => {
+    const keyword = leadSearchKeywordInput.trim()
+    if (!keyword) return
+    if (leadSearchKeywords.some((item) => item.toLowerCase() === keyword.toLowerCase())) {
+      toast('That search phrase is already listed.', { icon: 'ℹ️' })
+      return
+    }
+    if (leadSearchKeywords.length >= 20) {
+      toast.error('You can add up to 20 search phrases.')
+      return
+    }
+    setLeadSearchKeywords((prev) => [...prev, keyword])
+    setLeadSearchKeywordInput('')
+  }
+
+  const updateLeadSearchKeyword = (index, value) => {
+    setLeadSearchKeywords((prev) => prev.map((keyword, i) => (i === index ? value : keyword)))
+  }
+
+  const handleSearchWaterLeadsNow = async () => {
+    const normalizedCities = [...new Set(leadCities.map((city) => city.trim()).filter(Boolean))].slice(0, 20)
+    const normalizedCategories = [...new Set(selectedCategories.map((category) => category.trim()).filter(Boolean))].slice(0, 30)
+    if (normalizedCities.length === 0 || normalizedCategories.length === 0) {
+      toast.error('Add at least one target city and business category before searching.')
+      return
+    }
     setIsSearchingLeads(true)
     try {
       const functionsInstance = getFunctions(app, 'asia-south1')
       const triggerFn = httpsCallable(functionsInstance, 'triggerBaileyLeadDiscovery')
       const res = await triggerFn({
-        baileyTargeting,
+        targetProduct: leadTargetProduct,
+        cities: normalizedCities,
         corridors: selectedCorridors,
-        categories: selectedCategories,
+        categories: normalizedCategories,
+        searchKeywords: leadSearchKeywords
+          .map((keyword) => keyword.trim())
+          .filter(Boolean)
+          .slice(0, 20),
         mode: leadDiscoveryMode,
       })
       const count = res.data?.addedCount || 0
       if (count > 0) {
-        toast.success(`Success! Added ${count} new Bailey Water leads in ${selectedCorridors.slice(0, 2).join(', ')}!`)
+        toast.success(
+          `Success! Added ${count} new ${leadTargetProduct} leads.`,
+        )
       } else {
-        toast('Scanned selected corridors. All found candidates already exist in your system.', { icon: 'ℹ️' })
+        toast('Scan complete. No new matching leads were found.', {
+          icon: 'ℹ️',
+        })
       }
-      setLeadDiscoveryStats({
-        lastRunDate: new Date().toISOString().slice(0, 10),
-        lastRunCount: count,
-        lastRunSeason: 'Bailey Water Key Corridor Radar',
-      })
     } catch (err) {
       console.error('Lead search failed:', err)
       toast.error('Search failed: ' + (err.message || 'Check network connection'))
@@ -686,57 +843,33 @@ export default function SettingsTab() {
   }
 
   return (
-    <div className="w-full space-y-3">
+    <div className="w-full max-w-full min-w-0 overflow-x-clip space-y-3">
       {/* Submenu Navigation */}
-      <div className="flex items-center gap-1.5 p-1 bg-gray-200/80 rounded-2xl shadow-inner border border-gray-200">
-        <button
-          type="button"
-          onClick={() => setSubTab('payment')}
-          className={`flex-1 py-2 px-2 sm:px-3 rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-            subTab === 'payment'
-              ? 'bg-[#131921] text-[#ff9900] shadow-md'
-              : 'text-gray-700 hover:text-black hover:bg-gray-100/60'
-          }`}
-        >
-          <QrCode size={16} />
-          <span className="truncate">Invoice QR</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('staff')}
-          className={`flex-1 py-2 px-2 sm:px-3 rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-            subTab === 'staff'
-              ? 'bg-[#131921] text-[#ff9900] shadow-md'
-              : 'text-gray-700 hover:text-black hover:bg-gray-100/60'
-          }`}
-        >
-          <Users size={16} />
-          <span className="truncate">Staff</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('schedulers')}
-          className={`flex-1 py-2 px-2 sm:px-3 rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-            subTab === 'schedulers'
-              ? 'bg-[#131921] text-[#ff9900] shadow-md'
-              : 'text-gray-700 hover:text-black hover:bg-gray-100/60'
-          }`}
-        >
-          <Sliders size={16} />
-          <span className="truncate">Schedulers</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('ai')}
-          className={`flex-1 py-2 px-2 sm:px-3 rounded-xl text-xs md:text-sm font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-            subTab === 'ai'
-              ? 'bg-[#131921] text-[#ff9900] shadow-md'
-              : 'text-gray-700 hover:text-black hover:bg-gray-100/60'
-          }`}
-        >
-          <Sparkles size={16} />
-          <span className="truncate">AI & Models</span>
-        </button>
+      <div className="w-full max-w-full flex items-center gap-1 p-1 bg-gray-200/80 rounded-2xl shadow-inner border border-gray-200 overflow-x-auto scrollbar-hide">
+        {[
+          { key: 'payment', label: 'Invoice QR', icon: QrCode },
+          { key: 'staff', label: 'Staff', icon: Users },
+          { key: 'schedulers', label: 'Schedulers', icon: Sliders },
+          { key: 'ai', label: 'AI & Models', icon: Sparkles },
+        ].map((item) => {
+          const IconComp = item.icon
+          const active = subTab === item.key
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setSubTab(item.key)}
+              className={`min-w-0 flex-1 py-2 px-1.5 sm:px-3 rounded-xl text-[11px] sm:text-sm font-black flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-all cursor-pointer ${
+                active
+                  ? 'bg-[#131921] text-[#ff9900] shadow-md'
+                  : 'text-gray-700 hover:text-black hover:bg-gray-100/60'
+              }`}
+            >
+              <IconComp size={14} className="shrink-0" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          )
+        })}
       </div>
 
       {/* SUBTAB 1: INVOICE GPAY / UPI QR CODE */}
@@ -748,7 +881,9 @@ export default function SettingsTab() {
                 <QrCode className="h-4.5 w-4.5" />
               </div>
               <div>
-                <h2 className="text-sm md:text-base font-black">Invoice Payment & GPay QR Scanner</h2>
+                <h2 className="text-sm md:text-base font-black">
+                  Invoice Payment & GPay QR Scanner
+                </h2>
                 <p className="text-[10px] text-gray-400 font-medium">
                   Upload your GPay / UPI QR image from gallery to print on every order invoice
                 </p>
@@ -827,10 +962,13 @@ export default function SettingsTab() {
                     </div>
                     <div className="text-center">
                       <p className="font-black text-gray-900 text-sm md:text-base">
-                        {processingFile ? 'Processing Image...' : 'Click to Upload QR Code from Gallery'}
+                        {processingFile
+                          ? 'Processing Image...'
+                          : 'Click to Upload QR Code from Gallery'}
                       </p>
                       <p className="text-xs text-gray-500 font-medium mt-1">
-                        Select a Google Pay, PhonePe, Paytm, or BHIM QR code screenshot from your phone
+                        Select a Google Pay, PhonePe, Paytm, or BHIM QR code screenshot from your
+                        phone
                       </p>
                       <span className="inline-block mt-3 px-3 py-1 bg-white text-[#ff9900] border border-orange-200 rounded-lg text-[11px] font-extrabold shadow-sm">
                         Supports JPG, PNG, WebP Photos
@@ -855,9 +993,13 @@ export default function SettingsTab() {
                     <div className="flex items-center gap-2">
                       <CreditCard className="w-4 h-4 text-orange-500" />
                       <div>
-                        <h4 className="text-xs font-bold text-gray-800">Custom UPI & Payee Details (Optional)</h4>
+                        <h4 className="text-xs font-bold text-gray-800">
+                          Custom UPI & Payee Details (Optional)
+                        </h4>
                         <p className="text-[10px] text-gray-500 font-medium truncate">
-                          {upiId ? `${payeeName || DEFAULT_PAYEE_NAME} • ${upiId}` : 'Tap to configure custom UPI handle & payee name'}
+                          {upiId
+                            ? `${payeeName || DEFAULT_PAYEE_NAME} • ${upiId}`
+                            : 'Tap to configure custom UPI handle & payee name'}
                         </p>
                       </div>
                     </div>
@@ -872,7 +1014,10 @@ export default function SettingsTab() {
                   {showUpiDetails && (
                     <div className="p-3.5 bg-white space-y-3.5 animate-in fade-in">
                       <div>
-                        <label htmlFor="upi-id-input" className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1">
+                        <label
+                          htmlFor="upi-id-input"
+                          className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1"
+                        >
                           UPI ID / VPA (Optional)
                         </label>
                         <div className="relative">
@@ -887,12 +1032,16 @@ export default function SettingsTab() {
                           />
                         </div>
                         <p className="text-[11px] text-gray-500 mt-1">
-                          Printed below the QR code on the invoice so clients can copy or verify your handle.
+                          Printed below the QR code on the invoice so clients can copy or verify
+                          your handle.
                         </p>
                       </div>
 
                       <div>
-                        <label htmlFor="payee-name-input" className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1">
+                        <label
+                          htmlFor="payee-name-input"
+                          className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1"
+                        >
                           Business / Payee Name
                         </label>
                         <input
@@ -914,7 +1063,9 @@ export default function SettingsTab() {
                     <Sparkles size={14} className="text-blue-600" /> How it works on invoices
                   </p>
                   <p className="text-[11px] text-blue-800 leading-relaxed font-medium">
-                    When you share or print any invoice from the <strong>Orders tab</strong>, this GPay QR code will be embedded in the bottom right corner next to your Kotak Mahindra Bank transfer details.
+                    When you share or print any invoice from the <strong>Orders tab</strong>, this
+                    GPay QR code will be embedded in the bottom right corner next to your Kotak
+                    Mahindra Bank transfer details.
                   </p>
                 </div>
               </div>
@@ -946,6 +1097,303 @@ export default function SettingsTab() {
           </div>
 
           <form onSubmit={handleSave} className="space-y-2 p-2.5 md:p-3">
+
+            <SchedulerCard
+              enabled={leadDiscoveryEnabled}
+              hour={leadDiscoveryHour}
+              hourLabel="Discovery Hour"
+              id="leadDiscoveryHourSelect"
+              inactiveText="Lead discovery and background SMS automation are disabled."
+              iconColor="text-blue-600"
+              onHourChange={setLeadDiscoveryHour}
+              onToggle={() => setLeadDiscoveryEnabled((prev) => !prev)}
+              onToggleDay={toggleLeadDiscoveryDay}
+              selectedDays={leadDiscoveryDays}
+              title="Lead Hunt & Background SMS Scheduler"
+            >
+              <div className="space-y-3 rounded-2xl border border-blue-200 bg-blue-50/50 p-3 text-xs text-gray-700 shadow-xs">
+                {/* Water product, cities, and business categories */}
+                <div className="rounded-xl border border-blue-200 bg-white p-3 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-gray-100">
+                    <div className="flex items-center gap-1.5">
+                      <Target className="h-4 w-4 text-blue-600" />
+                      <span className="font-black text-xs text-blue-950 uppercase tracking-wide">
+                        Lead Hunt Settings
+                      </span>
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-[10px] font-black uppercase tracking-wide text-gray-500">
+                      Target Product
+                    </span>
+                    <select
+                      value={leadTargetProduct}
+                      onChange={(e) => setLeadTargetProduct(e.target.value)}
+                      className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs font-bold outline-none focus:ring-1 focus:ring-blue-500"
+                    >
+                      <option value="Anjani 200ml Packaged Drinking Water">Anjani Water 200ml</option>
+                      <option value="Bailey Packaged Drinking Water">Bailey Packaged Water</option>
+                    </select>
+                  </label>
+
+                  <div className="space-y-1.5">
+                    <span className="text-[10px] font-black uppercase tracking-wide text-gray-500">
+                      Target Cities
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {leadCities.map((city, index) => (
+        <div key={`${city}-${index}`} className="flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1">
+                          <input
+                            value={city}
+                            onChange={(e) => setLeadCities((prev) => prev.map((item, i) => (i === index ? e.target.value : item)))}
+                            maxLength={60}
+                            aria-label={`Target city ${index + 1}`}
+                            className="w-28 bg-transparent text-[11px] font-bold text-blue-900 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setLeadCities((prev) => prev.filter((_, i) => i !== index))}
+                            aria-label={`Remove ${city || `city ${index + 1}`}`}
+                            disabled={leadCities.length <= 1}
+                            className="rounded p-0.5 text-red-500 hover:bg-red-50"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={leadCityInput}
+                        onChange={(e) => setLeadCityInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            addLeadCity()
+                          }
+                        }}
+                        maxLength={60}
+                        placeholder="Add a city, e.g. Ahmedabad"
+                        aria-label="New target city"
+                        className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={addLeadCity}
+                        disabled={!leadCityInput.trim() || leadCities.length >= 20}
+                        className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[10px] font-black uppercase text-white hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        <Plus size={12} /> Add city
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Corridors Pill Toggles */}
+                  {leadCities.some((city) => city.trim().toLowerCase() === 'vadodara') && (
+                    <div className="space-y-2">
+                      <p className="text-[10px] text-gray-500">Optional Vadodara areas to narrow the search:</p>
+                      <div className="flex flex-wrap gap-1.5">
+                    {DEFAULT_LEAD_CORRIDORS.map((c) => {
+                      const isSelected = selectedCorridors.includes(c)
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => toggleCorridor(c)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all flex items-center gap-1 cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200'
+                          }`}
+                        >
+                          <MapPin
+                            size={11}
+                            className={isSelected ? 'text-white' : 'text-gray-400'}
+                          />
+                          {c}
+                        </button>
+                      )
+                    })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Target Categories */}
+                  <div className="pt-2 border-t border-gray-100 space-y-1.5">
+                    <span className="text-[10px] font-black uppercase tracking-wide text-gray-500 block">
+                      Business Categories
+                    </span>
+                    <div className="space-y-1">
+                      {selectedCategories.map((category, index) => (
+                        <div key={`${category}-${index}`} className="flex items-center gap-1.5">
+                          <input
+                            value={category}
+                            onChange={(e) => setSelectedCategories((prev) => prev.map((item, i) => (i === index ? e.target.value : item)))}
+                            maxLength={100}
+                            aria-label={`Lead category ${index + 1}`}
+                            className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCategories((prev) => prev.filter((_, i) => i !== index))}
+                            aria-label={`Remove ${category || `category ${index + 1}`}`}
+                            disabled={selectedCategories.length <= 1}
+                            className="rounded-lg p-1.5 text-red-500 hover:bg-red-50"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        value={leadCategoryInput}
+                        onChange={(e) => setLeadCategoryInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            addLeadCategory()
+                          }
+                        }}
+                        maxLength={100}
+                        placeholder="Add a category, e.g. Car Showrooms"
+                        aria-label="New lead category"
+                        className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={addLeadCategory}
+                        disabled={!leadCategoryInput.trim() || selectedCategories.length >= 30}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[10px] font-black uppercase text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        <Plus size={12} /> Add category
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-gray-100 space-y-2">
+                    <div>
+                      <span className="text-[10px] font-black uppercase tracking-wide text-gray-500 block">
+                        Additional Search Phrases
+                      </span>
+                      <p className="mt-0.5 text-[10px] text-gray-500">
+                        Add a business type and location, such as “Caterers in Vadodara”. New leads
+                        use the existing MacroDroid SMS automation.
+                      </p>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={leadSearchKeywordInput}
+                        onChange={(e) => setLeadSearchKeywordInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            addLeadSearchKeyword()
+                          }
+                        }}
+                        maxLength={100}
+                        placeholder="e.g. Car Showrooms in Vadodara"
+                        aria-label="New lead search phrase"
+                        className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={addLeadSearchKeyword}
+                        disabled={!leadSearchKeywordInput.trim() || leadSearchKeywords.length >= 20}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[10px] font-black uppercase text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Plus size={12} /> Add
+                      </button>
+                    </div>
+                    {leadSearchKeywords.length > 0 ? (
+                      <div className="space-y-1.5">
+                        {leadSearchKeywords.map((keyword, index) => (
+                          <div key={index} className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={keyword}
+                              onChange={(e) => updateLeadSearchKeyword(index, e.target.value)}
+                              maxLength={100}
+                              aria-label={`Lead search phrase ${index + 1}`}
+                              className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLeadSearchKeywords((prev) => prev.filter((_, i) => i !== index))
+                              }
+                              aria-label={`Remove ${keyword || `search phrase ${index + 1}`}`}
+                              title="Remove search phrase"
+                              className="rounded-lg p-1.5 text-red-500 transition-colors hover:bg-red-50"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[10px] italic text-gray-400">
+                        No additional phrases. The selected categories and corridors remain active.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="pt-2 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label
+                        htmlFor="leadDiscoveryModeSelect"
+                        className="mb-1 block text-[10px] font-black uppercase tracking-wide text-gray-500"
+                      >
+                        Radar Aggressiveness
+                      </label>
+                      <select
+                        id="leadDiscoveryModeSelect"
+                        value={leadDiscoveryMode}
+                        onChange={(e) => setLeadDiscoveryMode(e.target.value)}
+                        className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs font-bold outline-none focus:ring-1 focus:ring-blue-500"
+                      >
+                        <option value="auto">Auto (Balanced Scan)</option>
+                        <option value="aggressive">High Volume (12+ Outlets)</option>
+                        <option value="normal">Normal (5 Outlets)</option>
+                      </select>
+                    </div>
+
+                    <p className="rounded-lg border border-gray-200 bg-gray-50 p-2 text-[10px] text-gray-500">
+                      Runs quietly in the background at the selected time. Failures are recorded in
+                      the function logs.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Instant Action Bar */}
+                <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
+                  <span className="text-[11px] font-semibold text-gray-600">
+                    Need fresh business contacts right now?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSearchWaterLeadsNow}
+                    disabled={isSearchingLeads}
+                    className="px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wide bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white flex items-center gap-1.5 shadow-xs transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isSearchingLeads ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin" />
+                        Searching…
+                      </>
+                    ) : (
+                      <>
+                        <Zap size={13} className="text-amber-300" />
+                        Search Potential Customers Now
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </SchedulerCard>
+
             <SchedulerCard
               enabled={regularEnabled}
               hour={regularHour}
@@ -1018,7 +1466,10 @@ export default function SettingsTab() {
               {greetingsEnabled && (
                 <div className="space-y-2 rounded-lg border border-emerald-100 bg-emerald-50/50 p-2.5 text-xs text-gray-700">
                   <div>
-                    <label htmlFor="bdayTemplate" className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                    <label
+                      htmlFor="bdayTemplate"
+                      className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500"
+                    >
                       Birthday SMS Template
                     </label>
                     <textarea
@@ -1030,7 +1481,10 @@ export default function SettingsTab() {
                     />
                   </div>
                   <div>
-                    <label htmlFor="annivTemplate" className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                    <label
+                      htmlFor="annivTemplate"
+                      className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500"
+                    >
                       Anniversary SMS Template
                     </label>
                     <textarea
@@ -1045,148 +1499,25 @@ export default function SettingsTab() {
               )}
             </SchedulerCard>
 
+
+
             <SchedulerCard
-              enabled={leadDiscoveryEnabled}
-              hour={leadDiscoveryHour}
-              hourLabel="Discovery Hour"
-              id="leadDiscoveryHourSelect"
-              inactiveText="Bailey Water key customer radar is disabled."
-              iconColor="text-blue-600"
-              onHourChange={setLeadDiscoveryHour}
-              onToggle={() => setLeadDiscoveryEnabled((prev) => !prev)}
-              onToggleDay={toggleLeadDiscoveryDay}
-              selectedDays={leadDiscoveryDays}
-              title="Bailey Water Key Customer Radar (Corridors & Schedule)"
-            >
-              {leadDiscoveryEnabled && (
-                <div className="space-y-3 rounded-2xl border border-blue-200 bg-blue-50/50 p-3 text-xs text-gray-700 shadow-xs">
-                  {/* Target Corridors for Bailey Water */}
-                  <div className="rounded-xl border border-blue-200 bg-white p-3 space-y-2.5">
-                    <div className="flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-gray-100">
-                      <div className="flex items-center gap-1.5">
-                        <Target className="h-4 w-4 text-blue-600" />
-                        <span className="font-black text-xs text-blue-950 uppercase tracking-wide">
-                          Target Corridors (Vadodara)
-                        </span>
-                      </div>
-                      <span className="text-[10px] font-black uppercase text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200">
-                        Product: Bailey Packaged Drinking Water
-                      </span>
-                    </div>
-
-                    <p className="text-[11px] text-gray-600 font-medium leading-relaxed">
-                      Select the commercial junctions & corridors where the system discovers potential buyers:
-                    </p>
-
-                    {/* Corridors Pill Toggles */}
-                    <div className="flex flex-wrap gap-1.5">
-                      {ALL_BAILEY_CORRIDORS.map((c) => {
-                        const isSelected = selectedCorridors.includes(c)
-                        return (
-                          <button
-                            key={c}
-                            type="button"
-                            onClick={() => toggleCorridor(c)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition-all flex items-center gap-1 cursor-pointer ${
-                              isSelected
-                                ? 'bg-blue-600 text-white shadow-xs'
-                                : 'bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200'
-                            }`}
-                          >
-                            <MapPin size={11} className={isSelected ? 'text-white' : 'text-gray-400'} />
-                            {c}
-                          </button>
-                        )
-                      })}
-                    </div>
-
-                    {/* Target Categories */}
-                    <div className="pt-2 border-t border-gray-100">
-                      <span className="text-[10px] font-black uppercase tracking-wide text-gray-500 block mb-1.5">
-                        Target Customer Segments (HoReCa & Snacks):
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {ALL_BAILEY_CATEGORIES.map((cat) => {
-                          const isSelected = selectedCategories.includes(cat)
-                          return (
-                            <button
-                              key={cat}
-                              type="button"
-                              onClick={() => toggleCategory(cat)}
-                              className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold transition-all cursor-pointer ${
-                                isSelected
-                                  ? 'bg-emerald-600 text-white shadow-xs'
-                                  : 'bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200'
-                              }`}
-                            >
-                              {cat}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="pt-2 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label
-                          htmlFor="leadDiscoveryModeSelect"
-                          className="mb-1 block text-[10px] font-black uppercase tracking-wide text-gray-500"
-                        >
-                          Radar Aggressiveness
-                        </label>
-                        <select
-                          id="leadDiscoveryModeSelect"
-                          value={leadDiscoveryMode}
-                          onChange={(e) => setLeadDiscoveryMode(e.target.value)}
-                          className="w-full rounded-lg border border-gray-200 bg-gray-50 px-2 py-1.5 text-xs font-bold outline-none focus:ring-1 focus:ring-blue-500"
-                        >
-                          <option value="auto">Auto (Balanced Scan)</option>
-                          <option value="aggressive">High Volume (12+ Outlets)</option>
-                          <option value="normal">Normal (5 Outlets)</option>
-                        </select>
-                      </div>
-
-                      <div className="flex flex-col justify-end">
-                        <div className="text-[10px] text-gray-500 bg-gray-50 p-2 rounded-lg border border-gray-200">
-                          {leadDiscoveryStats?.lastRunDate ? (
-                            <p>
-                              Last run: <strong>{leadDiscoveryStats.lastRunDate}</strong> ({leadDiscoveryStats.lastRunCount || 0} leads added)
-                            </p>
-                          ) : (
-                            <p className="italic">Scheduled automated weekly scan or run on-demand below.</p>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Instant Action Bar */}
-                  <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
-                    <span className="text-[11px] font-semibold text-gray-600">
-                      Need fresh customer contacts right now?
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleSearchBaileyLeadsNow}
-                      disabled={isSearchingLeads}
-                      className="px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wide bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white flex items-center gap-1.5 shadow-xs transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
-                    >
-                      {isSearchingLeads ? (
-                        <>
-                          <Loader2 size={13} className="animate-spin" />
-                          Searching Corridors…
-                        </>
-                      ) : (
-                        <>
-                          <Zap size={13} className="text-amber-300" />
-                          Search Potential Customers Now
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </SchedulerCard>
+              enabled={feedbackSchedulerEnabled}
+              hour={feedbackSchedulerHour}
+              hourLabel="Check Hour"
+              id="feedbackSchedulerHourSelect"
+              inactiveText="AI feedback auto-check schedule is disabled."
+              iconColor="text-amber-500"
+              onHourChange={setFeedbackSchedulerHour}
+              onToggle={() => setFeedbackSchedulerEnabled((prev) => !prev)}
+              onToggleDay={(day) =>
+                setFeedbackSchedulerDays((prev) =>
+                  prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day],
+                )
+              }
+              selectedDays={feedbackSchedulerDays}
+              title="AI Feedback Auto-Check Scheduler"
+            />
 
             {/* Staff Tasks Background Follow-Up */}
             <div className="rounded-xl border border-teal-200 bg-white p-4 shadow-sm space-y-3">
@@ -1196,11 +1527,16 @@ export default function SettingsTab() {
                     <Clock size={18} />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-gray-900">Staff Tasks Background Follow-Up</h3>
-                    <p className="text-[11px] text-gray-500">Twice daily daytime follow-up check (11:00 AM & 4:00 PM IST)</p>
+                    <h3 className="text-sm font-bold text-gray-900">
+                      Staff Tasks Background Follow-Up
+                    </h3>
+                    <p className="text-[11px] text-gray-500">
+                      Twice daily daytime follow-up check (11:00 AM & 4:00 PM IST)
+                    </p>
                   </div>
                 </div>
                 <label className="relative inline-flex cursor-pointer items-center">
+                  <span className="sr-only">Enable Staff Tasks Background Follow-Up</span>
                   <input
                     type="checkbox"
                     checked={staffTaskFollowUpEnabled}
@@ -1217,7 +1553,9 @@ export default function SettingsTab() {
                     <span>☀️ Safe Daytime Auto Follow-Up (11 AM & 4 PM IST)</span>
                   </div>
                   <p className="text-[11px] text-gray-600 leading-relaxed">
-                    Automatically checks pending and overdue tasks for assigned staff (Nileshbhai & Hiteshbhai) twice daily. Dispatches respectful Gujlish follow-ups with daytime safety (9:00 AM – 8:00 PM IST).
+                    Automatically checks pending and overdue tasks for assigned staff (Nileshbhai &
+                    Hiteshbhai) twice daily. Dispatches respectful Gujlish follow-ups with daytime
+                    safety (9:00 AM – 8:00 PM IST).
                   </p>
                 </div>
               ) : (
@@ -1250,14 +1588,17 @@ export default function SettingsTab() {
                 <Sparkles className="h-4.5 w-4.5" />
               </div>
               <div>
-                <h2 className="text-sm md:text-base font-black">AI Assistant & Vision Model Settings</h2>
+                <h2 className="text-sm md:text-base font-black">
+                  AI Assistant & Vision Model Settings
+                </h2>
                 <p className="text-[10px] text-gray-400 font-medium">
                   Dynamic multimodal model selection, token limiter & cost control
                 </p>
               </div>
             </div>
             <span className="hidden sm:flex text-[10px] bg-emerald-500/20 text-emerald-300 font-extrabold uppercase px-2.5 py-1 rounded-full border border-emerald-500/30 items-center gap-1">
-              <CheckCircle2 size={12} /> Active: {aiActiveModel === 'custom' ? (aiCustomModel || 'Custom') : aiActiveModel}
+              <CheckCircle2 size={12} /> Active:{' '}
+              {aiActiveModel === 'custom' ? aiCustomModel || 'Custom' : aiActiveModel}
             </span>
           </div>
 
@@ -1269,62 +1610,43 @@ export default function SettingsTab() {
                   Active Vision & Chat Model
                 </span>
                 <p className="text-[11px] text-gray-500 mb-3">
-                  Select which Google Gemini multimodal model powers vendor bill OCR and the AI chat assistant.
+                  Select which Google Gemini multimodal model powers vendor bill OCR and the AI chat
+                  assistant.
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {/* Option 1: gemini-3.5-flash-lite */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setAiActiveModel('gemini-3.5-flash-lite')}
-                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setAiActiveModel('gemini-3.5-flash-lite') }}
-                  className={`relative flex flex-col p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
-                    aiActiveModel === 'gemini-3.5-flash-lite'
-                      ? 'border-[#ff9900] bg-orange-50/50 shadow-sm'
-                      : 'border-gray-200 bg-white hover:border-gray-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-sm font-black text-gray-900 flex items-center gap-1.5">
-                      <Cpu size={16} className="text-[#ff9900]" />
-                      gemini-3.5-flash-lite
-                    </span>
-                    <span className="text-[9px] bg-emerald-100 text-emerald-800 font-extrabold px-2 py-0.5 rounded-full uppercase">
-                      Recommended / Active 3.5 Generation
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-gray-600 leading-relaxed">
-                    Ultra-fast sub-second latency in Mumbai (asia-south1) and lowest pricing. High-accuracy vision OCR, clean Gujlish parsing, and native tool execution.
-                  </p>
-                </div>
-
-                {/* Option 2: gemini-2.5-flash */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setAiActiveModel('gemini-2.5-flash')}
-                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setAiActiveModel('gemini-2.5-flash') }}
-                  className={`relative flex flex-col p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
-                    aiActiveModel === 'gemini-2.5-flash'
-                      ? 'border-[#ff9900] bg-orange-50/50 shadow-sm'
-                      : 'border-gray-200 bg-white hover:border-gray-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-sm font-black text-gray-900 flex items-center gap-1.5">
-                      <Bot size={16} className="text-blue-600" />
-                      gemini-2.5-flash
-                    </span>
-                    <span className="text-[9px] bg-blue-100 text-blue-800 font-extrabold px-2 py-0.5 rounded-full uppercase">
-                      High Reasoning Depth
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-gray-600 leading-relaxed">
-                    Higher multimodal reasoning capability. Ideal if you frequently receive handwritten or crumpled vendor challans with complex layouts.
-                  </p>
-                </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {AI_MODEL_PRESETS.map((preset) => {
+                  const IconComp = preset.icon
+                  const isSelected = aiActiveModel === preset.id
+                  return (
+                    <div
+                      key={preset.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setAiActiveModel(preset.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') setAiActiveModel(preset.id)
+                      }}
+                      className={`relative flex flex-col p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
+                        isSelected
+                          ? 'border-[#ff9900] bg-orange-50/50 shadow-sm'
+                          : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 mb-1.5 flex-wrap">
+                        <span className="text-xs font-black text-gray-900 flex items-center gap-1.5">
+                          <IconComp size={15} className={preset.iconClass} />
+                          {preset.id}
+                        </span>
+                        <span className={`text-[9px] font-extrabold px-2 py-0.5 rounded-full uppercase ${preset.badgeClass}`}>
+                          {preset.badge}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-gray-600 leading-relaxed">{preset.desc}</p>
+                    </div>
+                  )
+                })}
               </div>
 
               {/* Custom Model Option */}
@@ -1333,7 +1655,9 @@ export default function SettingsTab() {
                   role="button"
                   tabIndex={0}
                   onClick={() => setAiActiveModel('custom')}
-                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setAiActiveModel('custom') }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') setAiActiveModel('custom')
+                  }}
                   className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
                     aiActiveModel === 'custom'
                       ? 'border-[#ff9900] bg-orange-50/30'
@@ -1352,7 +1676,8 @@ export default function SettingsTab() {
                       Custom or Future Model (Dynamic Upgrade)
                     </span>
                     <span className="text-[11px] text-gray-500">
-                      Specify an updated Vertex AI model name without redeploying code (e.g. <code>gemini-3.0-flash</code>).
+                      Specify an updated Vertex AI model name without redeploying code (e.g.{' '}
+                      <code>gemini-3.0-flash</code>).
                     </span>
                     {aiActiveModel === 'custom' && (
                       <input
@@ -1382,7 +1707,9 @@ export default function SettingsTab() {
                 <div className="flex items-center gap-2">
                   <Sliders className="w-4 h-4 text-orange-500" />
                   <div>
-                    <h4 className="text-xs font-bold text-gray-800">Advanced Token & Fallback Settings</h4>
+                    <h4 className="text-xs font-bold text-gray-800">
+                      Advanced Token & Fallback Settings
+                    </h4>
                     <p className="text-[10px] text-gray-500 font-medium">
                       Limit: {aiMaxTokens} tokens • Fallback: {aiFallbackModel}
                     </p>
@@ -1400,16 +1727,19 @@ export default function SettingsTab() {
                 <div className="p-3.5 bg-white space-y-3.5 animate-in fade-in">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                      <label htmlFor="ai-max-tokens" className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1">
+                      <label
+                        htmlFor="ai-max-tokens"
+                        className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1"
+                      >
                         Max Output Tokens Limit
                       </label>
                       <div className="flex items-center gap-3">
                         <input
                           id="ai-max-tokens"
                           type="range"
-                          min="200"
-                          max="1500"
-                          step="50"
+                          min="400"
+                          max="2000"
+                          step="100"
                           value={aiMaxTokens}
                           onChange={(e) => setAiMaxTokens(Number(e.target.value))}
                           className="flex-1 accent-[#ff9900]"
@@ -1419,12 +1749,15 @@ export default function SettingsTab() {
                         </span>
                       </div>
                       <p className="text-[10px] text-gray-500 mt-1">
-                        Prevents runaway token generation on verbose queries. Default is 600 tokens.
+                        Includes thinking + reply tokens on Gemini 4. Default is 1200 tokens.
                       </p>
                     </div>
 
                     <div>
-                      <label htmlFor="ai-fallback-model" className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1">
+                      <label
+                        htmlFor="ai-fallback-model"
+                        className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1"
+                      >
                         Automatic Fallback Model
                       </label>
                       <input
@@ -1432,11 +1765,12 @@ export default function SettingsTab() {
                         type="text"
                         value={aiFallbackModel}
                         onChange={(e) => setAiFallbackModel(e.target.value)}
-                        placeholder="gemini-2.5-flash"
+                        placeholder="gemini-3.6-flash"
                         className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-800 outline-none focus:ring-2 focus:ring-[#ff9900] focus:bg-white"
                       />
                       <p className="text-[10px] text-gray-500 mt-1">
-                        If the active model experiences rate limits or temporary downtime, this model is called automatically.
+                        If the active model experiences rate limits or temporary downtime, this
+                        model is called automatically.
                       </p>
                     </div>
                   </div>
@@ -1478,13 +1812,22 @@ export default function SettingsTab() {
                 <div className="p-4 bg-gradient-to-br from-amber-50/70 to-orange-50/40 space-y-2.5 animate-in fade-in">
                   <ul className="text-[11px] text-gray-700 space-y-1.5 list-disc pl-4">
                     <li>
-                      <strong>Zero-Token Local Intent Router:</strong> 80% of routine questions (stock balance, today&apos;s open deliveries, customer outstanding balances) are resolved directly in client memory at <strong>0 tokens (100% free)</strong>.
+                      <strong>Zero-Token Local Intent Router:</strong> 80% of routine questions
+                      (stock balance, today&apos;s open deliveries, customer outstanding balances)
+                      are resolved directly in client memory at{' '}
+                      <strong>0 tokens (100% free)</strong>.
                     </li>
                     <li>
-                      <strong>Client-Side Canvas Downsampler:</strong> High-res 12MP camera photos are automatically downsampled to 1280px (~150KB) in the browser before sending, capping multimodal vision tokens at ~258 tokens per scan.
+                      <strong>Client-Side Canvas Downsampler:</strong> High-res 12MP camera photos
+                      are automatically downsampled to 1280px (~150KB) in the browser before
+                      sending, capping multimodal vision tokens at ~258 tokens per scan.
                     </li>
                     <li>
-                      <strong>Strict SKU Schema Validation:</strong> AI only extracts Annapurna&apos;s 5 exact warehouse SKUs (<code>Anjani 200ml</code>, <code>Bailey 250ml</code>, <code>Bailey 500ml</code>, <code>Bailey 1 Liter</code>, <code>Bailey 2 Liter</code>) into an interactive inward card.
+                      <strong>Strict SKU Schema Validation:</strong> AI only extracts
+                      Annapurna&apos;s 5 exact warehouse SKUs (<code>Anjani 200ml</code>,{' '}
+                      <code>Bailey 250ml</code>, <code>Bailey 500ml</code>,{' '}
+                      <code>Bailey 1 Liter</code>, <code>Bailey 2 Liter</code>) into an interactive
+                      inward card.
                     </li>
                   </ul>
                 </div>

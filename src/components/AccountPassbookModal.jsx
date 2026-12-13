@@ -9,6 +9,7 @@ import {
 import { db } from '../firebase-config'
 import { getAccountMeta } from '../constants/accounts'
 import { formatPaymentNarration } from '../utils/orderUtils'
+import { showConfirmDialog, showPromptDialog } from '../utils/confirmDialog'
 import { useClientStore } from '../store/clientStore'
 import EditAccountEntryModal from './EditAccountEntryModal'
 import toast from 'react-hot-toast'
@@ -38,7 +39,6 @@ export default function AccountPassbookModal({
 }) {
   const clients = useClientStore((state) => state.clients)
   const staffList = useClientStore((state) => state.staffList) || []
-  const fetchStaff = useClientStore((state) => state.fetchStaff)
   const [entries, setEntries] = useState([])
   const [loading, setLoading] = useState(true)
   const [filterType, setFilterType] = useState('all') // 'all', 'collection', 'expense', 'transfer'
@@ -55,10 +55,13 @@ export default function AccountPassbookModal({
   const accountMeta = getAccountMeta(accountId)
 
   const handlePromptAdjustBalance = async () => {
-    const input = window.prompt(
-      `Set opening / reconciled balance for ${accountMeta.name} (current: ₹${currentBalance}):`,
-      String(currentBalance || 0),
-    )
+    const input = await showPromptDialog({
+      title: `Reconcile ${accountMeta.name}`,
+      message: `Set opening / reconciled balance (current: ₹${currentBalance}):`,
+      defaultValue: String(currentBalance || 0),
+      inputType: 'number',
+      confirmText: 'Update Balance',
+    })
     if (input === null) return
     const parsed = parseFloat(input)
     if (isNaN(parsed)) {
@@ -215,16 +218,19 @@ export default function AccountPassbookModal({
     } finally {
       setLoading(false)
     }
-  }, [isOpen, accountId])
+  }, [isOpen, accountId, clients])
 
   useEffect(() => {
     fetchLedger()
   }, [fetchLedger])
 
   const handleDeleteEntry = async (item) => {
-    const isOk = window.confirm(
-      `Are you sure you want to delete this ${item.type} of ₹${item.amount.toLocaleString('en-IN')}?\nBalances will be updated automatically.`
-    )
+    const isOk = await showConfirmDialog({
+      title: 'Delete Entry',
+      message: `Are you sure you want to delete this ${item.type} of ₹${item.amount.toLocaleString('en-IN')}?\nBalances will be updated automatically.`,
+      confirmText: 'Delete',
+      variant: 'danger',
+    })
     if (!isOk) return
 
     try {

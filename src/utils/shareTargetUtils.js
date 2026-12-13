@@ -244,22 +244,18 @@ export const openShareDb = () => {
   })
 }
 
-/**
- * Retrieves the latest shared record (file/text from GPay or Android Share) and removes it from IndexedDB.
- *
- * @returns {Promise<Object|null>}
- */
-export const getLatestSharedRecord = async () => {
+const readSharedRecordFromDb = async ({ deleteAfterRead = false } = {}) => {
   try {
     const db = await openShareDb()
     if (!db) return null
     return new Promise((resolve) => {
-      const tx = db.transaction(SHARE_STORE_NAME, 'readwrite')
+      const mode = deleteAfterRead ? 'readwrite' : 'readonly'
+      const tx = db.transaction(SHARE_STORE_NAME, mode)
       const store = tx.objectStore(SHARE_STORE_NAME)
       const req = store.get(SHARE_RECORD_KEY)
       req.onsuccess = () => {
         const result = req.result
-        if (result) {
+        if (result && deleteAfterRead) {
           // Immediately delete so page reloads do not re-trigger
           store.delete(SHARE_RECORD_KEY)
         }
@@ -272,6 +268,42 @@ export const getLatestSharedRecord = async () => {
     return null
   }
 }
+
+/**
+ * Reads the latest shared record from IndexedDB without deleting it.
+ *
+ * @returns {Promise<Object|null>}
+ */
+export const peekLatestSharedRecord = async () => readSharedRecordFromDb({ deleteAfterRead: false })
+
+/**
+ * Deletes the latest shared record from IndexedDB after it has been safely consumed.
+ *
+ * @returns {Promise<boolean>}
+ */
+export const clearLatestSharedRecord = async () => {
+  try {
+    const db = await openShareDb()
+    if (!db) return false
+    return new Promise((resolve) => {
+      const tx = db.transaction(SHARE_STORE_NAME, 'readwrite')
+      const store = tx.objectStore(SHARE_STORE_NAME)
+      const req = store.delete(SHARE_RECORD_KEY)
+      req.onsuccess = () => resolve(true)
+      req.onerror = () => resolve(false)
+    })
+  } catch (err) {
+    console.warn('Could not clear shared record from DB:', err)
+    return false
+  }
+}
+
+/**
+ * Retrieves the latest shared record (file/text from GPay or Android Share) and removes it from IndexedDB.
+ *
+ * @returns {Promise<Object|null>}
+ */
+export const getLatestSharedRecord = async () => readSharedRecordFromDb({ deleteAfterRead: true })
 
 /**
  * Saves a shared record to IndexedDB (used by tests and Service Worker).

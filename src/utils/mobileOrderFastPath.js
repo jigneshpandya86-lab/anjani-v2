@@ -43,30 +43,28 @@ function formatClientEntry(c) {
   const primaryMob = normalizeDigits(String(c.mobile || c.phone || '').replace(/\D/g, '')).slice(-10)
   const altMob = normalizeDigits(String(c.alternateMobile || '').replace(/\D/g, '')).slice(-10)
   const mobiles = Array.from(new Set([primaryMob, altMob].filter((d) => d.length === 10)))
+  const effectiveMobile = mobiles[0] || ''
+  const anjaniRate = Number(c.skuRates?.['Anjani 200ml'] || c.agreedRate || c.rate || 0)
 
-  const parts = [baseName]
+  const extras = []
   if (
     primaryName &&
     primaryName.toLowerCase() !== baseName.toLowerCase() &&
     !baseName.toLowerCase().includes(primaryName.toLowerCase())
   ) {
-    parts.push(primaryName)
+    extras.push(primaryName)
   }
-  if (
-    contact &&
-    !baseName.toLowerCase().includes(contact.toLowerCase()) &&
-    !primaryName.toLowerCase().includes(contact.toLowerCase())
-  ) {
-    parts.push(`contact: ${contact}`)
+  if (anjaniRate > 0) {
+    extras.push(`₹${anjaniRate}`)
   }
-  for (const mob of mobiles) {
-    parts.push(mob)
+  if (effectiveMobile) {
+    extras.push(effectiveMobile)
   }
 
   return {
     raw: c,
     searchStr: `${baseName} ${primaryName} ${contact} ${mobiles.join(' ')}`.toLowerCase(),
-    formatted: parts.length > 1 ? `${parts[0]} [${parts.slice(1).join(' | ')}]` : parts[0],
+    formatted: baseName ? (extras.length > 0 ? `${baseName} [${extras.join(' | ')}]` : baseName) : '',
   }
 }
 
@@ -90,7 +88,7 @@ export function selectClientPayloadForAi({
   }
 
   const formattedClients = (clients || [])
-    .filter((c) => c && (c.name || c.displayName))
+    .filter((c) => c && c.active !== false && (c.name || c.displayName))
     .map(formatClientEntry)
     .filter((item) => Boolean(item.formatted))
 

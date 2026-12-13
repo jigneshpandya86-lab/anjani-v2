@@ -4,6 +4,7 @@ import { IndianRupee, Save, CreditCard, Banknote } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { DEFAULT_ACCOUNTS } from '../constants/accounts'
 import { formatPaymentNarration } from '../utils/orderUtils'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import ClientSelectField from './ClientSelectField'
 
 const getToday = () => new Date().toISOString().slice(0, 10)
@@ -36,15 +37,21 @@ export default function PaymentModal({ client, onClose, initialValues = {} }) {
 
     if (isExcessPayment) {
       const overpaidBy = paymentAmount - outstandingAmount
-      const firstConfirmation = window.confirm(
-        `This payment is ₹${overpaidBy.toLocaleString()} more than the due amount. Do you want to continue?`,
-      )
+      const firstConfirmation = await showConfirmDialog({
+        title: 'Excess Payment',
+        message: `This payment is ₹${overpaidBy.toLocaleString()} more than the due amount. Do you want to continue?`,
+        confirmText: 'Continue',
+        variant: 'warning',
+      })
 
       if (!firstConfirmation) return
 
-      const secondConfirmation = window.confirm(
-        'Please confirm again: this will save an excess payment and create a negative balance.',
-      )
+      const secondConfirmation = await showConfirmDialog({
+        title: 'Confirm Negative Balance',
+        message: 'Please confirm again: this will save an excess payment and create a negative balance.',
+        confirmText: 'Save Payment',
+        variant: 'warning',
+      })
 
       if (!secondConfirmation) return
     }

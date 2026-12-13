@@ -15,8 +15,10 @@ export default function ImportCallLogModal({
   const [nameInput, setNameInput] = useState('')
   const [isSaving, setIsSaving] = useState(false)
 
-  const clients = useClientStore((state) => state.clients) || []
-  const leads = useClientStore((state) => state.leads) || []
+  const rawClients = useClientStore((state) => state.clients)
+  const rawLeads = useClientStore((state) => state.leads)
+  const clients = useMemo(() => rawClients || [], [rawClients])
+  const leads = useMemo(() => rawLeads || [], [rawLeads])
   const addLead = useClientStore((state) => state.addLead)
 
   // Populate from initialData when modal opens
@@ -137,12 +139,18 @@ export default function ImportCallLogModal({
 
   return (
     <div
+      role="presentation"
       className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[1050] flex items-end sm:items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200"
       onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose()
+      }}
     >
       <div
+        role="presentation"
         className="bg-white rounded-3xl w-full max-w-md overflow-hidden shadow-2xl border border-gray-100 animate-in slide-in-from-bottom-4 duration-200"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="bg-gradient-to-r from-orange-500 to-amber-500 px-5 py-4 text-white flex items-center justify-between">

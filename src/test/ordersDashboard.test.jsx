@@ -89,6 +89,7 @@ describe('Order Status Normalization', () => {
 describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    window.localStorage?.clear()
     mockUserRole = 'staff'
     mockOrders = [
       {
@@ -164,9 +165,15 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
     expect(screen.getByRole('button', { name: /^mark delivered$/i })).toBeInTheDocument()
   })
 
-  it('allows staff to filter orders by OPEN / CONFIRM, OPEN, CONFIRMED, and DELIVERED tabs', () => {
+  it('allows staff to filter orders by OPEN / CONFIRM, DELIVERED, and ALL tabs without separate Open/Confirmed, Week, or Month filters, and resets date to All on Open / Confirm', () => {
     mockUserRole = 'staff'
     render(<OrdersDashboard />)
+
+    // Separate Open/Confirmed and Week/Month filter buttons should not exist
+    expect(screen.queryByRole('button', { name: /^OPEN$/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^CONFIRMED$/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Week$/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Month$/i })).not.toBeInTheDocument()
 
     // Initially Open / Confirm view: Open and Confirmed orders are visible, Delivered is excluded
     expect(screen.getByText('Krishna Enterprise')).toBeInTheDocument()
@@ -181,23 +188,7 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
     expect(screen.getByText('Radhe Provision Store')).toBeInTheDocument()
     expect(screen.getByText('Jay Ambe Store')).toBeInTheDocument()
 
-    // Click OPEN filter
-    const openFilterBtn = screen.getByRole('button', { name: /^OPEN$/i })
-    fireEvent.click(openFilterBtn)
-
-    expect(screen.getByText('Krishna Enterprise')).toBeInTheDocument()
-    expect(screen.queryByText('Radhe Provision Store')).not.toBeInTheDocument()
-    expect(screen.queryByText('Jay Ambe Store')).not.toBeInTheDocument()
-
-    // Click CONFIRMED filter
-    const confirmedFilterBtn = screen.getByRole('button', { name: /^CONFIRMED$/i })
-    fireEvent.click(confirmedFilterBtn)
-
-    expect(screen.queryByText('Krishna Enterprise')).not.toBeInTheDocument()
-    expect(screen.getByText('Radhe Provision Store')).toBeInTheDocument()
-    expect(screen.queryByText('Jay Ambe Store')).not.toBeInTheDocument()
-
-    // Click DELIVERED filter
+    // Click DELIVERED filter -> shows Jay Ambe Store
     const deliveredFilterBtn = screen.getByRole('button', { name: /^DELIVERED$/i })
     fireEvent.click(deliveredFilterBtn)
 
@@ -205,13 +196,18 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
     expect(screen.queryByText('Radhe Provision Store')).not.toBeInTheDocument()
     expect(screen.getByText('Jay Ambe Store')).toBeInTheDocument()
 
-    // Click OPEN / CONFIRM filter
+    // Narrow date filter to Today
+    fireEvent.click(screen.getByRole('button', { name: /^Today$/i }))
+    expect(JSON.parse(window.localStorage.getItem('anjani_orders_date_filter_v1'))).toBe('Today')
+
+    // Click OPEN / CONFIRM filter -> switches back to Open / Confirm AND resets date filter to All
     const openConfirmFilterBtn = screen.getByRole('button', { name: /open \/ confirm/i })
     fireEvent.click(openConfirmFilterBtn)
 
     expect(screen.getByText('Krishna Enterprise')).toBeInTheDocument()
     expect(screen.getByText('Radhe Provision Store')).toBeInTheDocument()
     expect(screen.queryByText('Jay Ambe Store')).not.toBeInTheDocument()
+    expect(JSON.parse(window.localStorage.getItem('anjani_orders_date_filter_v1'))).toBe('All')
   })
 
   it('sorts open/confirm orders by date older first (yesterday -> today -> tomorrow)', () => {
@@ -475,17 +471,19 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
   it('orders the top toolbar controls with Open / Confirm 1st, Delivered 2nd, and Roster 3rd', () => {
     render(<OrdersDashboard />)
 
-    const toolbarButtons = Array.from(document.querySelectorAll('div.scrollbar-hide > button')).map((btn) =>
+    const toolbar = document.querySelector('div.scrollbar-hide')
+    const toolbarButtons = Array.from(toolbar.querySelectorAll('button')).map((btn) =>
       btn.textContent.replace(/\d+$/, '').trim(),
     )
 
-    expect(toolbarButtons.slice(0, 6)).toEqual([
+    expect(toolbarButtons).toEqual([
       'Open / Confirm',
       'Delivered',
       'Roster',
-      'Open',
-      'Confirmed',
       'All',
+      'Dates',
+      'Today',
+      'Tmrw',
     ])
   })
 
@@ -525,5 +523,130 @@ describe('OrdersDashboard Staff Visibility vs Admin Visibility', () => {
     expect(onRecordPayment).toHaveBeenCalledTimes(1)
     fireEvent.click(pdfBtn)
     expect(onShareInvoice).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps schedule date/time, relative badge, and Mark Delivered on one non-wrapping line', () => {
+    mockUserRole = 'admin'
+    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+    mockOrders = [
+      {
+        id: 'ord-1line',
+        clientName: 'Upendrabhai',
+        status: 'Confirmed',
+        date: tomorrow,
+        time: '08:00',
+        qty: 80,
+        rate: 130,
+        totalAmount: 10400,
+        sku: 'Anjani 200ml',
+        address: 'Chhani, Patidar Hall',
+      },
+    ]
+
+    render(<OrdersDashboard onRecordPayment={vi.fn()} onShareInvoice={vi.fn()} />)
+
+    const row = screen.getByTestId('order-schedule-row')
+    const badge = screen.getByText('Tomorrow')
+    const markBtn = screen.getByRole('button', { name: /Mark Delivered/i })
+
+    expect(row.className).toContain('flex-nowrap')
+    expect(badge.className).toContain('whitespace-nowrap')
+    expect(markBtn.className).toContain('whitespace-nowrap')
+    expect(row).toContainElement(badge)
+    expect(row).toContainElement(markBtn)
+  })
+
+  it('remembers status, date, and search filter selections across tab switch remounts', () => {
+    mockUserRole = 'admin'
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+    const tomorrowStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+      new Date(Date.now() + 86400000),
+    )
+
+    mockOrders = [
+      {
+        id: 'ord-today-1',
+        clientName: 'Today Client',
+        status: 'Delivered',
+        date: todayStr,
+        time: '10:00',
+        qty: 10,
+        rate: 130,
+        sku: 'Anjani 200ml',
+      },
+      {
+        id: 'ord-tmrw-1',
+        clientName: 'Tomorrow Client',
+        status: 'Delivered',
+        date: tomorrowStr,
+        time: '11:00',
+        qty: 5,
+        rate: 130,
+        sku: 'Anjani 200ml',
+      },
+    ]
+
+    const { unmount } = render(<OrdersDashboard onRecordPayment={vi.fn()} onShareInvoice={vi.fn()} />)
+
+    fireEvent.click(screen.getByRole('button', { name: /^DELIVERED$/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Today$/i }))
+
+    expect(screen.getByText('Today Client')).toBeInTheDocument()
+    expect(screen.queryByText('Tomorrow Client')).not.toBeInTheDocument()
+
+    // Simulate switching away to another tab (unmount) and back (remount)
+    unmount()
+    const secondMount = render(<OrdersDashboard onRecordPayment={vi.fn()} onShareInvoice={vi.fn()} />)
+
+    expect(screen.getByText('Today Client')).toBeInTheDocument()
+    expect(screen.queryByText('Tomorrow Client')).not.toBeInTheDocument()
+    expect(JSON.parse(window.localStorage.getItem('anjani_orders_filter_v1'))).toBe('Delivered')
+    expect(JSON.parse(window.localStorage.getItem('anjani_orders_date_filter_v1'))).toBe('Today')
+    secondMount.unmount()
+  })
+
+  it('ignores literal null strings and avoids raw share.google hijack on Go directions link', () => {
+    mockOrders = [
+      {
+        id: 'ord-null-fields',
+        clientName: 'Sanket Caterers',
+        mobile: '9825011111',
+        status: 'Pending',
+        date: '2026-12-11',
+        time: '11:00',
+        qty: 10,
+        rate: 130,
+        totalAmount: 1300,
+        sku: 'Anjani 200ml',
+        address: 'null',
+        location: 'null',
+        mapLink: 'https://www.google.com/maps/search/?api=1&query=null',
+      },
+      {
+        id: 'ord-share-google',
+        clientName: 'Samanvay Party Plot',
+        mobile: '9825022222',
+        status: 'Pending',
+        date: '2026-12-11',
+        time: '12:00',
+        qty: 20,
+        rate: 130,
+        totalAmount: 2600,
+        sku: 'Anjani 200ml',
+        address: 'Samanvay Party Plot',
+        location: 'Samanvay Party Plot',
+        mapLink: 'https://share.google/abc123xyz',
+      },
+    ]
+
+    render(<OrdersDashboard />)
+    expect(screen.queryByText(/^null$/i)).not.toBeInTheDocument()
+    const goLinks = screen.getAllByTitle('Get Directions')
+    expect(goLinks).toHaveLength(1)
+    expect(goLinks[0]).toHaveAttribute(
+      'href',
+      'https://www.google.com/maps/search/?api=1&query=Samanvay%20Party%20Plot',
+    )
+    expect(goLinks[0].getAttribute('href')).not.toMatch(/share\.google|query=null/i)
   })
 })

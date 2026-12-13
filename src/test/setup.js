@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest'
+import { beforeEach } from 'vitest'
 
 if (typeof globalThis.localStorage === 'undefined' || !globalThis.localStorage?.clear) {
   const store = new Map()
@@ -9,3 +10,7 @@ if (typeof globalThis.localStorage === 'undefined' || !globalThis.localStorage?.
     clear: () => store.clear(),
   }
 }
+
+beforeEach(() => {
+  globalThis.localStorage?.clear?.()
+})

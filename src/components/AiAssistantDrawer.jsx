@@ -28,7 +28,7 @@ import {
   MapPin,
   AtSign,
   ArrowLeft,
-  ChevronDown,
+  Paperclip,
   Sun,
   Moon,
   Edit2,
@@ -63,6 +63,7 @@ import {
 } from '../utils/mobileOrderFastPath'
 import { ensureEnglishText, sanitizeClientForEnglish, isMerchantOrSelfName, normalizeDigits } from '../utils/textUtils'
 import { extractGoogleMapsUrl, normalizeCoordinate, parseGoogleMapsLocation } from '../utils/locationUtils'
+import { buildDispatchRosterPlan } from '../utils/rosterUtils'
 import {
   getRecentSkuPrice,
   formatPaymentNarration,
@@ -82,7 +83,6 @@ import {
   checkIsDayTime,
   buildHumanLikeFollowUpMessage,
   buildNewTaskAssignmentMessage,
-  sendTaskFollowUpSms,
   buildTaskWhatsAppUrl,
   recordTaskFollowUpHistory,
 } from '../services/taskService'
@@ -102,6 +102,8 @@ import {
   buildTabularReportPdf,
   shareOrDownloadPdf,
 } from '../utils/pdf'
+import { readIdbCache, writeIdbCache } from '../utils/idbCache'
+import { showConfirmDialog, showPromptDialog } from '../utils/confirmDialog'
 import {
   resolveLedgerDateRange,
   fetchCustomerLedgerData,
@@ -179,7 +181,7 @@ function readAiSessionState() {
   }
 }
 
-export const SPEECH_LANGUAGES = [
+const SPEECH_LANGUAGES = [
   { code: 'en-IN', label: 'English', short: 'EN', hint: 'English (India)' },
   { code: 'gu-IN', label: 'ગુજરાતી', short: 'GU', hint: 'Gujarati (ગુજરાત)' },
   { code: 'hi-IN', label: 'हिंदी', short: 'HI', hint: 'Hindi (भारत)' },
@@ -254,13 +256,13 @@ export default function AiAssistantDrawer({
   const aiSettings = useClientStore((state) => state.aiSettings)
   const aiPrefillPrompt = useClientStore((state) => state.aiPrefillPrompt)
   const aiPrefillFile = useClientStore((state) => state.aiPrefillFile)
+  const clearAiPrefill = useClientStore((state) => state.clearAiPrefill)
   const aiMemories = useClientStore((state) => state.aiMemories)
   const addAiMemory = useClientStore((state) => state.addAiMemory)
   const deleteAiMemory = useClientStore((state) => state.deleteAiMemory)
   const addAiFeedback = useClientStore((state) => state.addAiFeedback)
   const fetchAiFeedbacks = useClientStore((state) => state.fetchAiFeedbacks)
   const clearAllAiFeedbacks = useClientStore((state) => state.clearAllAiFeedbacks)
-  const aiFeedbacks = useClientStore((state) => state.aiFeedbacks)
   const leads = useClientStore((state) => state.leads || [])
   const updateLead = useClientStore((state) => state.updateLead)
   const deleteLead = useClientStore((state) => state.deleteLead)
@@ -361,7 +363,7 @@ export default function AiAssistantDrawer({
 
   const [showFeedbackModal, setShowFeedbackModal] = useState(false)
   const [feedbackType, setFeedbackType] = useState('catering_sales')
-  const [feedbackRating, setFeedbackRating] = useState('positive')
+  const [feedbackRating] = useState('positive')
   const [feedbackText, setFeedbackText] = useState('')
   const [feedbackSnippet, setFeedbackSnippet] = useState('')
   const [feedbackImage, setFeedbackImage] = useState(null)
@@ -383,6 +385,7 @@ export default function AiAssistantDrawer({
   const [initialSessionCache] = useState(() => readAiSessionState())
   const [inputMessage, setInputMessage] = useState(() => initialSessionCache?.inputMessage || '')
   const [selectedFile, setSelectedFile] = useState(null)
+  const [extraFiles, setExtraFiles] = useState([])
   const [filePreview, setFilePreview] = useState(null)
   const [loading, setLoading] = useState(false)
   const [isSalesMode, setIsSalesMode] = useState(false)
@@ -397,10 +400,13 @@ export default function AiAssistantDrawer({
   const [recordedExpenses, setRecordedExpenses] = useState(() => initialSessionCache?.recordedExpenses || {})
   const [recordedAdvances, setRecordedAdvances] = useState(() => initialSessionCache?.recordedAdvances || {})
   const [placedOrders, setPlacedOrders] = useState(() => initialSessionCache?.placedOrders || {})
+  const placedOrdersRef = useRef(initialSessionCache?.placedOrders || {})
   const [executedCompounds, setExecutedCompounds] = useState(() => initialSessionCache?.executedCompounds || {})
   const [executingCompoundId, setExecutingCompoundId] = useState(null)
   const inFlightActionsRef = useRef(new Set())
   const completedActionsRef = useRef(new Set())
+  const msgSeqRef = useRef(0)
+  const nextMsgId = (prefix = 'asst') => `${prefix}-${Date.now()}-${++msgSeqRef.current}`
   const [inFlightActions, setInFlightActions] = useState({})
 
   // Synchronously prevents duplicate submissions from rapid double-taps before React re-renders
@@ -432,7 +438,7 @@ export default function AiAssistantDrawer({
     }
   }
   const [createdTasks, setCreatedTasks] = useState({})
-  const [sentFollowUps, setSentFollowUps] = useState({})
+  const [, setSentFollowUps] = useState({})
   const [sendingFollowUpId, setSendingFollowUpId] = useState(null)
   const [editingDraftTexts, setEditingDraftTexts] = useState({})
   const [editingDraftIds, setEditingDraftIds] = useState({})
@@ -441,19 +447,49 @@ export default function AiAssistantDrawer({
   const [editingReminderTexts, setEditingReminderTexts] = useState({})
   const [editingReminderIds, setEditingReminderIds] = useState({})
   const [sentClientMessages, setSentClientMessages] = useState({})
-  const [sentInvoices, setSentInvoices] = useState({})
-  const [sentRosters, setSentRosters] = useState({})
-  const [sentStatements, setSentStatements] = useState({})
+  const [, setSentInvoices] = useState({})
+  const [, setSentRosters] = useState({})
 
   const [messages, setMessages] = useState(() => initialSessionCache?.messages || [])
 
-  // Preserve active AI chat & typed draft across Android OS background memory discards
+  // Hydrate persistent AI chat thread from IndexedDB if sessionStorage was cleared (e.g. phone restart)
+  useEffect(() => {
+    if (initialSessionCache) return
+    let active = true
+    readIdbCache(AI_SESSION_STORAGE_KEY)
+      .then((cached) => {
+        if (!active || !cached || typeof cached !== 'object') return
+        if (Array.isArray(cached.messages) && cached.messages.length > 0) {
+          setMessages((prev) => (prev.length === 0 ? cached.messages : prev))
+        }
+        if (cached.inputMessage) setInputMessage((prev) => prev || cached.inputMessage)
+        if (cached.placedOrders) {
+          placedOrdersRef.current = { ...cached.placedOrders, ...placedOrdersRef.current }
+          setPlacedOrders((prev) => ({ ...cached.placedOrders, ...prev }))
+        }
+        if (cached.recordedPayments) setRecordedPayments((prev) => ({ ...cached.recordedPayments, ...prev }))
+        if (cached.recordedExpenses) setRecordedExpenses((prev) => ({ ...cached.recordedExpenses, ...prev }))
+        if (cached.recordedAdvances) setRecordedAdvances((prev) => ({ ...cached.recordedAdvances, ...prev }))
+        if (cached.createdClients) setCreatedClients((prev) => ({ ...cached.createdClients, ...prev }))
+        if (cached.inwardedBills) setInwardedBills((prev) => ({ ...cached.inwardedBills, ...prev }))
+        if (cached.processedSalesBatches) setProcessedSalesBatches((prev) => ({ ...cached.processedSalesBatches, ...prev }))
+        if (cached.executedCompounds) setExecutedCompounds((prev) => ({ ...cached.executedCompounds, ...prev }))
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [initialSessionCache])
+
+  // Preserve active AI chat & typed draft across Android OS background memory discards + restarts
   useEffect(() => {
     try {
-      if (typeof window === 'undefined' || !window.sessionStorage) return
       const hasState = (messages && messages.length > 0) || Boolean(inputMessage)
       if (!hasState) {
-        window.sessionStorage.removeItem(AI_SESSION_STORAGE_KEY)
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          window.sessionStorage.removeItem(AI_SESSION_STORAGE_KEY)
+        }
+        writeIdbCache(AI_SESSION_STORAGE_KEY, null).catch(() => {})
         return
       }
       const serializableMessages = (messages || []).slice(-30).map((m) => {
@@ -463,21 +499,22 @@ export default function AiAssistantDrawer({
         }
         return nextMsg
       })
-      window.sessionStorage.setItem(
-        AI_SESSION_STORAGE_KEY,
-        JSON.stringify({
-          inputMessage,
-          messages: serializableMessages,
-          placedOrders,
-          recordedPayments,
-          recordedExpenses,
-          recordedAdvances,
-          createdClients,
-          inwardedBills,
-          processedSalesBatches,
-          executedCompounds,
-        })
-      )
+      const sessionSnapshot = {
+        inputMessage,
+        messages: serializableMessages,
+        placedOrders,
+        recordedPayments,
+        recordedExpenses,
+        recordedAdvances,
+        createdClients,
+        inwardedBills,
+        processedSalesBatches,
+        executedCompounds,
+      }
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        window.sessionStorage.setItem(AI_SESSION_STORAGE_KEY, JSON.stringify(sessionSnapshot))
+      }
+      writeIdbCache(AI_SESSION_STORAGE_KEY, sessionSnapshot).catch(() => {})
     } catch {
       // Ignore quota / privacy mode errors
     }
@@ -496,19 +533,7 @@ export default function AiAssistantDrawer({
 
   const [isDictating, setIsDictating] = useState(false)
   const dictatingActiveRef = useRef(false)
-  const [speechLang, setSpeechLang] = useState(() => {
-    try {
-      const saved = localStorage.getItem('anjani_ai_speech_lang')
-      if (saved && SPEECH_LANGUAGES.some((l) => l.code === saved)) {
-        return saved
-      }
-      return 'en-IN'
-    } catch {
-      return 'en-IN'
-    }
-  })
-  const [showLangMenu, setShowLangMenu] = useState(false)
-  const speechLangMenuRef = useRef(null)
+  const speechLang = 'en-IN'
   const recognitionRef = useRef(null)
   const speechBaseTextRef = useRef('')
 
@@ -532,21 +557,6 @@ export default function AiAssistantDrawer({
       }
     }
   }, [isOpen])
-
-  useEffect(() => {
-    if (!showLangMenu) return
-    const handleClickOutside = (e) => {
-      if (speechLangMenuRef.current && !speechLangMenuRef.current.contains(e.target)) {
-        setShowLangMenu(false)
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside)
-    document.addEventListener('touchstart', handleClickOutside)
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside)
-      document.removeEventListener('touchstart', handleClickOutside)
-    }
-  }, [showLangMenu])
 
   useEffect(() => {
     const unsubJobs = fetchJobs?.()
@@ -595,7 +605,17 @@ export default function AiAssistantDrawer({
   }, [messages])
 
   const getPlacedOrderForMsg = (msgId) =>
-    (msgId ? (placedOrders[msgId] || storePlacedAiDrafts?.[msgId]) : null) || null
+    (msgId
+      ? (placedOrdersRef.current[msgId] || placedOrders[msgId] || storePlacedAiDrafts?.[msgId])
+      : null) || null
+
+  const recordPlacedOrder = (msgId, placedRecord) => {
+    if (!msgId || !placedRecord) return
+    placedOrdersRef.current = { ...placedOrdersRef.current, [msgId]: placedRecord }
+    completedActionsRef.current.add(`order:${msgId}`)
+    setPlacedOrders((prev) => ({ ...prev, [msgId]: placedRecord }))
+    markAiDraftPlaced?.(msgId, placedRecord)
+  }
 
   // Check if assistant message holds an interactive draft awaiting Save/Confirm
   const isUnconfirmedDraftMsg = (msg) => {
@@ -665,7 +685,7 @@ export default function AiAssistantDrawer({
       msg.followUps.length > 0
     )
 
-  const getVisibleMessageChips = (msg, lastAsstMsg) => {
+  const getVisibleMessageChips = (msg, _lastAsstMsg) => {
     if (!Array.isArray(msg?.chips) || msg.chips.length === 0) return []
     const isConfirmedDraft =
       (msg.type === 'receive_payment' && Boolean(recordedPayments[msg.paymentId || msg.id])) ||
@@ -675,7 +695,7 @@ export default function AiAssistantDrawer({
     if (!msg.isMainMenu && msg.data && SELF_CONTAINED_ACTION_CARDS.has(msg.type)) {
       return []
     }
-    if (!isUnconfirmedDraftMsg(msg) && Array.isArray(msg.followUps) && msg.followUps.length > 0 && !msg.isMainMenu && !msg.flowState) {
+    if (!isUnconfirmedDraftMsg(msg) && Array.isArray(msg.followUps) && msg.followUps.length > 0 && !msg.flowState) {
       return msg.chips.filter((c) => isImperativeChip(c))
     }
     return msg.chips
@@ -752,7 +772,7 @@ export default function AiAssistantDrawer({
           type: targetMsg.type || 'chat_reply',
           text: String(targetMsg.text || '').slice(0, 1000),
           data: safeData,
-          modelUsed: targetMsg.modelUsed || aiSettings?.activeModel || 'gemini-3.5-flash-lite',
+          modelUsed: targetMsg.modelUsed || aiSettings?.activeModel || 'gemini-4-hydrogen',
           timestamp: targetMsg.timestamp instanceof Date ? targetMsg.timestamp.toISOString() : (targetMsg.timestamp || null),
         },
         recentChat,
@@ -1052,7 +1072,9 @@ export default function AiAssistantDrawer({
     if (recognitionRef.current) {
       try {
         recognitionRef.current.abort ? recognitionRef.current.abort() : recognitionRef.current.stop()
-      } catch {}
+      } catch (_err) {
+        // Ignore speech recognition abort errors
+      }
       recognitionRef.current = null
     }
   }
@@ -1068,7 +1090,9 @@ export default function AiAssistantDrawer({
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort ? recognitionRef.current.abort() : recognitionRef.current.stop()
-        } catch {}
+        } catch (_err) {
+          // Ignore speech recognition abort errors
+        }
         recognitionRef.current = null
       }
 
@@ -1140,42 +1164,22 @@ export default function AiAssistantDrawer({
     }
   }
 
-  const handleSelectSpeechLang = (code) => {
-    setSpeechLang(code)
-    try {
-      localStorage.setItem('anjani_ai_speech_lang', code)
-    } catch {
-      // ignore
-    }
-    setShowLangMenu(false)
-    const targetLang = SPEECH_LANGUAGES.find((l) => l.code === code) || { label: 'English' }
-    toast.success(`Voice set to ${targetLang.label}`, { id: 'voice-lang-toast', duration: 1500 })
-
-    if (isDictating) {
-      stopDictation()
-      setTimeout(() => {
-        startDictation(code)
-      }, 150)
-    }
-  }
-
   useEffect(() => {
+    if (!aiPrefillPrompt && !aiPrefillFile) return
     if (aiPrefillPrompt) {
       setInputMessage(aiPrefillPrompt)
     }
-  }, [aiPrefillPrompt])
-
-  useEffect(() => {
     if (aiPrefillFile) {
       setSelectedFile(aiPrefillFile)
-      setFilePreview(aiPrefillFile.dataUrl)
+      setFilePreview(aiPrefillFile.dataUrl || null)
       // Pure Auto mode: keep chips unselected so AI auto-detects from image content
       setIsClientMode(false)
       setIsSalesMode(false)
       setIsPaymentMode(false)
       setIsAccountsMode(false)
     }
-  }, [aiPrefillFile])
+    clearAiPrefill?.()
+  }, [aiPrefillPrompt, aiPrefillFile, clearAiPrefill])
 
   useEffect(() => {
     if (messagesContainerRef.current) {
@@ -1191,24 +1195,36 @@ export default function AiAssistantDrawer({
   }, [messages, loading])
 
   const handleFileSelect = async (e) => {
-    const file = e.target.files?.[0]
-    if (!file) return
+    const selectedList = Array.from(e.target.files || []).slice(0, 4)
+    if (selectedList.length === 0) return
 
     try {
-      toast.loading('Optimizing image tokens...', { id: 'compress-img' })
-      const processed = await processAiBillImage(file, 1024, 0.75)
+      toast.loading(
+        selectedList.length > 1
+          ? `Optimizing ${selectedList.length} documents...`
+          : 'Optimizing image tokens...',
+        { id: 'compress-img' },
+      )
+      const processedList = await Promise.all(
+        selectedList.map((f) => processAiBillImage(f, 1024, 0.75)),
+      )
       toast.dismiss('compress-img')
-      setSelectedFile(processed)
-      setFilePreview(processed.dataUrl)
+      const [first, ...rest] = processedList
+      setSelectedFile(first)
+      setExtraFiles(rest)
+      setFilePreview(first.dataUrl)
       // Reset chips to Pure Auto by default on file upload
       setIsClientMode(false)
       setIsSalesMode(false)
       setIsPaymentMode(false)
       setIsAccountsMode(false)
-      const label = processed.isAudio
-        ? 'Voice note'
-        : 'Document'
-      toast.success(`${label} ready (~${processed.sizeKb} KB)`)
+      if (processedList.length > 1) {
+        const totalKb = processedList.reduce((sum, p) => sum + (Number(p.sizeKb) || 0), 0)
+        toast.success(`${processedList.length} documents ready (~${totalKb} KB)`)
+      } else {
+        const label = first.isAudio ? 'Voice note' : 'Document'
+        toast.success(`${label} ready (~${first.sizeKb} KB)`)
+      }
     } catch (err) {
       toast.dismiss('compress-img')
       toast.error('Could not process media: ' + err.message)
@@ -2118,8 +2134,7 @@ export default function AiAssistantDrawer({
             deliveryTime: targetMsg.data.deliveryTime || targetMsg.data.time || '11:00',
           })
           const placedRecord = savedOrder || targetMsg.data
-          setPlacedOrders((prev) => ({ ...prev, [targetMsg.id]: placedRecord }))
-          markAiDraftPlaced?.(targetMsg.id, placedRecord)
+          recordPlacedOrder(targetMsg.id, placedRecord)
           setActiveChatbotFlow((prev) => (prev?.flow === 'order' ? null : prev))
           toast.success(`Order confirmed for ${targetMsg.data.clientName}!`)
           return true
@@ -2761,7 +2776,6 @@ export default function AiAssistantDrawer({
     // 3. If cancelling active flow
     if (chip.action === 'cancel') {
       setActiveChatbotFlow(null)
-      const menu = getMainMenuMessage()
       setMessages((prev) => [
         ...prev,
         {
@@ -2773,9 +2787,7 @@ export default function AiAssistantDrawer({
         {
           id: 'asst-' + (Date.now() + 1),
           sender: 'assistant',
-          text: `❌ Action cancelled.\n\n${menu.text}`,
-          chips: menu.chips,
-          isMainMenu: true,
+          text: '❌ Action cancelled.',
           timestamp: new Date(),
         },
       ])
@@ -2813,8 +2825,7 @@ export default function AiAssistantDrawer({
               .reverse()
               .find((m) => m.type === 'order_draft' && !getPlacedOrderForMsg(m.id))
             if (matchingDraft?.id) {
-              setPlacedOrders((prev) => ({ ...prev, [matchingDraft.id]: saveRes.result }))
-              markAiDraftPlaced?.(matchingDraft.id, saveRes.result)
+              recordPlacedOrder(matchingDraft.id, saveRes.result)
             }
           }
 
@@ -2846,7 +2857,6 @@ export default function AiAssistantDrawer({
           }
 
           setActiveChatbotFlow(null)
-          const menu = getMainMenuMessage()
           setMessages((prev) => [
             ...prev,
             {
@@ -2858,9 +2868,7 @@ export default function AiAssistantDrawer({
             {
               id: 'asst-' + (Date.now() + 1),
               sender: 'assistant',
-              text: `${saveRes.text}\n\n---\n${menu.text}`,
-              chips: menu.chips,
-              isMainMenu: true,
+              text: saveRes.text,
               timestamp: new Date(),
             },
           ])
@@ -2894,7 +2902,6 @@ export default function AiAssistantDrawer({
 
       if (nextStep?.cancelled) {
         setActiveChatbotFlow(null)
-        const menu = getMainMenuMessage()
         setMessages((prev) => [
           ...prev,
           {
@@ -2906,9 +2913,7 @@ export default function AiAssistantDrawer({
           {
             id: 'asst-' + (Date.now() + 1),
             sender: 'assistant',
-            text: `${nextStep.text}\n\n${menu.text}`,
-            chips: menu.chips,
-            isMainMenu: true,
+            text: nextStep.text,
             timestamp: new Date(),
           },
         ])
@@ -2962,11 +2967,9 @@ export default function AiAssistantDrawer({
               }
               const saveRes = await executeFlowSave('order', orderData, storeMethods)
               if (saveRes?.result && matchingDraft?.id) {
-                setPlacedOrders((prev) => ({ ...prev, [matchingDraft.id]: saveRes.result }))
-                markAiDraftPlaced?.(matchingDraft.id, saveRes.result)
+                recordPlacedOrder(matchingDraft.id, saveRes.result)
               }
               setActiveChatbotFlow(null)
-              const menu = getMainMenuMessage()
               setMessages((prev) => [
                 ...prev,
                 {
@@ -2978,9 +2981,8 @@ export default function AiAssistantDrawer({
                 {
                   id: 'asst-' + (Date.now() + 1),
                   sender: 'assistant',
-                  text: `${saveRes.text}\n\n---\n${menu.text}`,
-                  chips: menu.chips,
-                  isMainMenu: true,
+                  text: saveRes.text,
+                  chips: [{ label: 'View Orders', action: 'view_orders' }],
                   timestamp: new Date(),
                 },
               ])
@@ -3022,6 +3024,7 @@ export default function AiAssistantDrawer({
 
     const query = (customPrompt || inputMessage).trim()
     const filePayload = selectedFile
+    const extraFilePayloads = extraFiles
     const isSales = isSalesMode
     const isPayment = isPaymentMode
     const isClient = isClientMode
@@ -3059,11 +3062,10 @@ export default function AiAssistantDrawer({
         if (nextStep?.cancelled || nextStep?.invalidInput) {
           setActiveChatbotFlow(null)
           if (nextStep?.cancelled && /^(cancel|stop|exit|quit)$/i.test(lowerQ)) {
-            const menu = getMainMenuMessage()
             setMessages((prev) => [
               ...prev,
               { id: 'usr-' + Date.now(), sender: 'user', text: query, timestamp: new Date() },
-              { id: 'asst-' + (Date.now() + 1), sender: 'assistant', text: `${nextStep.text}\n\n${menu.text}`, chips: menu.chips, isMainMenu: true, timestamp: new Date() },
+              { id: 'asst-' + (Date.now() + 1), sender: 'assistant', text: nextStep.text, timestamp: new Date() },
             ])
             setInputMessage('')
             return
@@ -3243,6 +3245,93 @@ export default function AiAssistantDrawer({
         }
       }
 
+      // Direct local download for "Download receipt" / "Save receipt" referring to latest uploaded photo or draft
+      if (!filePayload && /^(?:download|save|export)\s+(?:this\s+|above\s+|the\s+|last\s+)?(?:receipt|bill|image|photo|screenshot)$/i.test(lowerQ)) {
+        const latestImg = uploadedImagesRef.current[uploadedImagesRef.current.length - 1]
+        if (latestImg?.base64) {
+          const mime = latestImg.mimeType || 'image/jpeg'
+          const fileName = latestImg.fileName || 'anjani-receipt.jpg'
+          try {
+            const link = document.createElement('a')
+            link.href = `data:${mime};base64,${latestImg.base64}`
+            link.download = fileName
+            document.body.appendChild(link)
+            link.click()
+            document.body.removeChild(link)
+          } catch (_dlErr) {
+            // ignore in headless test environments
+          }
+          setInputMessage('')
+          setMessages((prev) => [
+            ...prev,
+            { id: 'usr-' + Date.now(), sender: 'user', text: query, timestamp: new Date() },
+            {
+              id: 'asst-' + (Date.now() + 1),
+              sender: 'assistant',
+              text: `📥 Downloaded your uploaded receipt (**${fileName}**) ✓`,
+              followUps: ['Confirm & Log Entries', 'Check today expenses'],
+              timestamp: new Date(),
+            },
+          ])
+          return
+        }
+      }
+
+      // Handle "km?" or "start km 45210" on latest unconfirmed Fuel expense card
+      if (!filePayload) {
+        const latestFuelMsg = Array.isArray(messages)
+          ? [...messages]
+              .reverse()
+              .find(
+                (m) =>
+                  m.type === 'accounts_cash' &&
+                  m.data &&
+                  !processedSalesBatches[m.id] &&
+                  Array.isArray(m.data.entries) &&
+                  m.data.entries.some((e) => e.type === 'expense' && /fuel|petrol|diesel|transport/i.test(e.category || '')),
+              )
+          : null
+
+        if (latestFuelMsg) {
+          if (/^(?:km\??|odometer\??|reading\??)$/i.test(lowerQ)) {
+            setInputMessage('')
+            setMessages((prev) => [
+              ...prev,
+              { id: 'usr-' + Date.now(), sender: 'user', text: query, timestamp: new Date() },
+              {
+                id: 'asst-' + (Date.now() + 1),
+                sender: 'assistant',
+                text: '⛽ Enter the **Start KM** directly inside the **Odometer KM** box on the Fuel Expense card above, or type e.g. `"KM 45210"` to attach it before confirming.',
+                timestamp: new Date(),
+              },
+            ])
+            return
+          }
+          const kmUpdateMatch = lowerQ.match(/^(?:start\s*km|odometer(?:\s*km)?|km)\s*[:\-=]?\s*(\d{2,7})$/i)
+          if (kmUpdateMatch) {
+            const parsedKm = Number(kmUpdateMatch[1])
+            const fuelIdx = latestFuelMsg.data.entries.findIndex(
+              (e) => e.type === 'expense' && /fuel|petrol|diesel|transport/i.test(e.category || ''),
+            )
+            if (fuelIdx !== -1 && Number.isFinite(parsedKm)) {
+              handleUpdateAccountEntry(latestFuelMsg.id, fuelIdx, { startKm: parsedKm })
+              setInputMessage('')
+              setMessages((prev) => [
+                ...prev,
+                { id: 'usr-' + Date.now(), sender: 'user', text: query, timestamp: new Date() },
+                {
+                  id: 'asst-' + (Date.now() + 1),
+                  sender: 'assistant',
+                  text: `⛽ Updated **Odometer Start KM: ${parsedKm.toLocaleString('en-IN')}** on the Fuel Expense card above. Tap **Confirm & Log Entries** to save.`,
+                  timestamp: new Date(),
+                },
+              ])
+              return
+            }
+          }
+        }
+      }
+
       // Quick confirmation for pending expense draft (e.g. typing "confirm", "confirm expense", "record expense", "save expense", "haan")
       if (/^(confirm|confirm expense|record expense|save expense|yes confirm|haan|confirm kar do|confirm karo|save kar do)$/i.test(lowerQ)) {
         let unconfirmedExpenseDraft = null
@@ -3321,6 +3410,7 @@ export default function AiAssistantDrawer({
     setMessages(newMessages)
     setInputMessage('')
     setSelectedFile(null)
+    setExtraFiles([])
     setFilePreview(null)
     setIsSalesMode(false)
     setIsPaymentMode(false)
@@ -3477,6 +3567,15 @@ export default function AiAssistantDrawer({
         text: promptText,
         imageBase64: filePayload?.base64 || null,
         mimeType: filePayload?.mimeType || 'image/jpeg',
+        ...(filePayload?.base64 && extraFilePayloads.length > 0
+          ? {
+              attachments: [filePayload, ...extraFilePayloads].map((f) => ({
+                imageBase64: f.base64,
+                mimeType: f.mimeType || 'image/jpeg',
+                fileName: f.fileName || '',
+              })),
+            }
+          : {}),
         mode: apiMode,
         recentUploadedImages: !filePayload?.base64
           ? uploadedImagesRef.current.slice(-3).map((img) => ({
@@ -3635,7 +3734,18 @@ export default function AiAssistantDrawer({
 
       const initialFollowUps = extractCleanFollowUps(initialResData)
 
-      const runResponseDispatch = async (resData, setMessages, activeTurnFollowUps = [], hasReinspectedPrior = false) => {
+      const runResponseDispatch = async (resData, setMessages, activeTurnFollowUps = [], hasReinspectedPrior = false, isBatchItem = false) => {
+        if (resData?.type === 'batch_actions' && Array.isArray(resData.data?.actions) && resData.data.actions.length > 0) {
+          for (let idx = 0; idx < resData.data.actions.length; idx++) {
+            const actionItem = resData.data.actions[idx]
+            const stepFollowUps = idx === resData.data.actions.length - 1 ? activeTurnFollowUps : []
+            await runResponseDispatch(actionItem, setMessages, stepFollowUps, hasReinspectedPrior, true)
+            if (idx < resData.data.actions.length - 1) {
+              await new Promise((resolve) => setTimeout(resolve, 2))
+            }
+          }
+          return
+        }
         const turnFollowUps = activeTurnFollowUps
 
       const buildReceivePaymentMsg = (payData = {}, rawPayerOverride = null, withChips = false) => {
@@ -3963,11 +4073,6 @@ export default function AiAssistantDrawer({
         const rawSales = Array.isArray(salesData.sales) ? salesData.sales : []
 
         const enrichedSales = consolidateRetailSales(rawSales, clients, orders, aiMemories, salesData.summary)
-        const totalQty = enrichedSales.reduce(
-          (sum, s) => sum + (s.items || []).reduce((isum, it) => isum + Number(it.qty || 0), 0),
-          0
-        )
-        const totalAmt = enrichedSales.reduce((sum, s) => sum + Number(s.totalAmount || 0), 0)
 
         const batchId = 'batch-' + Date.now()
         setMessages((prev) => [
@@ -4007,8 +4112,6 @@ export default function AiAssistantDrawer({
                 }]
               : []
         ).filter((e) => e && Number(e.amount) > 0)
-        const totalAmt = rawEntries.reduce((sum, e) => sum + Number(e.amount || 0), 0)
-        const isOnlyExpense = rawEntries.length > 0 && rawEntries.every((e) => e.type === 'expense')
 
         const batchId = 'acct-' + Date.now()
         setMessages((prev) => [
@@ -5380,7 +5483,7 @@ export default function AiAssistantDrawer({
           toast.error('Failed to edit expense: ' + err.message)
         }
       } else if (resData.type === 'cancel_expense') {
-        const { amount, category, accountId, expenseId, isRecurring, reason } = resData.data || {}
+        const { amount, category, accountId, expenseId, isRecurring } = resData.data || {}
         const targetAmount = Number(amount) || 0
 
         if (isRecurring) {
@@ -5944,7 +6047,7 @@ export default function AiAssistantDrawer({
           ])
         }
       } else if (resData.type === 'cancel_transfer') {
-        const { amount, fromAccountId, toAccountId, reason } = resData.data || {}
+        const { amount, fromAccountId, reason } = resData.data || {}
         const numAmount = Number(amount) || 0
         try {
           const q = firestoreQuery(
@@ -6662,18 +6765,15 @@ export default function AiAssistantDrawer({
           return oDate === effectiveDate || (!oDate && effectiveDate === todayStr)
         })
 
-        let totalBoxes = 0
-        let grandTotalAmount = 0
-        activeOrders.forEach((o) => {
-          const items = Array.isArray(o.items) && o.items.length > 0
-            ? o.items
-            : [{ sku: o.sku || '200ml', qty: o.qty || 0, rate: o.rate || 0 }]
-          const orderQty = items.reduce((sum, it) => sum + (Number(it.qty) || 0), 0)
-          const orderAmount = typeof o.totalAmount === 'number' && o.totalAmount > 0
-            ? o.totalAmount
-            : items.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0)
-          totalBoxes += orderQty
-          grandTotalAmount += orderAmount
+        const {
+          rosterText,
+          totalBoxes,
+          grandTotalAmount,
+          orderedOrders,
+        } = buildDispatchRosterPlan(activeOrders, {
+          headerTitle: 'DELIVERY DISPATCH PLAN',
+          dateLabel: effectiveDate,
+          includeDeliveryContact: true,
         })
 
         // Dynamically resolve staff from staffList
@@ -6686,41 +6786,6 @@ export default function AiAssistantDrawer({
           : (matchedStaff?.mobile ? String(matchedStaff.mobile).replace(/\D/g, '').slice(-10) : '')
         const finalStaffName = matchedStaff?.name || (qStaff && qStaff !== 'all' ? staffName : '')
 
-        const separator = '━━━━━━━━━━━━━━━━━━━━'
-        let rosterText = `📋 *DELIVERY DISPATCH PLAN (${effectiveDate})*\n`
-        rosterText += `📦 Deliveries: ${activeOrders.length} | Boxes: ${totalBoxes} | Total: ₹${grandTotalAmount.toLocaleString('en-IN')}\n\n`
-        rosterText += `${separator}\n`
-
-        activeOrders.forEach((o, i) => {
-          const cName = o.clientName || o.name || 'Customer'
-          const cMobile = o.mobile || o.phone || 'N/A'
-          const cAddr = o.address || o.location || 'Address not specified'
-          const mapsUrl = o.mapLink || o.mapsUrl || ''
-          const items = Array.isArray(o.items) && o.items.length > 0
-            ? o.items
-            : [{ sku: o.sku || '200ml', qty: o.qty || 0, rate: o.rate || 0 }]
-          const itemsSummary = items.map((it) => `${it.qty} × ${it.sku || 'Anjani 200ml'}`).join(', ')
-          const orderAmount = typeof o.totalAmount === 'number' && o.totalAmount > 0
-            ? o.totalAmount
-            : items.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0)
-          const timeStr = o.time || o.deliveryTime || '11 AM'
-          const contactPerson = String(o.deliveryContactPerson || '').trim()
-
-          rosterText += `${i + 1}. *${cName}*\n`
-          if (contactPerson) {
-            rosterText += `👤 *Delivery Contact:* ${contactPerson}\n`
-          }
-          rosterText += `📱 *Mobile:* ${cMobile}\n`
-          rosterText += `📦 *Items:* ${itemsSummary}\n`
-          rosterText += `💰 *Amount:* ₹${orderAmount.toLocaleString('en-IN')}\n`
-          rosterText += `🕒 *Time:* ${timeStr}\n`
-          rosterText += `📍 *Address:* ${cAddr}\n`
-          if (mapsUrl) {
-            rosterText += `🗺️ *Map:* ${mapsUrl}\n`
-          }
-          rosterText += `${separator}\n`
-        })
-
         setMessages((prev) => [
           ...prev,
           {
@@ -6730,7 +6795,7 @@ export default function AiAssistantDrawer({
             type: 'dispatch_roster',
             data: {
               targetDate: effectiveDate,
-              orders: activeOrders,
+              orders: orderedOrders,
               totalBoxes,
               totalAmount: grandTotalAmount,
               staffName: finalStaffName,
@@ -6810,10 +6875,14 @@ export default function AiAssistantDrawer({
       } else if (resData.type === 'staff_advance') {
         const advData = resData.data || {}
         const availableStaff = getAvailableStaffDirectory()
+        const advDigits = String(advData.mobile || '').replace(/\D/g, '').slice(-10)
         const matchedStaff =
           resolveStaffMemberFromText(advData.staffName) ||
           resolveStaffMemberFromText(query) ||
           resolveStaffMemberFromText(advData.payeeName) ||
+          (advDigits.length === 10
+            ? availableStaff.find((s) => String(s.mobile || '').replace(/\D/g, '').slice(-10) === advDigits) || null
+            : null) ||
           (availableStaff.length === 1 ? availableStaff[0] : null)
         const amt = Number(advData.amount) || 0
         const srcAcc = advData.sourceAccountId || 'bank'
@@ -6834,6 +6903,7 @@ export default function AiAssistantDrawer({
               employeeId: matchedStaff?.id || '',
               staffName: matchedStaff?.name || advData.staffName || '',
               payeeName: advData.payeeName || '',
+              mobile: advData.mobile || matchedStaff?.mobile || '',
               amount: amt,
               sourceAccountId: srcAcc,
               date: advData.date || getIstTodayStr(),
@@ -7344,25 +7414,180 @@ export default function AiAssistantDrawer({
           ])
         }
       } else if (resData.type === 'update_date' || resData.type === 'update_time' || resData.type === 'edit_order' || resData.type === 'order_edit') {
-        const findActiveUnplacedOrderDraft = () => {
+        const normalizeClientKey = (val) => String(val || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+
+        const clientKeysMatch = (a, b) => {
+          const ka = normalizeClientKey(a)
+          const kb = normalizeClientKey(b)
+          return Boolean(ka && kb && (ka.includes(kb) || kb.includes(ka)))
+        }
+
+        const isDraftMsgUnplaced = (msgId) =>
+          Boolean(msgId) &&
+          !getPlacedOrderForMsg(msgId) &&
+          !completedActionsRef.current.has(`order:${msgId}`) &&
+          !inFlightActionsRef.current.has(`order:${msgId}`)
+
+        const findActiveUnplacedOrderDraft = (targetClientName = '', matchHints = {}) => {
+          const hintDate = String(matchHints?.targetDate || '').trim()
+          const hintQty = Number(matchHints?.qty) || 0
+          const hintLocation = String(matchHints?.location || '').trim().toLowerCase()
+
+          const buildCandidate = (m) => {
+            if (m.type === 'order_draft' && m.data && isDraftMsgUnplaced(m.id)) {
+              if (!targetClientName || !m.data.clientName || clientKeysMatch(m.data.clientName, targetClientName)) {
+                return { kind: 'order_draft', msgId: m.id, draft: m.data, fromFlowState: m.flowState || null }
+              }
+            }
+            if (
+              m.type === 'retail_sales' &&
+              m.data &&
+              !processedSalesBatches[m.id] &&
+              !completedActionsRef.current.has(`sales:${m.id}`) &&
+              !inFlightActionsRef.current.has(`sales:${m.id}`) &&
+              Array.isArray(m.data.sales) &&
+              m.data.sales.length > 0
+            ) {
+              if (targetClientName) {
+                const matchedIdx = m.data.sales.findIndex((s) =>
+                  clientKeysMatch(s.clientName || s.name, targetClientName)
+                )
+                if (matchedIdx >= 0) {
+                  return {
+                    kind: 'retail_sales',
+                    msgId: m.id,
+                    draft: m.data.sales[matchedIdx],
+                    batch: m.data,
+                    saleIndex: matchedIdx,
+                  }
+                }
+              } else {
+                return {
+                  kind: 'retail_sales',
+                  msgId: m.id,
+                  draft: m.data.sales[0],
+                  batch: m.data,
+                  saleIndex: m.data.sales.length === 1 ? 0 : -1,
+                }
+              }
+            }
+            if (m.flowState?.flow === 'order' && m.flowState.data && isDraftMsgUnplaced(m.id)) {
+              if (!targetClientName || !m.flowState.data.clientName || clientKeysMatch(m.flowState.data.clientName, targetClientName)) {
+                return { kind: 'order_draft', msgId: m.id, draft: m.flowState.data, fromFlowState: m.flowState }
+              }
+            }
+            return null
+          }
+
           if (Array.isArray(messages)) {
+            if (hintDate || hintQty || hintLocation) {
+              for (let i = messages.length - 1; i >= 0; i--) {
+                const candidate = buildCandidate(messages[i])
+                if (!candidate) continue
+                const d = candidate.draft || {}
+                const dDate = String(d.deliveryDate || d.date || '').trim()
+                const dQty = Number(d.totalQty || d.qty || d.items?.[0]?.qty || 0)
+                const dLoc = String(d.address || d.location || '').trim().toLowerCase()
+                const dateOk = !hintDate || dDate === hintDate
+                const qtyOk = !hintQty || dQty === hintQty
+                const locOk = !hintLocation || (dLoc && (dLoc.includes(hintLocation) || hintLocation.includes(dLoc)))
+                if (dateOk && qtyOk && locOk) {
+                  return candidate
+                }
+              }
+            }
             for (let i = messages.length - 1; i >= 0; i--) {
-              const m = messages[i]
-              if (m.type === 'order_draft' && m.data && !getPlacedOrderForMsg(m.id)) {
-                return { msgId: m.id, draft: m.data, fromFlowState: m.flowState || null }
-              }
-              if (m.flowState?.flow === 'order' && m.flowState.data) {
-                return { msgId: m.id, draft: m.flowState.data, fromFlowState: m.flowState }
-              }
+              const candidate = buildCandidate(messages[i])
+              if (candidate) return candidate
             }
           }
           if (activeChatbotFlow?.flow === 'order' && activeChatbotFlow.data) {
-            return { msgId: null, draft: activeChatbotFlow.data, fromFlowState: activeChatbotFlow }
+            if (!targetClientName || !activeChatbotFlow.data.clientName || clientKeysMatch(activeChatbotFlow.data.clientName, targetClientName)) {
+              return { kind: 'order_draft', msgId: null, draft: activeChatbotFlow.data, fromFlowState: activeChatbotFlow }
+            }
           }
           return null
         }
 
+        const buildPatchedRetailSalesBatch = (draftRef, patch = {}) => {
+          const batch = draftRef.batch || { sales: [] }
+          const sales = Array.isArray(batch.sales) ? batch.sales : []
+          const targetIdx = draftRef.saleIndex >= 0 ? draftRef.saleIndex : 0
+          const hasPatch = patch && Object.keys(patch).length > 0
+          if (!hasPatch) return batch
+          const updatedSales = sales.map((s, idx) => {
+            if (idx !== targetIdx) return s
+            const nextSale = { ...s }
+            if (patch.deliveryDate || patch.date) {
+              const dVal = String(patch.deliveryDate || patch.date)
+              nextSale.deliveryDate = dVal
+              nextSale.date = dVal
+            }
+            if (patch.deliveryTime || patch.time) {
+              nextSale.deliveryTime = String(patch.deliveryTime || patch.time)
+              nextSale.time = String(patch.time || patch.deliveryTime)
+            }
+            if (patch.address || patch.location) {
+              const locVal = String(patch.address || patch.location)
+              nextSale.address = locVal
+              nextSale.location = locVal
+            }
+            if (patch.mapLink !== undefined) nextSale.mapLink = String(patch.mapLink)
+            if (patch.deliveryContactPerson !== undefined) {
+              nextSale.deliveryContactPerson = String(patch.deliveryContactPerson || '').trim()
+            }
+            if (patch.qty !== undefined || patch.rate !== undefined || patch.sku) {
+              const baseItems =
+                Array.isArray(s.items) && s.items.length > 0
+                  ? [...s.items]
+                  : [{ sku: 'Anjani 200ml', qty: Number(s.totalQty || s.qty || 1), rate: 130, unit: 'Box' }]
+              const first = { ...baseItems[0] }
+              if (patch.sku) first.sku = String(patch.sku)
+              if (patch.qty !== undefined) first.qty = Number(patch.qty) || first.qty
+              if (patch.rate !== undefined) {
+                first.rate = Number(patch.rate) || first.rate
+                first.isExplicitRate = true
+              }
+              baseItems[0] = first
+              nextSale.items = baseItems
+              nextSale.totalQty = baseItems.reduce((sum, it) => sum + Number(it.qty || 0), 0)
+              nextSale.totalAmount = baseItems.reduce(
+                (sum, it) => sum + Number(it.qty || 0) * Number(it.rate || 0),
+                0
+              )
+            }
+            return nextSale
+          })
+          return { ...batch, sales: updatedSales }
+        }
+
         const applyDraftUpdateInPlace = (draftRef, patch, summaryLines = []) => {
+          if (draftRef.kind === 'retail_sales') {
+            const nextBatch = buildPatchedRetailSalesBatch(draftRef, patch)
+            const targetIdx = draftRef.saleIndex >= 0 ? draftRef.saleIndex : 0
+            const updatedSale = nextBatch.sales?.[targetIdx] || draftRef.draft || {}
+            const summaryBody =
+              summaryLines.length > 0
+                ? summaryLines.join('\n')
+                : `• Updated details for **${updatedSale.clientName || 'Customer'}**`
+            setMessages((prev) => {
+              const next = prev.map((m) =>
+                draftRef.msgId && m.id === draftRef.msgId ? { ...m, data: nextBatch } : m
+              )
+              return [
+                ...next,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: `✅ **Draft Updated for ${updatedSale.clientName || 'Customer'}**\n${summaryBody}\n\nTap **Confirm** on the card above or say **"Confirm order now"** when ready.`,
+                  type: 'draft_updated',
+                  data: { draftMsgId: draftRef.msgId || null },
+                  timestamp: new Date(),
+                },
+              ]
+            })
+            return
+          }
           const activeDraft = draftRef.draft || {}
           const currentQty = Number(
             patch.qty !== undefined
@@ -7461,18 +7686,27 @@ export default function AiAssistantDrawer({
                 const st = (o.status || '').toLowerCase()
                 return st !== 'cancelled' && st !== 'delivered' && o.isCancelled !== true
               })
-          // If the latest turn is an unconfirmed draft and user did not specify another client, keep editing that draft
-          const recentDraftRef = findActiveUnplacedOrderDraft()
+          // If an active unconfirmed draft matches this client (or latest turn is a draft / draft update), keep working on that draft
+          const recentDraftRef = findActiveUnplacedOrderDraft(targetClientName)
           const latestMsg = Array.isArray(messages) && messages.length > 0 ? messages[messages.length - 1] : null
-          if (
-            !includeInactive &&
+          const isExplicitDraftClientMatch = Boolean(
+            targetClientName &&
+              recentDraftRef &&
+              clientKeysMatch(recentDraftRef.draft?.clientName || recentDraftRef.draft?.name, targetClientName)
+          )
+          const isRecentDraftContext = Boolean(
             recentDraftRef &&
-            latestMsg &&
-            (latestMsg.id === recentDraftRef.msgId || latestMsg.type === 'order_draft' || latestMsg.type === 'order_draft_updated')
-          ) {
-            const draftName = String(recentDraftRef.draft?.clientName || '').toLowerCase().trim()
-            const qClient = String(targetClientName || '').toLowerCase().trim()
-            if (!qClient || !draftName || draftName.includes(qClient) || qClient.includes(draftName)) {
+              latestMsg &&
+              (latestMsg.id === recentDraftRef.msgId ||
+                latestMsg.data?.draftMsgId === recentDraftRef.msgId ||
+                latestMsg.type === 'order_draft' ||
+                latestMsg.type === 'order_draft_updated' ||
+                latestMsg.type === 'draft_updated' ||
+                /Draft Updated|Tap \*\*Confirm/i.test(String(latestMsg.text || '')))
+          )
+          if (!includeInactive && recentDraftRef && (isExplicitDraftClientMatch || isRecentDraftContext)) {
+            const draftName = recentDraftRef.draft?.clientName || recentDraftRef.draft?.name || ''
+            if (!targetClientName || !draftName || clientKeysMatch(draftName, targetClientName)) {
               return null
             }
           }
@@ -7512,7 +7746,7 @@ export default function AiAssistantDrawer({
         if (resData.type === 'update_date') {
           const { clientName, targetDate, targetDateLabel } = resData.data || {}
           const targetOrder = resolveTargetSavedOrder(clientName)
-          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft(clientName) : null
           if (draftRef && targetDate) {
             applyDraftUpdateInPlace(
               draftRef,
@@ -7556,7 +7790,7 @@ export default function AiAssistantDrawer({
         if (resData.type === 'update_time') {
           const { clientName, time } = resData.data || {}
           const targetOrder = resolveTargetSavedOrder(clientName)
-          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+          const draftRef = !targetOrder ? findActiveUnplacedOrderDraft(clientName) : null
           if (draftRef && time) {
             const normTime = normalizeTimeToHHmm(time, time)
             applyDraftUpdateInPlace(
@@ -7599,12 +7833,17 @@ export default function AiAssistantDrawer({
         }
 
         // edit_order / order_edit
-        const { clientName, changes, fieldToUpdate, newValue } = resData.data || {}
+        const { clientName, changes, fieldToUpdate, newValue, targetDate: editTargetDate } = resData.data || {}
         const isDeleteIntent =
           Boolean(resData.data?.deletePermanent) ||
           String(fieldToUpdate || '').toLowerCase().trim() === 'delete'
         const targetOrder = resolveTargetSavedOrder(clientName, { includeInactive: isDeleteIntent })
-        const draftRef = !targetOrder ? findActiveUnplacedOrderDraft() : null
+        const draftMatchHints = {
+          targetDate: editTargetDate || '',
+          qty: resData.data?.updates?.qty || 0,
+          location: resData.data?.updates?.location || resData.data?.updates?.address || '',
+        }
+        const draftRef = !targetOrder ? findActiveUnplacedOrderDraft(clientName, draftMatchHints) : null
 
         if (!targetOrder && draftRef) {
           const activeOrderDraft = draftRef.draft
@@ -7635,16 +7874,16 @@ export default function AiAssistantDrawer({
           }
 
           if (incoming.status === 'cancelled') {
+            if (draftRef.kind === 'retail_sales' && draftRef.msgId) {
+              setProcessedSalesBatches((prev) => ({ ...prev, [draftRef.msgId]: true }))
+            }
             setActiveChatbotFlow(null)
-            const menu = getMainMenuMessage()
             setMessages((prev) => [
               ...prev,
               {
-                id: 'asst-' + Date.now(),
+                id: nextMsgId('asst'),
                 sender: 'assistant',
-                text: `❌ Order draft for **${activeOrderDraft.clientName || 'Customer'}** has been cancelled.\n\n${menu.text}`,
-                chips: menu.chips,
-                isMainMenu: true,
+                text: `❌ Order draft for **${activeOrderDraft.clientName || 'Customer'}** has been cancelled.`,
                 timestamp: new Date(),
               },
             ])
@@ -7694,48 +7933,136 @@ export default function AiAssistantDrawer({
           }
 
           if (incoming.status === 'Confirmed') {
-            const currentQty = Number(patch.qty ?? activeOrderDraft.qty ?? activeOrderDraft.totalQty ?? activeOrderDraft.items?.[0]?.qty ?? 30)
-            const currentRate = Number(patch.rate ?? activeOrderDraft.rate ?? activeOrderDraft.items?.[0]?.rate ?? 130)
-            const rawCurrentSku = patch.sku || activeOrderDraft.sku || activeOrderDraft.items?.[0]?.sku || 'Anjani 200ml'
-            const currentSku = (findMatchingSku(rawCurrentSku).sku || getSkuMeta(rawCurrentSku)).label
-            const updatedDraft = {
-              ...activeOrderDraft,
-              ...patch,
-              qty: currentQty,
-              totalQty: currentQty,
-              rate: currentRate,
-              sku: currentSku,
-              totalAmount: currentQty * currentRate,
-              items: [{ sku: currentSku, qty: currentQty, rate: currentRate }],
+            if (draftRef.kind === 'retail_sales') {
+              const nextBatch = buildPatchedRetailSalesBatch(draftRef, patch)
+              if (draftRef.msgId && Object.keys(patch).length > 0) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === draftRef.msgId ? { ...m, data: nextBatch } : m))
+                )
+              }
+              const confirmedOk = await handleConfirmRetailSales(draftRef.msgId, nextBatch)
+              if (confirmedOk) {
+                const salesRows = Array.isArray(nextBatch.sales) ? nextBatch.sales : []
+                const targetIdx = draftRef.saleIndex >= 0 ? draftRef.saleIndex : 0
+                const primarySale = salesRows[targetIdx] || activeOrderDraft
+                const totalQty = salesRows.reduce((sum, s) => sum + Number(s.totalQty || s.qty || 0), 0)
+                const totalAmount = salesRows.reduce((sum, s) => sum + Number(s.totalAmount || 0), 0)
+                const confirmText =
+                  salesRows.length <= 1
+                    ? `✅ **Order Confirmed for ${primarySale?.clientName || clientName || 'Customer'}!**\n• Quantity: **${totalQty} boxes**\n• Total: **₹${totalAmount.toLocaleString('en-IN')}**\n\nEditable anytime in the **Orders** tab.`
+                    : `✅ **Confirmed ${salesRows.length} Orders!**\n• Total Quantity: **${totalQty} boxes**\n• Total: **₹${totalAmount.toLocaleString('en-IN')}**`
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: nextMsgId('asst'),
+                    sender: 'assistant',
+                    text: confirmText,
+                    chips: [{ label: 'View Orders', action: 'view_orders' }],
+                    timestamp: new Date(),
+                  },
+                ])
+              }
+              return
             }
-            const saveRes = await executeFlowSave('order', updatedDraft, {
-              addOrder,
-              addPayment,
-              addExpense,
-              recordAccountTransfer,
-              recordStaffAdvance,
-              addStaffJob,
-              sendStaffJobFollowUp,
-              jobs,
-            })
-            if (draftRef.msgId && saveRes?.result) {
-              setPlacedOrders((prev) => ({ ...prev, [draftRef.msgId]: saveRes.result }))
-              markAiDraftPlaced?.(draftRef.msgId, saveRes.result)
+
+            const confirmSingleOrderDraftRef = async (refItem, extraPatch = {}, withFollowUps = false) => {
+              const itemDraft = refItem.draft || {}
+              const hasItemPatch =
+                extraPatch.qty !== undefined ||
+                extraPatch.rate !== undefined ||
+                Boolean(extraPatch.sku)
+              const hasMultiItems = Array.isArray(itemDraft.items) && itemDraft.items.length > 0 && !hasItemPatch
+              const currentQty = Number(extraPatch.qty ?? itemDraft.qty ?? itemDraft.totalQty ?? itemDraft.items?.[0]?.qty ?? 30)
+              const currentRate = Number(extraPatch.rate ?? itemDraft.rate ?? itemDraft.items?.[0]?.rate ?? 130)
+              const rawCurrentSku = extraPatch.sku || itemDraft.sku || itemDraft.items?.[0]?.sku || 'Anjani 200ml'
+              const currentSku = (findMatchingSku(rawCurrentSku).sku || getSkuMeta(rawCurrentSku)).label
+              const updatedDraft = {
+                ...itemDraft,
+                ...extraPatch,
+                qty: hasMultiItems ? Number(itemDraft.totalQty || itemDraft.qty || currentQty) : currentQty,
+                totalQty: hasMultiItems ? Number(itemDraft.totalQty || itemDraft.qty || currentQty) : currentQty,
+                rate: currentRate,
+                sku: currentSku,
+                totalAmount: hasMultiItems
+                  ? Number(itemDraft.totalAmount) || itemDraft.items.reduce((s, it) => s + (Number(it.qty) || 0) * (Number(it.rate) || 0), 0)
+                  : currentQty * currentRate,
+                items: hasMultiItems ? itemDraft.items : [{ sku: currentSku, qty: currentQty, rate: currentRate }],
+              }
+              const draftLockKey = refItem.msgId
+                ? `order:${refItem.msgId}`
+                : `order:flow:${itemDraft.clientId || itemDraft.clientName || Date.now()}`
+              let savedResult = null
+              const didSave = await runIdempotentAction(
+                draftLockKey,
+                async () => {
+                  const saveRes = await executeFlowSave('order', updatedDraft, {
+                    addOrder,
+                    addPayment,
+                    addExpense,
+                    recordAccountTransfer,
+                    recordStaffAdvance,
+                    addStaffJob,
+                    sendStaffJobFollowUp,
+                    jobs,
+                  })
+                  if (!saveRes?.result) return false
+                  savedResult = saveRes
+                  if (refItem.msgId) {
+                    recordPlacedOrder(refItem.msgId, saveRes.result)
+                  }
+                  return true
+                },
+                { alreadyDone: Boolean(refItem.msgId && getPlacedOrderForMsg(refItem.msgId)) },
+              )
+              if (didSave && savedResult) {
+                setMessages((prev) => [
+                  ...prev,
+                  {
+                    id: nextMsgId('asst'),
+                    sender: 'assistant',
+                    text: savedResult.text,
+                    chips: [{ label: 'View Orders', action: 'view_orders' }],
+                    ...(withFollowUps && turnFollowUps.length > 0 ? { followUps: turnFollowUps } : {}),
+                    timestamp: new Date(),
+                  },
+                ])
+                return true
+              }
+              return false
+            }
+
+            const wantsConfirmAllDrafts =
+              !isBatchItem && Boolean(resData.data?.confirmAll)
+
+            const draftsToConfirm = [draftRef]
+            if (wantsConfirmAllDrafts && Array.isArray(messages)) {
+              const seenIds = new Set(draftRef.msgId ? [draftRef.msgId] : [])
+              for (let i = messages.length - 1; i >= 0; i--) {
+                const m = messages[i]
+                if (!m || seenIds.has(m.id)) continue
+                if (m.type === 'order_draft' && m.data && isDraftMsgUnplaced(m.id)) {
+                  if (!clientName || !m.data.clientName || clientKeysMatch(m.data.clientName, clientName)) {
+                    seenIds.add(m.id)
+                    draftsToConfirm.unshift({ kind: 'order_draft', msgId: m.id, draft: m.data, fromFlowState: m.flowState || null })
+                  }
+                }
+              }
+            }
+
+            let confirmedCount = 0
+            for (let dIdx = 0; dIdx < draftsToConfirm.length; dIdx++) {
+              const refItem = draftsToConfirm[dIdx]
+              const isLast = dIdx === draftsToConfirm.length - 1
+              const ok = await confirmSingleOrderDraftRef(refItem, dIdx === draftsToConfirm.length - 1 ? patch : {}, isLast)
+              if (ok) confirmedCount++
             }
             setActiveChatbotFlow(null)
-            const menu = getMainMenuMessage()
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: 'asst-' + Date.now(),
-                sender: 'assistant',
-                text: `${saveRes.text}\n\n---\n${menu.text}`,
-                chips: menu.chips,
-                isMainMenu: true,
-                timestamp: new Date(),
-              },
-            ])
-            toast.success('Order booked and saved!', { icon: '✅' })
+            if (confirmedCount > 0) {
+              toast.success(
+                confirmedCount > 1 ? `${confirmedCount} orders booked and saved!` : 'Order booked and saved!',
+                { icon: '✅' },
+              )
+            }
             return
           }
 
@@ -8259,9 +8586,9 @@ export default function AiAssistantDrawer({
 
         const istTodayFallback = getIstTodayStr()
         const fallbackSkuMeta = findMatchingSku(draftData.sku || 'Anjani 200ml').sku || getSkuMeta(draftData.sku || 'Anjani 200ml')
-        const resolveClientItemRate = (skuLabel, explicitRate) => {
-          if (Number(explicitRate) > 0) return Number(explicitRate)
-          if (Number(draftData.rate) > 0) return Number(draftData.rate)
+        const resolveClientItemRate = (skuLabel, explicitRate, isExplicitFlag) => {
+          if (isExplicitFlag !== false && Number(explicitRate) > 0) return Number(explicitRate)
+          if (draftData.isExplicitRate !== false && isExplicitFlag !== false && Number(draftData.rate) > 0) return Number(draftData.rate)
           if (clientMatch?.skuRates && Number(clientMatch.skuRates[skuLabel]) > 0) {
             return Number(clientMatch.skuRates[skuLabel])
           }
@@ -8273,11 +8600,11 @@ export default function AiAssistantDrawer({
         const rawItems =
           Array.isArray(draftData.items) && draftData.items.length > 0
             ? draftData.items
-            : [{ sku: fallbackSkuMeta.label, qty: Number(draftData.qty) || 10, rate: draftData.rate }]
+            : [{ sku: fallbackSkuMeta.label, qty: Number(draftData.qty) || 10, rate: draftData.rate, isExplicitRate: draftData.isExplicitRate }]
         const normalizedOrderItems = rawItems.map((it) => {
           const meta = findMatchingSku(it.sku || draftData.sku || 'Anjani 200ml').sku || getSkuMeta(it.sku || draftData.sku || 'Anjani 200ml')
           const qtyVal = Number(it.qty) || Number(draftData.qty) || 10
-          const rateVal = resolveClientItemRate(meta.label, it.rate)
+          const rateVal = resolveClientItemRate(meta.label, it.rate, it.isExplicitRate)
           return {
             ...it,
             sku: meta.label,
@@ -8289,20 +8616,21 @@ export default function AiAssistantDrawer({
         })
         const primarySkuLabel = normalizedOrderItems[0]?.sku || fallbackSkuMeta.label
         const totalOrderQty = normalizedOrderItems.reduce((s, it) => s + Number(it.qty || 0), 0)
-        const primaryOrderRate = Number(normalizedOrderItems[0]?.rate) || resolveClientItemRate(primarySkuLabel, draftData.rate)
+        const primaryOrderRate = Number(normalizedOrderItems[0]?.rate) || resolveClientItemRate(primarySkuLabel, draftData.rate, draftData.isExplicitRate)
         const totalOrderAmt = normalizedOrderItems.reduce(
           (s, it) => s + (Number(it.qty || 0) * Number(it.rate || primaryOrderRate)),
           0,
         )
 
+        const resolvedOrderTime = normalizeDeliveryTime(draftData.deliveryTime || draftData.time)
         const draftOrder = {
           clientId: clientMatch?.id || '',
           clientName: clientMatch?.displayName || clientMatch?.name || draftData.clientName || 'Customer',
           mobile: clientMatch?.mobile || draftData.mobile || '',
           date: draftData.deliveryDate || draftData.date || istTodayFallback,
           deliveryDate: draftData.deliveryDate || draftData.date || istTodayFallback,
-          time: draftData.time || '11 AM',
-          deliveryTime: draftData.time || '11 AM',
+          time: resolvedOrderTime,
+          deliveryTime: resolvedOrderTime,
           location: resolvedOrderLocation,
           address: resolvedOrderAddress,
           deliveryContactPerson: String(
@@ -8334,6 +8662,8 @@ export default function AiAssistantDrawer({
             rate: Number(draftOrder.rate || draftOrder.items?.[0]?.rate || 130),
             date: draftOrder.deliveryDate || draftOrder.date,
             deliveryDate: draftOrder.deliveryDate || draftOrder.date,
+            time: draftOrder.time,
+            deliveryTime: draftOrder.deliveryTime,
             address: draftOrder.address || draftOrder.location || 'Vadodara',
             location: draftOrder.location || draftOrder.address || 'Vadodara',
             deliveryContactPerson: draftOrder.deliveryContactPerson || '',
@@ -8350,7 +8680,7 @@ export default function AiAssistantDrawer({
         setMessages((prev) => [
           ...prev,
           {
-            id: 'asst-' + Date.now(),
+            id: nextMsgId('asst'),
             sender: 'assistant',
             text: resData.text || `📦 **Drafted Order for ${draftOrder.clientName}**`,
             type: 'order_draft',
@@ -9354,6 +9684,295 @@ export default function AiAssistantDrawer({
             timestamp: new Date(),
           },
         ])
+      } else if (resData.type === 'update_draft') {
+        const draftReq = resData.data || {}
+        const reqType = String(draftReq.draftType || 'any')
+        const targetIdx = typeof draftReq.targetIndex === 'number' ? draftReq.targetIndex : -1
+        const updates = draftReq.updates && typeof draftReq.updates === 'object' ? draftReq.updates : {}
+        const cleanUpdates = Object.fromEntries(
+          Object.entries(updates).filter(([, v]) => v !== undefined && v !== null && v !== '')
+        )
+
+        let targetDraftMsg = null
+        if (Array.isArray(messages)) {
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const m = messages[i]
+            if (!isUnconfirmedDraftMsg(m)) continue
+            if (reqType !== 'any' && m.type !== reqType) continue
+            targetDraftMsg = m
+            break
+          }
+        }
+
+        if (!targetDraftMsg) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: 'asst-' + Date.now(),
+              sender: 'assistant',
+              text: '⚠️ No active unconfirmed draft card was found to update. If you already saved it, please ask to edit the saved order or client.',
+              modelUsed: resData.modelUsed,
+              timestamp: new Date(),
+            },
+          ])
+        } else {
+          const nextNameRaw = cleanUpdates.clientName || cleanUpdates.name
+          const nextName = nextNameRaw ? ensureEnglishText(String(nextNameRaw).trim()) : ''
+          const wantsConfirm =
+            String(cleanUpdates.status || '').toLowerCase() === 'confirmed' ||
+            cleanUpdates.confirm === true
+          let updatedRetailBatch = null
+          if (targetDraftMsg.type === 'retail_sales' && Array.isArray(targetDraftMsg.data?.sales)) {
+            const updatedSales = targetDraftMsg.data.sales.map((s, idx) => {
+              if (targetIdx >= 0 && idx !== targetIdx) return s
+              const nextSale = { ...s }
+              if (nextName) {
+                nextSale.clientName = nextName
+                const matched = findMatchingClient(nextName, clients)
+                if (matched?.id) {
+                  nextSale.clientId = matched.id
+                  nextSale.isMatched = true
+                } else {
+                  nextSale.clientId = null
+                  nextSale.isMatched = false
+                }
+              }
+              if (cleanUpdates.mobile) nextSale.mobile = String(cleanUpdates.mobile)
+              if (cleanUpdates.address || cleanUpdates.location) {
+                const nextAddr = ensureEnglishText(String(cleanUpdates.address || cleanUpdates.location))
+                nextSale.address = nextAddr
+                nextSale.location = nextAddr
+              }
+              if (cleanUpdates.deliveryContactPerson) {
+                nextSale.deliveryContactPerson = ensureEnglishText(String(cleanUpdates.deliveryContactPerson))
+              }
+              if (cleanUpdates.paymentMode) nextSale.paymentMode = String(cleanUpdates.paymentMode).toLowerCase()
+              if (cleanUpdates.deliveryDate) {
+                nextSale.deliveryDate = String(cleanUpdates.deliveryDate)
+                nextSale.date = String(cleanUpdates.deliveryDate)
+              }
+              if (cleanUpdates.deliveryTime) {
+                const normSaleTime = normalizeDeliveryTime(String(cleanUpdates.deliveryTime))
+                nextSale.deliveryTime = normSaleTime
+                nextSale.time = normSaleTime
+              }
+              if (cleanUpdates.notes) nextSale.notes = ensureEnglishText(String(cleanUpdates.notes))
+              if (cleanUpdates.mapLink) nextSale.mapLink = String(cleanUpdates.mapLink)
+              if (cleanUpdates.qty !== undefined || cleanUpdates.rate !== undefined || cleanUpdates.sku) {
+                const baseItems = Array.isArray(s.items) && s.items.length > 0 ? [...s.items] : [{ sku: 'Anjani 200ml', qty: s.totalQty || 1, rate: 130, unit: 'Box' }]
+                const first = { ...baseItems[0] }
+                if (cleanUpdates.sku) first.sku = (findMatchingSku(cleanUpdates.sku).sku || getSkuMeta(cleanUpdates.sku)).label
+                if (cleanUpdates.qty !== undefined) first.qty = Number(cleanUpdates.qty) || first.qty
+                if (cleanUpdates.rate !== undefined) {
+                  first.rate = Number(cleanUpdates.rate) || first.rate
+                  first.isExplicitRate = true
+                }
+                baseItems[0] = first
+                nextSale.items = baseItems
+                nextSale.totalQty = baseItems.reduce((sum, it) => sum + Number(it.qty || 0), 0)
+                nextSale.totalAmount = baseItems.reduce((sum, it) => sum + (Number(it.qty || 0) * Number(it.rate || 0)), 0)
+              }
+              return nextSale
+            })
+            updatedRetailBatch = { ...targetDraftMsg.data, sales: updatedSales }
+          }
+          let updatedOrderDraftMsg = null
+          let nextOrderFlowStateForDraft = null
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== targetDraftMsg.id || !m.data) return m
+              if (m.type === 'retail_sales' && updatedRetailBatch) {
+                return { ...m, data: updatedRetailBatch }
+              }
+              if (m.type === 'accounts_cash' && Array.isArray(m.data.entries)) {
+                const updatedEntries = m.data.entries.map((e, idx) => {
+                  if (targetIdx >= 0 && idx !== targetIdx) return e
+                  return {
+                    ...e,
+                    ...(nextName ? { clientName: nextName } : {}),
+                    ...(cleanUpdates.amount !== undefined ? { amount: Number(cleanUpdates.amount) || e.amount } : {}),
+                    ...(cleanUpdates.category ? { category: String(cleanUpdates.category) } : {}),
+                    ...(cleanUpdates.accountId ? { accountId: String(cleanUpdates.accountId) } : {}),
+                    ...(cleanUpdates.notes ? { notes: ensureEnglishText(String(cleanUpdates.notes)) } : {}),
+                  }
+                })
+                return { ...m, data: { ...m.data, entries: updatedEntries } }
+              }
+              const nextData = { ...m.data }
+              if (m.type === 'staff_advance') {
+                const staffHint = cleanUpdates.staffName || nextName
+                if (staffHint) {
+                  const matchedSt = resolveStaffMemberFromText(String(staffHint))
+                  nextData.staffName = matchedSt?.name || ensureEnglishText(String(staffHint))
+                  if (matchedSt?.id) nextData.employeeId = matchedSt.id
+                }
+                if (cleanUpdates.payeeName) nextData.payeeName = ensureEnglishText(String(cleanUpdates.payeeName))
+                if (cleanUpdates.sourceAccountId || cleanUpdates.accountId) {
+                  nextData.sourceAccountId = String(cleanUpdates.sourceAccountId || cleanUpdates.accountId)
+                }
+                if (cleanUpdates.date) nextData.date = String(cleanUpdates.date)
+                if (cleanUpdates.utr) nextData.utr = String(cleanUpdates.utr)
+                if (cleanUpdates.amount !== undefined) nextData.amount = Number(cleanUpdates.amount) || nextData.amount
+                if (cleanUpdates.notes) nextData.note = ensureEnglishText(String(cleanUpdates.notes))
+                if (cleanUpdates.mobile) nextData.mobile = String(cleanUpdates.mobile)
+                return { ...m, data: nextData }
+              }
+              let matchedDraftClient = null
+              if (nextName) {
+                if (m.type === 'create_client') nextData.name = nextName
+                else if (m.type === 'receive_payment') {
+                  nextData.payerName = nextName
+                  const matched = findMatchingClient(nextName, clients)
+                  if (matched?.id) {
+                    nextData.clientId = matched.id
+                    nextData.clientName = matched.name
+                  }
+                } else {
+                  nextData.clientName = nextName
+                  matchedDraftClient = findMatchingClient(nextName, clients)?.client || null
+                  if (matchedDraftClient?.id) {
+                    nextData.clientId = matchedDraftClient.id
+                    nextData.clientName = matchedDraftClient.displayName || matchedDraftClient.name
+                    if (!cleanUpdates.mobile && matchedDraftClient.mobile) nextData.mobile = matchedDraftClient.mobile
+                  }
+                }
+              } else if (m.type === 'order_draft') {
+                matchedDraftClient = (nextData.clientId && (clients || []).find((c) => c.id === nextData.clientId)) ||
+                  (nextData.clientName ? findMatchingClient(nextData.clientName, clients)?.client : null)
+              }
+              if (cleanUpdates.mobile) nextData.mobile = String(cleanUpdates.mobile)
+              if (cleanUpdates.address || cleanUpdates.location) {
+                const nextAddr = ensureEnglishText(String(cleanUpdates.address || cleanUpdates.location))
+                nextData.address = nextAddr
+                if (m.type === 'order_draft' || m.type === 'create_client') nextData.location = nextAddr
+              }
+              if (cleanUpdates.deliveryContactPerson) {
+                nextData.deliveryContactPerson = ensureEnglishText(String(cleanUpdates.deliveryContactPerson))
+              }
+              if (cleanUpdates.paymentMode) nextData.paymentMode = String(cleanUpdates.paymentMode).toLowerCase()
+              if (cleanUpdates.date && m.type === 'receive_payment') nextData.date = String(cleanUpdates.date)
+              if (cleanUpdates.utr && m.type === 'receive_payment') nextData.utr = String(cleanUpdates.utr)
+              if (cleanUpdates.accountId && m.type === 'receive_payment') nextData.accountId = String(cleanUpdates.accountId)
+              if (cleanUpdates.deliveryDate) {
+                nextData.deliveryDate = String(cleanUpdates.deliveryDate)
+                nextData.date = String(cleanUpdates.deliveryDate)
+              }
+              if (cleanUpdates.deliveryTime) {
+                const normOrderTime = normalizeDeliveryTime(String(cleanUpdates.deliveryTime))
+                nextData.deliveryTime = normOrderTime
+                nextData.time = normOrderTime
+              }
+              if (m.type === 'order_draft' && (cleanUpdates.qty !== undefined || cleanUpdates.rate !== undefined || cleanUpdates.sku || matchedDraftClient)) {
+                const baseItems = Array.isArray(nextData.items) && nextData.items.length > 0
+                  ? [...nextData.items]
+                  : [{ sku: nextData.sku || 'Anjani 200ml', qty: Number(nextData.qty) || 1, rate: Number(nextData.rate) || 130 }]
+                const first = { ...baseItems[0] }
+                if (cleanUpdates.sku) first.sku = (findMatchingSku(cleanUpdates.sku).sku || getSkuMeta(cleanUpdates.sku)).label
+                if (cleanUpdates.qty !== undefined) first.qty = Number(cleanUpdates.qty) || first.qty
+                if (cleanUpdates.rate !== undefined) {
+                  first.rate = Number(cleanUpdates.rate) || first.rate
+                  first.isExplicitRate = true
+                } else if ((cleanUpdates.sku || nextName) && first.isExplicitRate !== true && matchedDraftClient) {
+                  const masterSkuRate = Number(matchedDraftClient.skuRates?.[first.sku] ?? matchedDraftClient.rate ?? 0)
+                  if (masterSkuRate > 0) first.rate = masterSkuRate
+                }
+                first.amount = (Number(first.qty) || 0) * (Number(first.rate) || 0)
+                baseItems[0] = first
+                nextData.items = baseItems
+                nextData.sku = first.sku
+                nextData.qty = baseItems.reduce((sum, it) => sum + Number(it.qty || 0), 0)
+                nextData.totalQty = nextData.qty
+                nextData.rate = Number(first.rate) || nextData.rate
+                nextData.totalAmount = baseItems.reduce((sum, it) => sum + (Number(it.qty || 0) * Number(it.rate || 0)), 0)
+              } else {
+                if (cleanUpdates.qty !== undefined) nextData.qty = Number(cleanUpdates.qty) || nextData.qty
+                if (cleanUpdates.rate !== undefined) nextData.rate = Number(cleanUpdates.rate) || nextData.rate
+              }
+              if (cleanUpdates.amount !== undefined) nextData.amount = Number(cleanUpdates.amount) || nextData.amount
+              if (cleanUpdates.notes) nextData.notes = ensureEnglishText(String(cleanUpdates.notes))
+              if (cleanUpdates.mapLink) nextData.mapLink = String(cleanUpdates.mapLink)
+              if (m.type === 'order_draft') {
+                const syncedFlowState = {
+                  ...(m.flowState || { flow: 'order', step: 'confirm', isConfirmation: true }),
+                  data: {
+                    ...(m.flowState?.data || {}),
+                    clientId: nextData.clientId,
+                    clientName: nextData.clientName,
+                    sku: nextData.sku,
+                    qty: nextData.totalQty || nextData.qty,
+                    rate: nextData.rate,
+                    date: nextData.deliveryDate || nextData.date,
+                    deliveryDate: nextData.deliveryDate || nextData.date,
+                    time: nextData.time || nextData.deliveryTime || '11 AM',
+                    deliveryTime: nextData.deliveryTime || nextData.time || '11 AM',
+                    address: nextData.address || nextData.location || 'Vadodara',
+                    location: nextData.location || nextData.address || 'Vadodara',
+                    deliveryContactPerson: nextData.deliveryContactPerson || '',
+                    mapLink: nextData.mapLink || '',
+                    mobile: nextData.mobile || '',
+                    items: nextData.items,
+                  },
+                }
+                nextOrderFlowStateForDraft = syncedFlowState
+                updatedOrderDraftMsg = { ...m, data: nextData, flowState: syncedFlowState }
+                return updatedOrderDraftMsg
+              }
+              return { ...m, data: nextData }
+            })
+          )
+          if (nextOrderFlowStateForDraft) {
+            setActiveChatbotFlow((prev) =>
+              prev?.flow === 'order' ? { ...prev, data: nextOrderFlowStateForDraft.data } : prev
+            )
+          }
+          if (wantsConfirm && updatedRetailBatch) {
+            const confirmedOk = await handleConfirmRetailSales(targetDraftMsg.id, updatedRetailBatch)
+            if (confirmedOk) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: resData.text || `✅ **Order Confirmed!** Created confirmed order(s) in the **Orders** tab.`,
+                  chips: [{ label: 'View Orders', action: 'view_orders' }],
+                  modelUsed: resData.modelUsed,
+                  timestamp: new Date(),
+                },
+              ])
+            }
+          } else if (wantsConfirm && updatedOrderDraftMsg) {
+            const confirmedOk = await confirmOrderDraftMsg(updatedOrderDraftMsg)
+            if (confirmedOk) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: 'asst-' + Date.now(),
+                  sender: 'assistant',
+                  text: resData.text || `✅ **Order Confirmed!** Created confirmed order in the **Orders** tab.`,
+                  chips: [{ label: 'View Orders', action: 'view_orders' }],
+                  modelUsed: resData.modelUsed,
+                  timestamp: new Date(),
+                },
+              ])
+            }
+          } else {
+            const changedSummary = Object.entries(cleanUpdates)
+              .map(([k, v]) => `**${k}** → **${v}**`)
+              .join(', ')
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: 'asst-' + Date.now(),
+                sender: 'assistant',
+                text: resData.text || `✅ **Draft Updated**\n\nUpdated ${changedSummary || 'details'} on your draft card above. Tap **Confirm** when ready.`,
+                type: 'draft_updated',
+                data: { draftMsgId: targetDraftMsg.id },
+                modelUsed: resData.modelUsed,
+                timestamp: new Date(),
+              },
+            ])
+          }
+        }
       } else if (resData.type === 'chat_reply') {
         const isPureGreeting = !query || /^(?:hi|hello|hey|namaste|kem cho|su che|good (?:morning|afternoon|evening))[\s!?.]*$/i.test(String(query).trim())
         const fallbackChatText = isPureGreeting
@@ -9374,12 +9993,34 @@ export default function AiAssistantDrawer({
           },
         ])
       } else {
+        const reason = resData.data?.reason ? String(resData.data.reason).trim() : ''
+        const problemStatement =
+          [
+            resData.data?.problemStatement || (query ? `User Query: ${query}` : 'Unsupported AI request'),
+            reason ? `Reason: ${reason}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(problemStatement).catch(() => {})
+        }
+        setFeedbackType('general')
+        setFeedbackText(problemStatement)
+        setFeedbackSnippet(resData.text || reason || query || '')
+        setShowFeedbackModal(true)
         setMessages((prev) => [
           ...prev,
           {
             id: 'asst-' + Date.now(),
             sender: 'assistant',
-            text: resData.text || "I've processed your request.",
+            text:
+              resData.text ||
+              `⚠️ **Beyond Current Capabilities**\n\n${reason ? `**Reason:** ${reason}\n\n` : ''}This is beyond my current capabilities. I have copied the problem statement to your clipboard and opened the feedback form so you can submit it.`,
+            type: 'feedback_status',
+            chips: [
+              { label: 'Submit Feedback', action: 'open_feedback_modal' },
+              { label: 'Check Queue', action: 'manual_feedback_check' },
+            ],
             modelUsed: resData.modelUsed,
             timestamp: new Date(),
           },
@@ -9577,7 +10218,7 @@ export default function AiAssistantDrawer({
       return
     }
 
-    await runIdempotentAction(
+    return await runIdempotentAction(
       `sales:${msgId}`,
       async () => {
         try {
@@ -9755,12 +10396,14 @@ export default function AiAssistantDrawer({
       }
     >
       <div
+        role="presentation"
         className={
           isPage
             ? 'w-full h-full flex flex-col bg-white overflow-hidden'
             : 'w-full max-w-lg bg-white h-full shadow-2xl flex flex-col overflow-hidden animate-in slide-in-from-right'
         }
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="bg-[#131921] text-white px-3 py-2 flex items-center justify-between border-b border-gray-800 shrink-0">
@@ -10142,7 +10785,12 @@ export default function AiAssistantDrawer({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                    <div
+                      role="presentation"
+                      className="flex items-center gap-2 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         disabled={Boolean(getPlacedOrderForMsg(msg.id) || inFlightActions[`order:${msg.id}`])}
@@ -10210,10 +10858,16 @@ export default function AiAssistantDrawer({
                       ) : null}
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                    <div
+                      role="presentation"
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Customer / Client</label>
+                        <label htmlFor={`pay-client-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Customer / Client</label>
                         <select
+                          id={`pay-client-${msg.id}`}
                           value={msg.data.clientId || ''}
                           disabled={recordedPayments[msg.paymentId || msg.id]}
                           onChange={(e) => {
@@ -10246,8 +10900,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Amount Received (₹)</label>
+                        <label htmlFor={`pay-amt-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Amount Received (₹)</label>
                         <input
+                          id={`pay-amt-${msg.id}`}
                           type="number"
                           value={msg.data.amount || ''}
                           disabled={recordedPayments[msg.paymentId || msg.id]}
@@ -10264,8 +10919,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Payment Mode</label>
+                        <label htmlFor={`pay-mode-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Payment Mode</label>
                         <select
+                          id={`pay-mode-${msg.id}`}
                           value={msg.data.method || 'online'}
                           disabled={recordedPayments[msg.paymentId || msg.id]}
                           onChange={(e) => {
@@ -10297,8 +10953,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Received By / Account</label>
+                        <label htmlFor={`pay-acct-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Received By / Account</label>
                         <select
+                          id={`pay-acct-${msg.id}`}
                           aria-label="Received By / Account"
                           value={msg.data.accountId || (msg.data.method === 'cash' ? 'counter' : 'bank')}
                           disabled={recordedPayments[msg.paymentId || msg.id]}
@@ -10332,8 +10989,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div className="sm:col-span-2">
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Reference / UTR</label>
+                        <label htmlFor={`pay-utr-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Reference / UTR</label>
                         <input
+                          id={`pay-utr-${msg.id}`}
                           type="text"
                           value={msg.data.utr ? `UTR: ${msg.data.utr}` : msg.data.date || ''}
                           disabled={recordedPayments[msg.paymentId || msg.id]}
@@ -10351,7 +11009,12 @@ export default function AiAssistantDrawer({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                    <div
+                      role="presentation"
+                      className="flex items-center gap-2 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         disabled={
@@ -10398,8 +11061,10 @@ export default function AiAssistantDrawer({
 
                     {!recordedPayments[msg.paymentId || msg.id] && (
                       <div
+                        role="presentation"
                         className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-100 text-[11px]"
                         onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         <span className="text-gray-400 font-medium">Not a client receipt?</span>
                         <div className="flex items-center gap-1.5">
@@ -10451,10 +11116,16 @@ export default function AiAssistantDrawer({
                         ) : null}
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                      <div
+                        role="presentation"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs"
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
                         <div>
-                          <label className="text-[10px] uppercase font-bold text-gray-500">Employee</label>
+                          <label htmlFor={`adv-emp-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Employee</label>
                           <select
+                            id={`adv-emp-${msg.id}`}
                             aria-label="Employee"
                             value={msg.data.employeeId || ''}
                             disabled={isAdvDone}
@@ -10488,8 +11159,9 @@ export default function AiAssistantDrawer({
                         </div>
 
                         <div>
-                          <label className="text-[10px] uppercase font-bold text-gray-500">Advance Amount (₹)</label>
+                          <label htmlFor={`adv-amt-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Advance Amount (₹)</label>
                           <input
+                            id={`adv-amt-${msg.id}`}
                             type="number"
                             aria-label="Advance Amount"
                             value={msg.data.amount || ''}
@@ -10507,8 +11179,9 @@ export default function AiAssistantDrawer({
                         </div>
 
                         <div>
-                          <label className="text-[10px] uppercase font-bold text-gray-500">Paid From Account</label>
+                          <label htmlFor={`adv-acct-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Paid From Account</label>
                           <select
+                            id={`adv-acct-${msg.id}`}
                             aria-label="Paid From Account"
                             value={msg.data.sourceAccountId || 'bank'}
                             disabled={isAdvDone}
@@ -10533,8 +11206,9 @@ export default function AiAssistantDrawer({
                         </div>
 
                         <div>
-                          <label className="text-[10px] uppercase font-bold text-gray-500">Date</label>
+                          <label htmlFor={`adv-date-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Date</label>
                           <input
+                            id={`adv-date-${msg.id}`}
                             type="date"
                             aria-label="Advance Date"
                             value={msg.data.date || getIstTodayStr()}
@@ -10552,8 +11226,9 @@ export default function AiAssistantDrawer({
                         </div>
 
                         <div className="sm:col-span-2">
-                          <label className="text-[10px] uppercase font-bold text-gray-500">Note / UTR</label>
+                          <label htmlFor={`adv-note-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Note / UTR</label>
                           <input
+                            id={`adv-note-${msg.id}`}
                             type="text"
                             aria-label="Advance Note"
                             value={msg.data.note || ''}
@@ -10571,7 +11246,12 @@ export default function AiAssistantDrawer({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                      <div
+                      role="presentation"
+                      className="flex items-center gap-2 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
                         <button
                           type="button"
                           disabled={
@@ -11030,8 +11710,9 @@ export default function AiAssistantDrawer({
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Client / Store Name</label>
+                        <label htmlFor={`client-name-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Client / Store Name</label>
                         <input
+                          id={`client-name-${msg.id}`}
                           type="text"
                           value={msg.data.name}
                           disabled={createdClients[msg.clientId || msg.id]}
@@ -11058,8 +11739,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Mobile Number</label>
+                        <label htmlFor={`client-mobile-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Mobile Number</label>
                         <input
+                          id={`client-mobile-${msg.id}`}
                           type="tel"
                           maxLength={10}
                           value={msg.data.mobile}
@@ -11078,8 +11760,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Alternate Mobile</label>
+                        <label htmlFor={`client-alt-mobile-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Alternate Mobile</label>
                         <input
+                          id={`client-alt-mobile-${msg.id}`}
                           type="tel"
                           maxLength={10}
                           value={msg.data.alternateMobile || ''}
@@ -11098,8 +11781,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Delivery Address</label>
+                        <label htmlFor={`client-addr-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Delivery Address</label>
                         <input
+                          id={`client-addr-${msg.id}`}
                           type="text"
                           value={msg.data.address}
                           disabled={createdClients[msg.clientId || msg.id]}
@@ -11127,8 +11811,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Rate (₹ / 200ml Box)</label>
+                        <label htmlFor={`client-rate-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Rate (₹ / 200ml Box)</label>
                         <input
+                          id={`client-rate-${msg.id}`}
                           type="number"
                           value={msg.data.rate || ''}
                           disabled={createdClients[msg.clientId || msg.id]}
@@ -11148,8 +11833,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div>
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Google Maps Link</label>
+                        <label htmlFor={`client-map-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Google Maps Link</label>
                         <input
+                          id={`client-map-${msg.id}`}
                           type="url"
                           value={msg.data.mapLink || ''}
                           disabled={createdClients[msg.clientId || msg.id]}
@@ -11167,8 +11853,9 @@ export default function AiAssistantDrawer({
                       </div>
 
                       <div className="sm:col-span-2">
-                        <label className="text-[10px] uppercase font-bold text-gray-500">Notes</label>
+                        <label htmlFor={`client-notes-${msg.id}`} className="text-[10px] uppercase font-bold text-gray-500">Notes</label>
                         <input
+                          id={`client-notes-${msg.id}`}
                           type="text"
                           value={msg.data.notes || ''}
                           disabled={createdClients[msg.clientId || msg.id]}
@@ -11186,7 +11873,12 @@ export default function AiAssistantDrawer({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                    <div
+                      role="presentation"
+                      className="flex items-center gap-2 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         disabled={
@@ -11528,8 +12220,14 @@ export default function AiAssistantDrawer({
                                             {!isBatchDone ? (
                                               <button
                                                 type="button"
-                                                onClick={() => {
-                                                  const newRateStr = window.prompt(`Enter new rate for ${it.sku} (₹):`, it.rate || 130)
+                                                onClick={async () => {
+                                                  const newRateStr = await showPromptDialog({
+                                                    title: `Edit Rate: ${it.sku}`,
+                                                    message: 'Enter new rate per unit (₹):',
+                                                    defaultValue: String(it.rate || 130),
+                                                    inputType: 'number',
+                                                    confirmText: 'Update Rate',
+                                                  })
                                                   if (newRateStr !== null && newRateStr.trim() !== '') {
                                                     const parsed = parseFloat(newRateStr)
                                                     if (!isNaN(parsed) && parsed > 0) {
@@ -11751,7 +12449,12 @@ export default function AiAssistantDrawer({
                                       <p className="text-[10px] text-gray-400 truncate">{entry.notes}</p>
                                     )}
                                     {isExpense && !isBatchDone && (
-                                      <div className="flex flex-wrap gap-1 mt-1" onClick={(e) => e.stopPropagation()}>
+                                      <div
+                                        role="presentation"
+                                        className="flex flex-wrap gap-1 mt-1"
+                                        onClick={(e) => e.stopPropagation()}
+                                        onKeyDown={(e) => e.stopPropagation()}
+                                      >
                                         <select
                                           aria-label="Expense account"
                                           value={entry.accountId || 'counter'}
@@ -11792,8 +12495,22 @@ export default function AiAssistantDrawer({
                                           ).map((cat) => (
                                             <option key={cat} value={cat}>{cat}</option>
                                           ))}
-                                        </select>
-                                      </div>
+                                          </select>
+                                          {/fuel|petrol|diesel|transport/i.test(entry.category || '') && (
+                                            <input
+                                              type="number"
+                                              aria-label="Odometer KM"
+                                              placeholder="Start KM"
+                                              value={entry.startKm ?? ''}
+                                              onChange={(e) =>
+                                                handleUpdateAccountEntry(msg.id, eIdx, {
+                                                  startKm: e.target.value === '' ? '' : Number(e.target.value),
+                                                })
+                                              }
+                                              className="w-20 text-[10px] bg-white border border-gray-200 rounded px-1.5 py-0.5 font-semibold text-gray-700"
+                                            />
+                                          )}
+                                        </div>
                                     )}
                                   </div>
                                 </div>
@@ -12228,13 +12945,15 @@ export default function AiAssistantDrawer({
 
                   const handleSendMacroDroidSms = async () => {
                     const daytime = checkIsDayTime()
-                    let force = false
                     if (!daytime.isDayTime) {
-                      const confirmSend = window.confirm(
-                        `⚠️ Outside Daytime Hours (${daytime.istTimeStr})\n\nDaytime is 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send SMS to ${msg.data.assignedStaffName} anyway?`
-                      )
+                      const confirmSend = await showConfirmDialog({
+                        title: `Outside Daytime Hours (${daytime.istTimeStr})`,
+                        message: `Daytime is 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send SMS to ${msg.data.assignedStaffName} anyway?`,
+                        confirmText: 'Send SMS Anyway',
+                        cancelText: 'Cancel',
+                        variant: 'warning',
+                      })
                       if (!confirmSend) return
-                      force = true
                     }
 
                     try {
@@ -12464,9 +13183,13 @@ export default function AiAssistantDrawer({
                                 const daytime = checkIsDayTime()
                                 let force = false
                                 if (!daytime.isDayTime) {
-                                  const confirmSend = window.confirm(
-                                    `⚠️ Outside Daytime Hours (${daytime.istTimeStr})\n\nDaytime is 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send SMS to ${msg.data.assignedStaffName} anyway?`
-                                  )
+                                  const confirmSend = await showConfirmDialog({
+                                    title: `Outside Daytime Hours (${daytime.istTimeStr})`,
+                                    message: `Daytime is 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send SMS to ${msg.data.assignedStaffName} anyway?`,
+                                    confirmText: 'Send SMS Anyway',
+                                    cancelText: 'Cancel',
+                                    variant: 'warning',
+                                  })
                                   if (!confirmSend) return
                                   force = true
                                 }
@@ -12540,7 +13263,6 @@ export default function AiAssistantDrawer({
                             }
                             placeholder="Enter task text..."
                             className="flex-1 px-2 py-0.5 bg-gray-50 rounded border border-teal-300 text-gray-900 font-semibold text-xs focus:outline-none focus:ring-1 focus:ring-teal-500"
-                            autoFocus
                           />
                           <button
                             type="button"
@@ -12836,9 +13558,13 @@ export default function AiAssistantDrawer({
                                     const daytime = checkIsDayTime()
                                     let force = false
                                     if (!daytime.isDayTime) {
-                                      const confirmSend = window.confirm(
-                                        `⚠️ Outside Daytime Hours (${daytime.istTimeStr})\n\nDaytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send follow-up SMS to ${staffName} anyway?`
-                                      )
+                                      const confirmSend = await showConfirmDialog({
+                                        title: `Outside Daytime Hours (${daytime.istTimeStr})`,
+                                        message: `Daytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send follow-up SMS to ${staffName} anyway?`,
+                                        confirmText: 'Send SMS Anyway',
+                                        cancelText: 'Cancel',
+                                        variant: 'warning',
+                                      })
                                       if (!confirmSend) return
                                       force = true
                                     }
@@ -12932,7 +13658,6 @@ export default function AiAssistantDrawer({
                     cleanPhone && cleanPhone.length === 12 && cleanPhone.startsWith('91')
                       ? `+91 ${cleanPhone.slice(2)}`
                       : cleanPhone
-                  const isSent = Boolean(sentInvoices[msg.id])
                   const itemsText = Array.isArray(invData.items)
                     ? invData.items.map((it) => `${it.qty || 1} × ${it.sku || 'Anjani 200ml'}`).join(', ')
                     : `${invData.order?.qty || 10} × ${invData.order?.sku || 'Anjani 200ml'}`
@@ -13041,11 +13766,6 @@ export default function AiAssistantDrawer({
                 {msg.type === 'dispatch_roster' && msg.data && (() => {
                   const rData = msg.data
                   const cleanStaffPhone = normalizeIndianPhone(rData.staffPhone)
-                  const displayStaffPhone =
-                    cleanStaffPhone && cleanStaffPhone.length === 12 && cleanStaffPhone.startsWith('91')
-                      ? `+91 ${cleanStaffPhone.slice(2)}`
-                      : cleanStaffPhone
-                  const isSent = Boolean(sentRosters[msg.id])
 
                   const handleWhatsAppRoster = () => {
                     const targetUrl = cleanStaffPhone
@@ -13550,6 +14270,10 @@ export default function AiAssistantDrawer({
                     <div className="w-9 h-9 rounded-lg bg-orange-500 text-white flex items-center justify-center shrink-0 shadow-2xs">
                       <Volume2 className="w-5 h-5 animate-pulse" />
                     </div>
+                  ) : selectedFile?.mimeType === 'application/pdf' ? (
+                    <div className="w-9 h-9 rounded-lg bg-orange-500 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                      <FileText className="w-5 h-5" />
+                    </div>
                   ) : (
                     <img
                       src={filePreview}
@@ -13559,10 +14283,18 @@ export default function AiAssistantDrawer({
                   )}
                   <div className="min-w-0">
                     <p className="font-semibold text-gray-800 truncate max-w-[200px]">
-                      {selectedFile?.fileName}
+                      {extraFiles.length > 0
+                        ? `${extraFiles.length + 1} slips attached (${selectedFile?.fileName})`
+                        : selectedFile?.fileName}
                     </p>
                     <p className="text-[10px] text-gray-500">
-                      {selectedFile?.isAudio ? 'Audio Note' : 'Photo'} ({selectedFile?.sizeKb} KB)
+                      {selectedFile?.isAudio
+                        ? 'Audio Note'
+                        : selectedFile?.mimeType === 'application/pdf'
+                          ? 'PDF Receipt'
+                          : 'Photo'}{' '}
+                      ({selectedFile?.sizeKb} KB)
+                      {extraFiles.length > 0 ? ` + ${extraFiles.length} more` : ''}
                     </p>
                   </div>
                 </div>
@@ -13570,6 +14302,7 @@ export default function AiAssistantDrawer({
                   type="button"
                   onClick={() => {
                     setSelectedFile(null)
+                    setExtraFiles([])
                     setFilePreview(null)
                     setIsClientMode(false)
                     setIsSalesMode(false)
@@ -13667,136 +14400,87 @@ export default function AiAssistantDrawer({
           <form
             onSubmit={(e) => {
               e.preventDefault()
-              handleSend()
+              if (inputMessage.trim() || selectedFile) {
+                handleSend()
+              }
             }}
-            className="flex items-end gap-1.5"
+            className="flex items-end gap-2"
           >
             <input
               type="file"
               ref={fileInputRef}
               onChange={handleFileSelect}
+              multiple
               accept="image/*,audio/*,.ogg,.opus,.mp3,.m4a,.wav"
               className="hidden"
             />
 
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="p-1.5 text-gray-500 hover:text-amz-orange hover:bg-orange-50 rounded-lg border border-gray-300 transition-colors shrink-0 cursor-pointer mb-1"
-              title="Upload Bill, Receipt or WhatsApp Voice Note"
-            >
-              <Camera className="w-4 h-4" />
-            </button>
+            {/* WhatsApp-style full-width pill box with internal Paperclip attachment */}
+            <div className="flex-1 flex items-end bg-white border-2 border-gray-300 focus-within:ring-2 focus-within:ring-[#ff9900] focus-within:border-[#ff9900] rounded-3xl pl-3.5 pr-1.5 py-1 transition-all min-w-0">
+              <textarea
+                ref={inputRef}
+                rows={1}
+                value={inputMessage}
+                onChange={(e) => setInputMessage(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {
+                    e.preventDefault()
+                    if (!loading && (inputMessage.trim() || selectedFile)) {
+                      handleSend()
+                    }
+                  }
+                }}
+                placeholder={
+                  activeChatbotFlow?.inputPrompt
+                    ? activeChatbotFlow.inputPrompt
+                    : isDictating
+                      ? 'Listening... Speak now'
+                      : filePreview
+                        ? 'Add notes or send...'
+                        : 'Ask bot above, type @client, /sku...'
+                }
+                style={{ minHeight: '32px', height: 'auto' }}
+                className="flex-1 py-1 bg-transparent text-xs sm:text-sm outline-none resize-none max-h-36 overflow-y-auto leading-relaxed min-w-0"
+              />
 
-            {/* Mic & Speech Language Control (Speak-to-Type Dictation) */}
-            <div className="relative shrink-0 flex items-center mb-1" ref={speechLangMenuRef}>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="p-1.5 text-gray-500 hover:text-amz-orange rounded-full transition-colors shrink-0 cursor-pointer ml-1"
+                title="Attach Bill, Receipt or Voice Note"
+                aria-label="Attach file"
+              >
+                <Paperclip className="w-4 h-4 -rotate-45" />
+              </button>
+            </div>
+
+            {/* Dynamic WhatsApp action button: Send when text/attachment exists, Mic when empty */}
+            {inputMessage.trim() || selectedFile ? (
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-10 h-10 rounded-full bg-[#131921] hover:bg-black text-[#ff9900] disabled:opacity-40 flex items-center justify-center transition-all font-bold cursor-pointer shrink-0 shadow-sm"
+                title="Send message"
+                aria-label="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            ) : (
               <button
                 type="button"
                 onClick={toggleMic}
-                className={`p-1.5 rounded-l-lg border border-r-0 transition-colors shrink-0 cursor-pointer ${
+                disabled={loading}
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shrink-0 cursor-pointer shadow-sm ${
                   isDictating
-                    ? 'bg-red-500 text-white border-red-600 animate-pulse shadow-md'
-                    : 'text-gray-500 hover:text-amz-orange hover:bg-orange-50 border-gray-300'
+                    ? 'bg-red-500 text-white animate-pulse'
+                    : 'bg-[#131921] hover:bg-black text-[#ff9900]'
                 }`}
-                title={
-                  isDictating
-                    ? `Dictating in ${SPEECH_LANGUAGES.find((l) => l.code === speechLang)?.label || 'Voice'}... Tap to stop`
-                    : `Voice Dictation (${SPEECH_LANGUAGES.find((l) => l.code === speechLang)?.label || 'English'})`
-                }
+                title={isDictating ? 'Tap to stop voice dictation' : 'Voice Dictation'}
                 aria-label={isDictating ? 'Stop voice dictation' : 'Start voice dictation'}
               >
                 {isDictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
               </button>
-
-              <button
-                type="button"
-                onClick={() => setShowLangMenu((prev) => !prev)}
-                className={`h-[33px] px-1 rounded-r-lg border text-[9px] font-black tracking-tight transition-colors cursor-pointer flex items-center gap-0.5 shrink-0 ${
-                  isDictating
-                    ? 'bg-red-600 text-white border-red-600'
-                    : 'bg-gray-50 hover:bg-gray-100 text-gray-700 hover:text-gray-900 border-gray-300'
-                }`}
-                title={`Active speech language: ${SPEECH_LANGUAGES.find((l) => l.code === speechLang)?.label || 'English'}. Tap to switch language.`}
-                aria-label="Switch speech language"
-              >
-                <span>{SPEECH_LANGUAGES.find((l) => l.code === speechLang)?.short || 'EN'}</span>
-                <ChevronDown className="w-2.5 h-2.5 opacity-60" />
-              </button>
-
-              {/* Language Dropdown Menu */}
-              {showLangMenu && (
-                <div className="absolute bottom-full mb-2 left-0 z-40 bg-white border border-gray-200 rounded-xl shadow-xl py-1 w-44 text-xs divide-y divide-gray-100 animate-in fade-in slide-in-from-bottom-2">
-                  <div className="px-3 py-1.5 bg-gray-50 text-[10px] font-bold text-gray-400 uppercase tracking-wider">
-                    Voice Language
-                  </div>
-                  {SPEECH_LANGUAGES.map((lang) => {
-                    const isSelected = speechLang === lang.code
-                    return (
-                      <button
-                        key={lang.code}
-                        type="button"
-                        onClick={() => handleSelectSpeechLang(lang.code)}
-                        className={`w-full text-left px-3 py-2 flex items-center justify-between transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-orange-50 text-amz-orange font-bold'
-                            : 'hover:bg-gray-50 text-gray-700'
-                        }`}
-                      >
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-black">{lang.label}</span>
-                            <span className="text-[10px] px-1 rounded bg-gray-100 text-gray-500 font-semibold">
-                              {lang.short}
-                            </span>
-                          </div>
-                          <div className="text-[10px] text-gray-400">{lang.hint}</div>
-                        </div>
-                        {isSelected && <Check className="w-3.5 h-3.5 text-amz-orange shrink-0" />}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={inputMessage}
-              onChange={(e) => setInputMessage(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {
-                  e.preventDefault()
-                  if (!loading && (inputMessage.trim() || selectedFile)) {
-                    handleSend()
-                  }
-                }
-              }}
-              placeholder={
-                activeChatbotFlow?.inputPrompt
-                  ? activeChatbotFlow.inputPrompt
-                  : isDictating
-                    ? speechLang === 'gu-IN'
-                      ? 'સાંભળી રહ્યું છે... ગુજરાતીમાં બોલો'
-                      : speechLang === 'hi-IN'
-                        ? 'सुन रहे हैं... हिंदी में बोलें'
-                        : 'Dictating in English... Speak now'
-                    : filePreview
-                      ? 'Add notes or send...'
-                      : 'Ask bot above, type @client, /sku, or speech...'
-              }
-              style={{ minHeight: '42px', height: 'auto' }}
-              className="flex-1 py-2 px-3 border-2 border-gray-300 focus:ring-2 focus:ring-[#ff9900] focus:border-[#ff9900] rounded-xl text-xs sm:text-sm outline-none transition-all resize-none max-h-36 overflow-y-auto leading-relaxed"
-            />
-
-            <button
-              type="submit"
-              disabled={loading || (!inputMessage.trim() && !selectedFile)}
-              className="p-2 bg-[#131921] hover:bg-black text-[#ff9900] disabled:opacity-40 rounded-xl transition-all font-bold cursor-pointer shrink-0 mb-1"
-              title="Send message"
-            >
-              <Send className="w-4 h-4" />
-            </button>
+            )}
           </form>
         </div>
       </div>

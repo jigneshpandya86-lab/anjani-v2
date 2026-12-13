@@ -47,6 +47,7 @@ export default function SkuSelect({
   const containerRef = useRef(null)
   const searchInputRef = useRef(null)
   const listRef = useRef(null)
+  const listboxId = `${id || 'sku-select'}-listbox`
 
   const currentSku = useMemo(() => {
     return getSkuMeta(value || DEFAULT_SKU)
@@ -67,20 +68,19 @@ export default function SkuSelect({
     })
   }, [searchQuery, skusList])
 
-  // Reset highlight index when filter changes
-  useEffect(() => {
-    setHighlightedIndex(0)
-  }, [filteredSkus])
-
   // Focus search input when dropdown opens
   useEffect(() => {
     if (isOpen) {
-      setTimeout(() => {
+      const focusTimer = setTimeout(() => {
         searchInputRef.current?.focus()
       }, 50)
-    } else {
-      setSearchQuery('')
+      return () => clearTimeout(focusTimer)
     }
+    const resetTimer = setTimeout(() => {
+      setSearchQuery('')
+      setHighlightedIndex(0)
+    }, 0)
+    return () => clearTimeout(resetTimer)
   }, [isOpen])
 
   // Handle outside click
@@ -151,6 +151,7 @@ export default function SkuSelect({
         onClick={() => setIsOpen((prev) => !prev)}
         onKeyDown={handleKeyDown}
         role="combobox"
+        aria-controls={listboxId}
         aria-haspopup="listbox"
         aria-expanded={isOpen}
         aria-label={currentSku.label}
@@ -187,6 +188,7 @@ export default function SkuSelect({
       {/* Dropdown Menu */}
       {isOpen && (
         <div
+          id={listboxId}
           role="listbox"
           tabIndex={-1}
           className="absolute z-50 left-0 right-0 mt-1 bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100"
@@ -199,7 +201,10 @@ export default function SkuSelect({
                 ref={searchInputRef}
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value)
+                  setHighlightedIndex(0)
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder="Search SKU or brand (e.g. Rushi, 500, 1L)..."
                 className="w-full pl-8 pr-7 py-1.5 bg-white border border-gray-200 rounded-lg text-xs font-semibold text-gray-800 placeholder-gray-400 outline-none focus:border-[#ff9900] focus:ring-1 focus:ring-[#ff9900]"

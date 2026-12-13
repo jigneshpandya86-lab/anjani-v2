@@ -19,6 +19,7 @@ import {
   ChevronDown,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { showConfirmDialog } from '../utils/confirmDialog'
 
 export default function CashHandoverModal({
   isOpen,
@@ -27,7 +28,8 @@ export default function CashHandoverModal({
   accountsSummary = {},
 }) {
   const recordAccountTransfer = useClientStore((state) => state.recordAccountTransfer)
-  const staffList = useClientStore((state) => state.staffList) || []
+  const rawStaffList = useClientStore((state) => state.staffList)
+  const staffList = useMemo(() => rawStaffList || [], [rawStaffList])
   const fetchStaff = useClientStore((state) => state.fetchStaff)
 
   const [fromAccountId, setFromAccountId] = useState(initialSource)
@@ -317,9 +319,12 @@ export default function CashHandoverModal({
 
     // Confirmation if transferring more than current balance
     if (currentSourceBalance > 0 && enteredAmount > currentSourceBalance) {
-      const confirmed = window.confirm(
-        `Note: Handover amount (₹${enteredAmount.toLocaleString('en-IN')}) is higher than ${fromMeta.name}'s recorded balance (₹${currentSourceBalance.toLocaleString('en-IN')}). Proceed anyway?`,
-      )
+      const confirmed = await showConfirmDialog({
+        title: 'Exceeds Recorded Balance',
+        message: `Handover amount (₹${enteredAmount.toLocaleString('en-IN')}) is higher than ${fromMeta.name}'s recorded balance (₹${currentSourceBalance.toLocaleString('en-IN')}). Proceed anyway?`,
+        confirmText: 'Proceed',
+        variant: 'warning',
+      })
       if (!confirmed) return
     }
 

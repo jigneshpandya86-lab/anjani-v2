@@ -98,6 +98,20 @@ export function normalizeDeliveryTime(rawTime, now = new Date()) {
   if (IMMEDIATE_TIME_REGEX.test(t)) {
     return formatCurrentIstTime(now)
   }
+  // Preserve explicit 12-hour clock time/range (e.g. "8 PM", "evening 8 PM") over generic shift words
+  const amPmMatches = t.match(/\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/gi)
+  if (amPmMatches && amPmMatches.length > 0) {
+    const target = amPmMatches.length === 1 ? amPmMatches[0] : t
+    return target.replace(/\s+/g, ' ').replace(/(\d+)\s*(am|pm)/gi, '$1 $2').replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase())
+  }
+  const m24 = t.match(/^([01]?\d|2[0-3]):([0-5]\d)$/)
+  if (m24) {
+    const h24 = parseInt(m24[1], 10)
+    const mins = m24[2]
+    const suffix = h24 >= 12 ? 'PM' : 'AM'
+    const h12 = h24 % 12 || 12
+    return mins === '00' ? `${h12} ${suffix}` : `${h12}:${mins} ${suffix}`
+  }
   if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(t)) {
     return '4 PM'
   }
@@ -106,9 +120,6 @@ export function normalizeDeliveryTime(rawTime, now = new Date()) {
   }
   if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(t)) {
     return '1 PM'
-  }
-  if (/\b(?:am|pm)\b/i.test(t)) {
-    return t.replace(/\s+/g, ' ').replace(/(\d+)\s*(am|pm)/gi, '$1 $2').replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase())
   }
   return t
 }
@@ -387,6 +398,7 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       paymentMode: ['cash', 'online', 'credit'].includes(sale.paymentMode)
         ? sale.paymentMode
         : 'credit',
+      ...(sale.amountCollected !== undefined ? { amountCollected: Number(sale.amountCollected) || 0 } : {}),
       items,
       totalAmount,
       notes: sale.notes || '',
@@ -401,6 +413,8 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
 
     const mergedItemsMap = {}
     let retailTotalAmount = 0
+    let retailAmountCollected = 0
+    let hasRetailAmountCollected = false
     const paymentModes = []
     const notesList = []
 
@@ -410,6 +424,10 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       }
       if (rs.paymentMode) paymentModes.push(rs.paymentMode)
       if (Number(rs.totalAmount) > 0) retailTotalAmount += Number(rs.totalAmount)
+      if (rs.amountCollected !== undefined) {
+        hasRetailAmountCollected = true
+        retailAmountCollected += Number(rs.amountCollected) || 0
+      }
 
       const rawItems =
         Array.isArray(rs.items) && rs.items.length > 0
@@ -495,6 +513,7 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
       isMatched: !!matchedRetail,
       mobile: matchedRetail?.mobile || '',
       paymentMode: finalPaymentMode,
+      ...(hasRetailAmountCollected ? { amountCollected: retailAmountCollected } : {}),
       items: consolidatedItems,
       totalAmount: finalTotal,
       notes: uniqueNotes || 'Consolidated Retail / Counter Sales',
@@ -526,7 +545,7 @@ export function consolidateRetailSales(rawSales = [], clients = [], orders = [],
 /**
  * Parses structured key-value order requests (e.g. from web form, lead submissions, or WhatsApp catalog).
  */
-export function parseStructuredFormOrder(rawText = '', clients = []) {
+export function parseStructuredFormOrder(rawText = '', _clients = []) {
   if (!rawText || typeof rawText !== 'string') return null
   const clean = rawText.trim()
 

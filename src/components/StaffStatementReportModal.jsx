@@ -15,9 +15,7 @@ import { useClientStore } from '../store/clientStore'
 import {
   buildStaffStatementPdf,
   shareOrDownloadPdf,
-  resolveTimestamp,
 } from '../utils/pdf'
-import { formatSalaryMonth } from '../services/staffSalaryService'
 
 export default function StaffStatementReportModal({
   isOpen,
@@ -301,9 +299,9 @@ export default function StaffStatementReportModal({
         <div className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* Employee Selector */}
           <div>
-            <label className="text-[10px] font-black uppercase tracking-wider text-gray-500 block mb-1.5">
+            <span className="text-[10px] font-black uppercase tracking-wider text-gray-500 block mb-1.5">
               Select Staff Member
-            </label>
+            </span>
             <div className="grid grid-cols-2 gap-2">
               {(staffList || []).map((staff) => {
                 const isSelected = staff.id === selectedEmployeeId
@@ -341,9 +339,9 @@ export default function StaffStatementReportModal({
 
           {/* Period Presets */}
           <div>
-            <label className="text-[10px] font-black uppercase tracking-wider text-gray-500 block mb-1.5">
+            <span className="text-[10px] font-black uppercase tracking-wider text-gray-500 block mb-1.5">
               Select Statement Period
-            </label>
+            </span>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-xs font-bold">
               {[
                 { id: 'current-month', label: 'This Month' },
@@ -375,10 +373,14 @@ export default function StaffStatementReportModal({
           {dateRangePreset === 'custom' && (
             <div className="grid grid-cols-2 gap-2 p-3 rounded-2xl bg-purple-50/50 border border-purple-200 animate-in fade-in">
               <div>
-                <label className="text-[10px] font-bold uppercase text-purple-900 block mb-1">
+                <label
+                  htmlFor="staff-stmt-start-date"
+                  className="text-[10px] font-bold uppercase text-purple-900 block mb-1"
+                >
                   Start Date
                 </label>
                 <input
+                  id="staff-stmt-start-date"
                   type="date"
                   value={customStartDate}
                   onChange={(e) => setCustomStartDate(e.target.value)}
@@ -386,10 +388,14 @@ export default function StaffStatementReportModal({
                 />
               </div>
               <div>
-                <label className="text-[10px] font-bold uppercase text-purple-900 block mb-1">
+                <label
+                  htmlFor="staff-stmt-end-date"
+                  className="text-[10px] font-bold uppercase text-purple-900 block mb-1"
+                >
                   End Date
                 </label>
                 <input
+                  id="staff-stmt-end-date"
                   type="date"
                   value={customEndDate}
                   onChange={(e) => setCustomEndDate(e.target.value)}

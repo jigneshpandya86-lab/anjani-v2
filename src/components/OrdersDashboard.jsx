@@ -1,6 +1,7 @@
 import React, { memo, useRef, useState, useMemo, useCallback } from 'react'
 import toast from 'react-hot-toast'
 import { useClientStore } from '../store/clientStore'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   Clock,
   Copy,
@@ -14,27 +15,26 @@ import {
   Loader2,
   CalendarRange,
   Sun,
-  CalendarDays,
   Phone,
   PhoneCall,
   MapPin,
   Navigation,
   Droplets,
-  Calendar,
   History,
   ArrowDownCircle,
   Check,
   CheckCircle2,
-  ChevronDown,
-  X,
 } from 'lucide-react'
 import { getDownloadURL, getStorage, ref, uploadBytes } from 'firebase/storage'
 import { app } from '../firebase-config'
 import { DEFAULT_SKU, getSkuMeta } from '../constants/skus'
 import { getNormalizedOrderStatus, normalizeTimeToHHmm } from '../utils/orderUtils'
-import { extractGoogleMapsUrl, isValidCoordinate, isValidMapLink } from '../utils/locationUtils'
-import { checkIsDayTime } from '../services/taskService'
-import { sendBackgroundSms } from '../services/leadSmsService'
+import { buildDispatchRosterPlan } from '../utils/rosterUtils'
+import { extractGoogleMapsUrl, isShareGoogleUrl, isValidCoordinate, isValidMapLink } from '../utils/locationUtils'
+import { usePersistedState } from '../utils/persistedState'
+
+const VALID_ORDER_FILTERS = new Set(['OpenConfirm', 'Delivered', 'All'])
+const VALID_DATE_FILTERS = new Set(['All', 'Today', 'Tomorrow'])
 
 function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
   const orders = useClientStore((state) => state.orders)
@@ -46,11 +46,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
   const updateOrder = useClientStore((state) => state.updateOrder)
   const deleteOrder = useClientStore((state) => state.deleteOrder)
   const userRole = useClientStore((state) => state.userRole)
-  const [filter, setFilter] = useState('OpenConfirm')
-  const [dateFilter, setDateFilter] = useState('All')
-  const [searchQuery, setSearchQuery] = useState('')
-  const [selectedMonth, setSelectedMonth] = useState('')
-  const [showPeriodPicker, setShowPeriodPicker] = useState(false)
+  const [filter, setFilter] = usePersistedState('anjani_orders_filter_v1', 'OpenConfirm', (v) => VALID_ORDER_FILTERS.has(v))
+  const [dateFilter, setDateFilter] = usePersistedState('anjani_orders_date_filter_v1', 'All', (v) => VALID_DATE_FILTERS.has(v))
+  const [searchQuery, setSearchQuery] = usePersistedState('anjani_orders_search_v1', '', (v) => typeof v === 'string')
   const [uploadingProofOrderId, setUploadingProofOrderId] = useState('')
   const [statusUpdatingOrderId, setStatusUpdatingOrderId] = useState('')
   const proofInputRefs = useRef({})
@@ -167,31 +165,34 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
     [clients],
   )
 
+  const cleanTextField = (val) => {
+    const str = String(val ?? '').trim()
+    const lower = str.toLowerCase()
+    if (!str || lower === 'null' || lower === 'undefined') return ''
+    return str
+  }
+
   const getDisplayAddress = useCallback(
     (order) => {
       // 1. Strictly prioritize order-specific address and location fields first
-      const orderAddr = String(
-        order.address ||
-        order.deliveryAddress ||
-        order.location ||
-        order.locationName ||
-        order.googleLocation ||
-        order.area ||
-        ''
-      ).trim()
+      const orderAddr =
+        cleanTextField(order.address) ||
+        cleanTextField(order.deliveryAddress) ||
+        cleanTextField(order.location) ||
+        cleanTextField(order.locationName) ||
+        cleanTextField(order.googleLocation) ||
+        cleanTextField(order.area)
       if (orderAddr) return orderAddr
 
       // 2. Fall back to client master ONLY if the order itself has no address or location
       if (order.clientId) {
         const c = clients.find((client) => client.id === order.clientId)
-        const clientAddr = String(
-          c?.address ||
-          c?.deliveryAddress ||
-          c?.location ||
-          c?.locationName ||
-          c?.googleLocation ||
-          ''
-        ).trim()
+        const clientAddr =
+          cleanTextField(c?.address) ||
+          cleanTextField(c?.deliveryAddress) ||
+          cleanTextField(c?.location) ||
+          cleanTextField(c?.locationName) ||
+          cleanTextField(c?.googleLocation)
         if (clientAddr) return clientAddr
       }
 
@@ -202,46 +203,82 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
 
   const getMapsUrl = useCallback(
     (order) => {
-      // 1. Direct order map link if present & valid (not dummy 0,0)
-      const directMapLink = String(order.mapLink || order.googleMap || '').trim()
-      if (isValidMapLink(directMapLink)) {
+      // 1. Direct order map link (defer share.google wrappers until after checking coords/venue text)
+      const directMapLink = cleanTextField(order.mapLink || order.googleMap)
+      const hasShareWrapper = isValidMapLink(directMapLink) && isShareGoogleUrl(directMapLink)
+      if (isValidMapLink(directMapLink) && !hasShareWrapper) {
         return directMapLink
       }
       // 2. Direct order coordinates (must not be 0,0)
       if (isValidCoordinate(order.locationLat, order.locationLng)) {
-        return `https://www.google.com/maps/search/?api=1&query=${order.locationLat},${order.locationLng}`
+        return `https://www.google.com/maps?q=${order.locationLat},${order.locationLng}`
       }
-      // 3. Direct order address/location string
-      const directAddr = String(
-        order.address || order.deliveryAddress || order.location || order.locationName || ''
-      ).trim()
-      if (directAddr) {
+      // 3. Direct order address/location string (skip bare share.google URL so venue search wins)
+      const directAddr =
+        cleanTextField(order.address) ||
+        cleanTextField(order.deliveryAddress) ||
+        cleanTextField(order.location) ||
+        cleanTextField(order.locationName)
+      if (directAddr && !isShareGoogleUrl(directAddr)) {
         const embeddedUrl = extractGoogleMapsUrl(directAddr)
-        if (isValidMapLink(embeddedUrl)) {
+        if (isValidMapLink(embeddedUrl) && !isShareGoogleUrl(embeddedUrl)) {
           return embeddedUrl
         }
         return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(directAddr)}`
       }
       // 4. Fall back to client master location
       if (order.clientId) {
-        const c = clients.find((c) => c.id === order.clientId)
-        if (isValidMapLink(c?.mapLink)) return c.mapLink
+        const c = clients.find((client) => client.id === order.clientId)
+        const cLink = cleanTextField(c?.mapLink)
+        if (isValidMapLink(cLink) && !isShareGoogleUrl(cLink)) return cLink
         if (isValidCoordinate(c?.locationLat, c?.locationLng)) {
-          return `https://www.google.com/maps/search/?api=1&query=${c.locationLat},${c.locationLng}`
+          return `https://www.google.com/maps?q=${c.locationLat},${c.locationLng}`
         }
       }
       const addr = getDisplayAddress(order)
-      if (addr) {
+      if (addr && !isShareGoogleUrl(addr)) {
         const embeddedAddrUrl = extractGoogleMapsUrl(addr)
-        if (isValidMapLink(embeddedAddrUrl)) {
+        if (isValidMapLink(embeddedAddrUrl) && !isShareGoogleUrl(embeddedAddrUrl)) {
           return embeddedAddrUrl
         }
         return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`
       }
+      // 5. Preserve share.google wrapper if no direct coordinates/venue exist (resolved cleanly on Go click)
+      if (hasShareWrapper) return directMapLink
+      if (isValidMapLink(directAddr)) return directAddr
       return null
     },
     [clients, getDisplayAddress],
   )
+
+  const handleOpenMapsLink = useCallback(async (e, mapsUrl, order) => {
+    if (!mapsUrl || !isValidMapLink(mapsUrl)) {
+      e.preventDefault()
+      toast.error('Location link unavailable for this order')
+      return
+    }
+    if (!isShareGoogleUrl(mapsUrl)) {
+      return
+    }
+    e.preventDefault()
+    const fallbackSearchQuery = cleanTextField(order?.clientName || order?.name)
+    const fallbackMapsUrl = fallbackSearchQuery
+      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${fallbackSearchQuery} Vadodara`)}`
+      : mapsUrl
+    try {
+      const { getFunctions, httpsCallable } = await import('firebase/functions')
+      const fn = httpsCallable(getFunctions(app, 'asia-south1'), 'resolveMapLink')
+      const resp = await fn({ url: mapsUrl })
+      const resolvedUrl = String(resp?.data?.resolvedUrl || '').trim()
+      if (isValidMapLink(resolvedUrl) && !isShareGoogleUrl(resolvedUrl)) {
+        window.open(resolvedUrl, '_blank', 'noopener,noreferrer')
+        return
+      }
+    } catch {
+      // Fall back to search URL if link resolution fails
+    }
+    window.open(fallbackMapsUrl, '_blank', 'noopener,noreferrer')
+  }, [])
 
   const statusPriority = useMemo(() => ({ Pending: 0, Confirmed: 1, Delivered: 2 }), [])
 
@@ -273,37 +310,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
         tomorrow.setDate(tomorrow.getDate() + 1)
         return orderDate.getTime() === tomorrow.getTime()
       }
-      if (dateFilter === 'ThisWeek') {
-        const weekEnd = new Date(today)
-        weekEnd.setDate(weekEnd.getDate() + 6)
-        return orderDate >= today && orderDate <= weekEnd
-      }
-      if (dateFilter === 'ThisMonth') {
-        return (
-          orderDate.getFullYear() === now.getFullYear() &&
-          orderDate.getMonth() === now.getMonth()
-        )
-      }
-      if (dateFilter === 'LastMonth') {
-        const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1)
-        return (
-          orderDate.getFullYear() === lastMonth.getFullYear() &&
-          orderDate.getMonth() === lastMonth.getMonth()
-        )
-      }
-      if (dateFilter === 'Last3Months') {
-        const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 3, 1)
-        return orderDate >= threeMonthsAgo && orderDate <= now
-      }
-      if (dateFilter === 'Month' && selectedMonth) {
-        const [yearStr, monthStr] = selectedMonth.split('-')
-        const y = parseInt(yearStr, 10)
-        const m = parseInt(monthStr, 10) - 1
-        return orderDate.getFullYear() === y && orderDate.getMonth() === m
-      }
       return true
     },
-    [dateFilter, getOrderDate, selectedMonth],
+    [dateFilter, getOrderDate],
   )
 
   const filteredOrders = useMemo(
@@ -347,9 +356,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
             return 0
           }
 
-          // For Open / Confirm orders (OpenConfirm, Pending, Confirmed):
+          // For Open / Confirm orders (OpenConfirm):
           // Date order MUST be older first (ascending: yesterday -> today -> tomorrow)
-          if (filter === 'OpenConfirm' || filter === 'Pending' || filter === 'Confirmed') {
+          if (filter === 'OpenConfirm') {
             if (aDate !== bDate) return aDate - bDate
             if (aTime !== bTime) return aTime - bTime
             return aPrio - bPrio
@@ -464,67 +473,19 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
       return
     }
 
-    let totalBoxes = 0
-    let grandTotalAmount = 0
-    todaysOrders.forEach((o) => {
-      const items =
-        o.items && o.items.length > 0
-          ? o.items
-          : [{ sku: o.sku || '200ml', qty: o.qty || 0, rate: o.rate || 0 }]
-      const orderQty = items.reduce((sum, it) => sum + (Number(it.qty) || 0), 0)
-      const orderAmount =
-        typeof o.totalAmount === 'number' && o.totalAmount > 0
-          ? o.totalAmount
-          : items.reduce(
-              (sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0),
-              0,
-            )
-      totalBoxes += orderQty
-      grandTotalAmount += orderAmount
-    })
-
     const dateFormatted = now.toLocaleDateString('en-IN', {
       day: '2-digit',
       month: 'short',
       year: 'numeric',
     })
 
-    const separator = '━━━━━━━━━━━━━━━━━━━━'
-    let msg = `📋 *TODAY'S DISPATCH PLAN (${dateFormatted})*\n`
-    msg += `📦 Deliveries: ${todaysOrders.length} | Boxes: ${totalBoxes} | Total: ₹${grandTotalAmount.toLocaleString('en-IN')}\n\n`
-    msg += `${separator}\n`
-
-    todaysOrders.forEach((o, i) => {
-      const clientName = getDisplayName(o)
-      const mobile = getDisplayMobile(o)
-      const address = getDisplayAddress(o)
-      const mapsUrl = getMapsUrl(o)
-      const items =
-        o.items && o.items.length > 0
-          ? o.items
-          : [{ sku: o.sku || '200ml', qty: o.qty || 0, rate: o.rate || 0 }]
-      const itemsSummary = items
-        .map((it) => `${it.qty} × ${it.sku || 'Anjani 200ml'}`)
-        .join(', ')
-      const orderAmount =
-        typeof o.totalAmount === 'number' && o.totalAmount > 0
-          ? o.totalAmount
-          : items.reduce(
-              (sum, it) => sum + (Number(it.qty) || 0) * (Number(it.rate) || 0),
-              0,
-            )
-      const timeStr = o.time || o.deliveryTime || '11 AM'
-
-      msg += `${i + 1}. *${clientName}*\n`
-      msg += `📱 *Mobile:* ${mobile || 'N/A'}\n`
-      msg += `📦 *Items:* ${itemsSummary}\n`
-      msg += `💰 *Amount:* ₹${orderAmount.toLocaleString('en-IN')}\n`
-      msg += `🕒 *Time:* ${timeStr}\n`
-      msg += `📍 *Address:* ${address || 'Address not specified'}\n`
-      if (mapsUrl) {
-        msg += `🗺️ *Map:* ${mapsUrl}\n`
-      }
-      msg += `${separator}\n`
+    const { rosterText: msg } = buildDispatchRosterPlan(todaysOrders, {
+      headerTitle: "TODAY'S DISPATCH PLAN",
+      dateLabel: dateFormatted,
+      getDisplayName,
+      getDisplayMobile,
+      getDisplayAddress,
+      getMapsUrl,
     })
 
     window.open(`https://wa.me/?text=${encodeURIComponent(msg.trim())}`, '_blank')
@@ -583,12 +544,19 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
 
   const handleDelete = useCallback(
     async (order) => {
+      if (userRole !== 'admin') return
       const label = order.orderId || order.id
       const isDelivered = order.status === 'Delivered'
       const msg = isDelivered
         ? `Delete delivered order ${label}? Stock and payment will be reversed.`
         : `Delete order ${label}? This cannot be undone.`
-      if (!window.confirm(msg)) return
+      const confirmed = await showConfirmDialog({
+        title: isDelivered ? 'Delete Delivered Order?' : 'Delete Order?',
+        message: msg,
+        confirmText: 'Delete Order',
+        variant: 'danger',
+      })
+      if (!confirmed) return
       try {
         await deleteOrder(order.id)
         toast.success('Order deleted')
@@ -596,7 +564,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
         toast.error('Failed to delete order')
       }
     },
-    [deleteOrder],
+    [deleteOrder, userRole],
   )
 
   const getStatusColor = (status) => {
@@ -608,10 +576,12 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
   }
 
   const attachDeliveryProof = (orderId) => {
+    if (userRole !== 'admin') return
     proofInputRefs.current[orderId]?.click()
   }
 
   const uploadDeliveryProof = async (order, event) => {
+    if (userRole !== 'admin') return
     const file = event.target.files?.[0]
     if (!file) return
 
@@ -645,7 +615,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
   }
 
   const handleStatusUpdate = async (order, status) => {
-    if (!order?.id || !status) return
+    if (userRole !== 'admin' || !order?.id || !status) return
     setStatusUpdatingOrderId(order.id)
     try {
       await updateOrder(order.id, { status })
@@ -676,8 +646,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
           { key: 'OpenConfirm', label: 'Open / Confirm', count: openConfirmCount },
           { key: 'Delivered', label: 'Delivered' },
           { key: 'Roster', kind: 'action', label: 'Roster', onClick: shareDispatchPlan },
-          { key: 'Pending', label: 'Open' },
-          { key: 'Confirmed', label: 'Confirmed' },
           { key: 'All', label: 'All' },
         ].map(({ key, kind, label, count, onClick }) =>
           kind === 'action' ? (
@@ -693,7 +661,12 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
             <button
               key={key}
               type="button"
-              onClick={() => setFilter(key)}
+              onClick={() => {
+                setFilter(key)
+                if (key === 'OpenConfirm') {
+                  setDateFilter('All')
+                }
+              }}
               className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-[0.18em] whitespace-nowrap transition-all inline-flex items-center gap-1.5 shrink-0 ${
                 filter === key
                   ? 'bg-[#131921] text-[#ff9900]'
@@ -722,7 +695,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
           { key: 'All', label: 'Dates', icon: CalendarRange },
           { key: 'Today', label: 'Today', icon: Sun },
           { key: 'Tomorrow', label: 'Tmrw', icon: Clock },
-          { key: 'ThisWeek', label: 'Week', icon: CalendarDays },
         ].map(
           (
             { key, label, icon: Icon }, // eslint-disable-line no-unused-vars
@@ -741,141 +713,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
             </button>
           ),
         )}
-
-        <button
-          key="Month"
-          type="button"
-          onClick={() => {
-            if (dateFilter === 'Month' || dateFilter === 'ThisMonth' || dateFilter === 'LastMonth' || dateFilter === 'Last3Months') {
-              setShowPeriodPicker(!showPeriodPicker)
-            } else {
-              setDateFilter('Month')
-              setShowPeriodPicker(true)
-            }
-          }}
-          className={`px-2 py-1.5 rounded-lg text-[9px] font-extrabold uppercase tracking-wide whitespace-nowrap border transition-all inline-flex items-center gap-1 ${
-            dateFilter === 'Month' || dateFilter === 'ThisMonth' || dateFilter === 'LastMonth' || dateFilter === 'Last3Months'
-              ? 'bg-[#ff9900]/15 text-[#cc7a00] border-[#ff9900]/30'
-              : 'bg-white text-gray-400 border-gray-200'
-          }`}
-        >
-          <Calendar size={12} />
-          <span>
-            {dateFilter === 'Month' && selectedMonth
-              ? new Date(selectedMonth + '-01').toLocaleDateString('en-IN', { month: 'short', year: '2-digit' })
-              : dateFilter === 'ThisMonth'
-                ? 'This M'
-                : dateFilter === 'LastMonth'
-                  ? 'Last M'
-                  : dateFilter === 'Last3Months'
-                    ? '3M'
-                    : 'Month'}
-          </span>
-          <ChevronDown size={10} className={`transition-transform duration-200 ${showPeriodPicker ? 'rotate-180' : ''}`} />
-        </button>
       </div>
-
-      {/* ─── Expandable Month / Custom Range Selector ─── */}
-      {showPeriodPicker && (
-        <div className="bg-[#131921] border border-gray-800 rounded-2xl p-2.5 text-white space-y-2 shadow-sm animate-in fade-in slide-in-from-top-1 duration-200">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-extrabold uppercase tracking-wider text-gray-400 flex items-center gap-1">
-              <Calendar size={12} className="text-[#ff9900]" /> Filter By Month or Range
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowPeriodPicker(false)}
-              className="text-gray-400 hover:text-white p-0.5"
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          {/* Quick Month Presets */}
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-hide">
-            {[
-              {
-                label: 'This Month',
-                active: dateFilter === 'ThisMonth',
-                action: () => {
-                  setDateFilter('ThisMonth')
-                  setSelectedMonth('')
-                },
-              },
-              {
-                label: 'Last Month',
-                active: dateFilter === 'LastMonth',
-                action: () => {
-                  setDateFilter('LastMonth')
-                  setSelectedMonth('')
-                },
-              },
-              {
-                label: 'Last 3M',
-                active: dateFilter === 'Last3Months',
-                action: () => {
-                  setDateFilter('Last3Months')
-                  setSelectedMonth('')
-                },
-              },
-              {
-                label: 'All History',
-                active: dateFilter === 'All',
-                action: () => {
-                  setDateFilter('All')
-                  setSelectedMonth('')
-                  if (hasMoreOrders) {
-                    handleLoadAllHistory()
-                  }
-                },
-              },
-            ].map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={preset.action}
-                className={`px-2.5 py-1 rounded-lg text-[10px] font-bold whitespace-nowrap active:scale-95 transition-all ${
-                  preset.active
-                    ? 'bg-[#ff9900] text-gray-900 font-black'
-                    : 'bg-white/10 hover:bg-white/20 text-white'
-                }`}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Native Month Picker and DB Load Button */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-gray-800 text-xs">
-            <div className="flex items-center gap-1.5 bg-black/40 px-2.5 py-1 rounded-xl border border-gray-700/60">
-              <span className="text-[10px] text-gray-400 font-bold uppercase">Month:</span>
-              <input
-                type="month"
-                value={selectedMonth}
-                onChange={(e) => {
-                  setSelectedMonth(e.target.value)
-                  if (e.target.value) {
-                    setDateFilter('Month')
-                  }
-                }}
-                className="bg-transparent text-white text-xs font-bold outline-none cursor-pointer"
-              />
-            </div>
-
-            {hasMoreOrders && (
-              <button
-                type="button"
-                onClick={handleLoadAllHistory}
-                disabled={loadingOlderOrders}
-                className="px-2.5 py-1 bg-[#ff9900] hover:bg-[#e68a00] text-gray-900 rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all disabled:opacity-50 cursor-pointer shadow-xs"
-              >
-                {loadingOlderOrders ? <Loader2 size={11} className="animate-spin" /> : <History size={11} />}
-                Load DB History
-              </button>
-            )}
-          </div>
-        </div>
-      )}
 
       {filteredOrders.length === 0 ? (
         <div className="bg-white p-10 rounded-3xl text-center border-2 border-dashed border-gray-100 text-gray-400 font-bold italic space-y-3">
@@ -934,6 +772,14 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                         </>
                       )}
                     </span>
+                    {order._hasPendingWrites && (
+                      <span
+                        className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider border border-amber-300 bg-amber-50 text-amber-700"
+                        title="Saved locally — syncing when online"
+                      >
+                        ⏳ Syncing
+                      </span>
+                    )}
                   {order.items && order.items.length > 1 ? (
                     <span className="px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider border border-purple-200 bg-purple-50 text-purple-800">
                       {order.items.length} SKUs
@@ -989,24 +835,39 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
               </div>
             )}
 
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 bg-gray-50 p-2 rounded-xl">
-              <div className="flex items-center gap-2 text-xs font-bold text-gray-500 flex-wrap">
-                <span className="inline-flex items-center gap-1.5">
-                  <Clock size={14} className="text-blue-400 shrink-0" />
-                  <span>{order.date || 'No Date'} @ {order.time || '--:--'}</span>
+            <div
+              data-testid="order-schedule-row"
+              className="mb-3 flex flex-nowrap items-center justify-between gap-1.5 bg-gray-50 px-2.5 py-2 rounded-xl min-w-0"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-gray-600 min-w-0 flex-1 overflow-hidden">
+                <Clock size={13} className="text-blue-400 shrink-0" />
+                <span className="truncate whitespace-nowrap">
+                  {order.date || 'No Date'} @ {order.time || '--:--'}
                 </span>
                 {(() => {
                   const rel = getRelativeDateLabel(order)
                   if (!rel) return null
                   return (
                     <span
-                      className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider border ${rel.badgeClass}`}
+                      className={`shrink-0 whitespace-nowrap px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-tight border ${rel.badgeClass}`}
                     >
                       {rel.label}
                     </span>
                   )
                 })()}
               </div>
+              {userRole === 'admin' && isConfirmed && (
+                <button
+                  type="button"
+                  onClick={() => handleStatusUpdate(order, 'Delivered')}
+                  disabled={statusUpdatingOrderId === order.id}
+                  className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-2 py-1 rounded-lg text-[9px] font-black uppercase tracking-tight shadow-sm transition-all disabled:opacity-60 cursor-pointer flex items-center gap-1 shrink-0 whitespace-nowrap"
+                  title="Mark order as delivered"
+                >
+                  <CheckCircle2 size={11} />
+                  {statusUpdatingOrderId === order.id ? 'Updating...' : 'Mark Delivered'}
+                </button>
+              )}
             </div>
 
             {/* Delivery Address & Maps block */}
@@ -1029,6 +890,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                         href={mapsUrl}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={(e) => handleOpenMapsLink(e, mapsUrl, order)}
                         className="inline-flex items-center gap-1 px-2 py-1 bg-white hover:bg-orange-50 border border-orange-200 text-[#ff9900] text-[9px] font-black uppercase rounded-lg shadow-2xs active:scale-95 transition-all"
                         title="Get Directions"
                       >
@@ -1057,25 +919,27 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
 
             {/* Action Bar */}
             <div
+              role="presentation"
               className="flex flex-wrap justify-between items-center gap-2 pt-1 border-t border-gray-50"
               onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
             >
               <div className="w-full min-w-0 flex items-center gap-1 flex-nowrap overflow-x-auto scrollbar-hide">
                 <button
                   onClick={() => shareOrder(order)}
-                  className="bg-[#25D366]/10 text-[#25D366] p-1.5 rounded-xl shrink-0"
+                  className="bg-[#25D366]/10 text-[#25D366] p-2 rounded-xl shrink-0"
                   title="Share details"
                 >
-                  <Smartphone size={14} />
+                  <Smartphone size={16} />
                 </button>
                 {order.status !== 'Delivered' && (
                   <button
                     onClick={() => callClient(order)}
-                    className="bg-green-50 text-green-600 p-1.5 rounded-xl shrink-0"
+                    className="bg-green-50 text-green-600 p-2 rounded-xl shrink-0"
                     title="Call client"
                     aria-label="Call client"
                   >
-                    <Phone size={14} />
+                    <Phone size={16} />
                   </button>
                 )}
                 {order.status !== 'Delivered' &&
@@ -1083,12 +947,11 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                   <button
                     type="button"
                     onClick={() => callDeliveryContact(order)}
-                    className="bg-sky-50 hover:bg-sky-100 text-sky-700 px-1.5 py-1 rounded-xl active:scale-95 transition-all cursor-pointer shadow-2xs inline-flex items-center gap-1 shrink-0"
+                    className="bg-sky-50 hover:bg-sky-100 text-sky-700 p-2 rounded-xl active:scale-95 transition-all cursor-pointer shadow-2xs inline-flex items-center justify-center shrink-0"
                     title={`Call delivery contact${order.deliveryContactPerson ? `: ${order.deliveryContactPerson}` : ''}`}
                     aria-label="Call delivery contact"
                   >
-                    <PhoneCall size={12} />
-                    <span className="text-[9px] font-black leading-none">Contact</span>
+                    <PhoneCall size={16} />
                   </button>
                 )}
                 {userRole === 'admin' && (
@@ -1096,7 +959,7 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     <button
                       onClick={() => attachDeliveryProof(order.id)}
                       disabled={uploadingProofOrderId === order.id}
-                      className={`${order.proofUrl ? 'bg-blue-100 text-blue-600' : 'bg-amber-50 text-amber-600'} p-1.5 rounded-xl shrink-0`}
+                      className={`${order.proofUrl ? 'bg-blue-100 text-blue-600' : 'bg-amber-50 text-amber-600'} p-2 rounded-xl shrink-0`}
                       title={
                         order.proofUrl
                           ? 'Replace delivery proof photo'
@@ -1104,9 +967,9 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                       }
                     >
                       {uploadingProofOrderId === order.id ? (
-                        <Loader2 size={14} className="animate-spin" />
+                        <Loader2 size={16} className="animate-spin" />
                       ) : (
-                        <Paperclip size={14} />
+                        <Paperclip size={16} />
                       )}
                     </button>
                     <input
@@ -1120,23 +983,23 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     />
                     <button
                       onClick={() => onEdit(order)}
-                      className="bg-blue-50 text-blue-500 p-1.5 rounded-xl shrink-0"
+                      className="bg-blue-50 text-blue-500 p-2 rounded-xl shrink-0"
                     >
-                      <Edit2 size={14} />
+                      <Edit2 size={16} />
                     </button>
                     <button
                       onClick={() => onCopy(order)}
-                      className="bg-gray-100 text-gray-500 p-1.5 rounded-xl shrink-0"
+                      className="bg-gray-100 text-gray-500 p-2 rounded-xl shrink-0"
                     >
-                      <Copy size={14} />
+                      <Copy size={16} />
                     </button>
                     <button
                       onClick={() => handleDelete(order)}
-                      className="bg-red-50 text-red-500 p-1.5 rounded-xl shrink-0"
+                      className="bg-red-50 text-red-500 p-2 rounded-xl shrink-0"
                       title="Delete order"
                       aria-label="Delete order"
                     >
-                      <Trash2 size={14} />
+                      <Trash2 size={16} />
                     </button>
                     <button
                       type="button"
@@ -1144,11 +1007,11 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                         e.stopPropagation()
                         onRecordPayment?.(order)
                       }}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-700 border border-emerald-200 text-[9px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
+                      className="inline-flex items-center justify-center p-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-700 border border-emerald-200 active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
                       title="Record payment"
+                      aria-label="Record payment"
                     >
-                      <HandCoins size={11} />
-                      Pay
+                      <HandCoins size={16} />
                     </button>
                   </>
                 )}
@@ -1159,12 +1022,11 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                     e.stopPropagation()
                     onShareInvoice?.(order)
                   }}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-700 border border-indigo-200 text-[9px] font-black tracking-wide uppercase active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
+                  className="inline-flex items-center justify-center p-2 rounded-xl bg-indigo-100 hover:bg-indigo-200 text-indigo-700 border border-indigo-200 active:scale-95 transition-all cursor-pointer shadow-2xs shrink-0"
                   title="Invoice PDF / WhatsApp"
                   aria-label="Invoice PDF"
                 >
-                  <FileText size={11} />
-                  PDF
+                  <FileText size={16} />
                 </button>
               </div>
 
@@ -1182,18 +1044,6 @@ function OrdersDashboard({ onEdit, onCopy, onRecordPayment, onShareInvoice }) {
                       >
                         <Check size={12} />
                         {statusUpdatingOrderId === order.id ? 'Updating...' : 'Confirm'}
-                      </button>
-                    )}
-                    {isConfirmed && (
-                      <button
-                        type="button"
-                        onClick={() => handleStatusUpdate(order, 'Delivered')}
-                        disabled={statusUpdatingOrderId === order.id}
-                        className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-3.5 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider shadow-sm transition-all disabled:opacity-60 cursor-pointer flex items-center gap-1"
-                        title="Mark order as delivered"
-                      >
-                        <CheckCircle2 size={12} />
-                        {statusUpdatingOrderId === order.id ? 'Updating...' : 'Mark Delivered'}
                       </button>
                     )}
                     {isDelivered && (

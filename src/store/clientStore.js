@@ -24,7 +24,7 @@ import { db } from '../firebase-config'
 import { DEFAULT_SKU, getSkuMeta, WATER_SKUS } from '../constants/skus'
 import { findMatchingSku } from '../utils/skuAliasUtils'
 import { consolidateRetailSales, normalizeDeliveryTime } from '../utils/salesBatchUtils'
-import { DEFAULT_ACCOUNTS, getAccountMeta } from '../constants/accounts'
+import { DEFAULT_ACCOUNTS } from '../constants/accounts'
 import {
   normalizeOrderWriteData,
   normalizeOrderDoc,
@@ -37,6 +37,7 @@ import { ensureEnglishText, normalizeDigits } from '../utils/textUtils'
 import { normalizeCoordinate } from '../utils/locationUtils'
 import { findMatchingClient } from '../utils/clientMatchingUtils'
 import { buildClientSearchIndexFields, extractSearchTermsForRemoteQuery } from '../utils/clientIndexUtils'
+import { readIdbCache, writeIdbCache } from '../utils/idbCache'
 import { detectRuleConflict } from '../utils/aiMemoryUtils'
 import {
   DEFAULT_STAFF,
@@ -55,13 +56,26 @@ import {
 import {
   createStaffTaskInDb,
   sendTaskFollowUpSms,
-  checkIsDayTime,
 } from '../services/taskService'
 
 const digitsOnly = (value) =>
   Array.from(normalizeDigits(String(value || '')))
     .filter((ch) => ch >= '0' && ch <= '9')
     .join('')
+
+const isOfflineMode = () =>
+  typeof navigator !== 'undefined' && navigator.onLine === false
+
+const awaitOfflineAwareWrite = async (writePromise, fallbackResult = { offlineQueued: true }) => {
+  if (!isOfflineMode()) {
+    return await writePromise
+  }
+  Promise.resolve(writePromise).catch(() => {})
+  return await Promise.race([
+    writePromise,
+    new Promise((resolve) => setTimeout(() => resolve({ ...fallbackResult, offlineQueued: true }), 250)),
+  ])
+}
 
 /**
  * Verifies how much active invoiced balance remains in `payments` for a given order
@@ -320,9 +334,9 @@ export const useClientStore = create((set, get) => ({
   aiPrefillPrompt: '',
   aiPrefillFile: null,
   aiSettings: {
-    activeModel: 'gemini-3.5-flash-lite',
-    fallbackModel: 'gemini-2.5-flash',
-    maxOutputTokens: 600,
+    activeModel: 'gemini-4-hydrogen',
+    fallbackModel: 'gemini-3.6-flash',
+    maxOutputTokens: 1200,
   },
   aiMemories: [],
   aiMemoriesLoading: false,
@@ -431,6 +445,15 @@ export const useClientStore = create((set, get) => ({
     stockSubscriberCount += 1
 
     if (!stockUnsubscribe) {
+      if ((get().stockEntries || []).length === 0) {
+        readIdbCache('stock_cache_v1')
+          .then((cached) => {
+            if (Array.isArray(cached) && cached.length > 0 && (get().stockEntries || []).length === 0) {
+              set({ stockEntries: cached })
+            }
+          })
+          .catch(() => {})
+      }
       const q = query(
         collection(db, 'stock'),
         orderBy('createdAt', 'desc'),
@@ -442,6 +465,9 @@ export const useClientStore = create((set, get) => ({
         )
         const lastDoc = snapshot.docs[snapshot.docs.length - 1] || null
         const merged = mergeAndSortStockEntries(liveStockEntriesCache, olderStockEntriesCache)
+        if (liveStockEntriesCache.length > 0) {
+          writeIdbCache('stock_cache_v1', liveStockEntriesCache.slice(0, 100)).catch(() => {})
+        }
         set((state) => ({
           stockEntries: merged,
           _lastStockDoc: state._lastStockDoc || lastDoc,
@@ -615,6 +641,13 @@ export const useClientStore = create((set, get) => ({
   fetchAccountsSummary: () => {
     accountsSubscriberCount += 1
     if (!accountsUnsubscribe) {
+      readIdbCache('accounts_summary_v1')
+        .then((cached) => {
+          if (cached && typeof cached === 'object') {
+            set({ accountsSummary: cached, accountsLoading: false })
+          }
+        })
+        .catch(() => {})
       set({ accountsLoading: true })
       accountsUnsubscribe = onSnapshot(
         ACCOUNTS_SUMMARY_DOC,
@@ -628,6 +661,7 @@ export const useClientStore = create((set, get) => ({
               counter: Number(rawBalances.counter) || 0,
               bank: Number(rawBalances.bank) || 0,
             }
+            writeIdbCache('accounts_summary_v1', balances).catch(() => {})
             set({ accountsSummary: balances, accountsLoading: false })
           } else {
             const initialBalances = { nilesh: 0, hiteshbhai: 0, counter: 0, bank: 0 }
@@ -1147,6 +1181,14 @@ export const useClientStore = create((set, get) => ({
     set({ aiDrawerOpen: open, aiPrefillPrompt: initialPrompt, aiPrefillFile: initialFile })
   },
 
+  setAiPrefill: (initialPrompt = '', initialFile = null) => {
+    set({ aiPrefillPrompt: initialPrompt, aiPrefillFile: initialFile })
+  },
+
+  clearAiPrefill: () => {
+    set({ aiPrefillPrompt: '', aiPrefillFile: null })
+  },
+
   fetchAiSettings: async () => {
     try {
       const snap = await getDoc(doc(db, 'config', 'aiSettings'))
@@ -1154,9 +1196,9 @@ export const useClientStore = create((set, get) => ({
         const data = snap.data()
         set({
           aiSettings: {
-            activeModel: data.activeModel || 'gemini-3.5-flash-lite',
-            fallbackModel: data.fallbackModel || 'gemini-2.5-flash',
-            maxOutputTokens: data.maxOutputTokens || 600,
+            activeModel: data.activeModel || 'gemini-4-hydrogen',
+            fallbackModel: data.fallbackModel || 'gemini-3.6-flash',
+            maxOutputTokens: data.maxOutputTokens || 1200,
           },
         })
       }
@@ -1190,6 +1232,15 @@ export const useClientStore = create((set, get) => ({
   fetchAiMemories: () => {
     aiMemoriesSubscriberCount++
     if (aiMemoriesSubscriberCount === 1) {
+      if ((get().aiMemories || []).length === 0) {
+        readIdbCache('ai_memories_v1')
+          .then((cached) => {
+            if (Array.isArray(cached) && cached.length > 0 && (get().aiMemories || []).length === 0) {
+              set({ aiMemories: cached, aiMemoriesLoading: false })
+            }
+          })
+          .catch(() => {})
+      }
       set({ aiMemoriesLoading: true })
       const q = query(collection(db, 'aiMemories'), orderBy('createdAt', 'desc'))
       aiMemoriesUnsubscribe = onSnapshot(
@@ -1199,6 +1250,7 @@ export const useClientStore = create((set, get) => ({
             id: d.id,
             ...d.data(),
           }))
+          writeIdbCache('ai_memories_v1', memories).catch(() => {})
           set({ aiMemories: memories, aiMemoriesLoading: false })
         },
         (err) => {
@@ -1420,12 +1472,23 @@ export const useClientStore = create((set, get) => ({
     leadsSubscriberCount++
     if (leadsUnsubscribe) return leadsUnsubscribe
 
+    if ((get().leads || []).length === 0) {
+      readIdbCache('leads_cache_v1')
+        .then((cached) => {
+          if (Array.isArray(cached) && cached.length > 0 && (get().leads || []).length === 0) {
+            set({ leads: cached })
+          }
+        })
+        .catch(() => {})
+    }
+
     const q = query(collection(db, 'leads'), orderBy('createdAt', 'desc'), limit(100))
 
     leadsUnsubscribe = onSnapshot(
       q,
       (snapshot) => {
         const fetchedLeads = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
+        writeIdbCache('leads_cache_v1', fetchedLeads.slice(0, 100)).catch(() => {})
         set({ leads: fetchedLeads })
       },
       (error) => {
@@ -1456,6 +1519,22 @@ export const useClientStore = create((set, get) => ({
     await deleteDoc(doc(db, 'leads', id))
   },
 
+  purgeOldLeads: async (keepCount = 50) => {
+    const keep = Math.max(0, Number(keepCount) || 50)
+    const snap = await getDocs(query(collection(db, 'leads'), orderBy('createdAt', 'desc')))
+    if (!snap || snap.empty || snap.docs.length <= keep) {
+      return 0
+    }
+    const toDelete = snap.docs.slice(keep)
+    for (let i = 0; i < toDelete.length; i += 100) {
+      const chunk = toDelete.slice(i, i + 100)
+      await Promise.all(chunk.map((d) => deleteDoc(doc(db, 'leads', d.id))))
+    }
+    const keptLeads = snap.docs.slice(0, keep).map((d) => ({ id: d.id, ...d.data() }))
+    set({ leads: keptLeads })
+    return toDelete.length
+  },
+
   updateLead: async (id, data) => {
     await updateDoc(doc(db, 'leads', id), data)
   },
@@ -1463,6 +1542,15 @@ export const useClientStore = create((set, get) => ({
   fetchStaff: () => {
     staffSubscriberCount += 1
     if (!staffUnsubscribe) {
+      if ((get().staffList || []).length === 0) {
+        readIdbCache('staff_cache_v1')
+          .then((cached) => {
+            if (Array.isArray(cached) && cached.length > 0 && (get().staffList || []).length === 0) {
+              set({ staffList: cached, staffLoading: false })
+            }
+          })
+          .catch(() => {})
+      }
       set({ staffLoading: true })
       getStaffList().catch((err) => console.warn('[StaffSalary] seed error:', err))
 
@@ -1472,6 +1560,7 @@ export const useClientStore = create((set, get) => ({
         (snap) => {
           let list = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
           if (list.length === 0) list = DEFAULT_STAFF
+          writeIdbCache('staff_cache_v1', list).catch(() => {})
           set({ staffList: list, staffLoading: false })
         },
         (err) => {
@@ -1890,8 +1979,15 @@ export const useClientStore = create((set, get) => ({
       status: 'Pending',
       createdAt: serverTimestamp(),
     }
-    const docRef = await addDoc(collection(db, 'orders'), orderPayload)
-    return { id: docRef.id, ...orderPayload }
+    const docRef = await awaitOfflineAwareWrite(addDoc(collection(db, 'orders'), orderPayload), {
+      id: orderId,
+      offlineQueued: true,
+    })
+    return {
+      id: docRef?.id || orderId,
+      ...orderPayload,
+      ...(docRef?.offlineQueued ? { offlineQueued: true } : {}),
+    }
   },
 
   createBatchSales: async (salesList) => {
@@ -2179,6 +2275,9 @@ export const useClientStore = create((set, get) => ({
           accountId: targetAccountId,
           date: Timestamp.fromDate(entryDate),
           note: entry.notes || entry.note || '',
+          ...(entry.startKm !== undefined && entry.startKm !== '' && Number.isFinite(Number(entry.startKm))
+            ? { startKm: Number(entry.startKm) }
+            : {}),
           createdAt: serverTimestamp(),
         }
         await addDoc(collection(db, 'expenses'), payload)
@@ -2219,8 +2318,13 @@ export const useClientStore = create((set, get) => ({
 
     const amount = Number(data.amount) || 0
     if (data.clientId && amount > 0) {
+      const paymentYmd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(
+        paymentDate instanceof Date && !Number.isNaN(paymentDate.getTime()) ? paymentDate : new Date(),
+      )
       await updateDoc(doc(db, 'customers', data.clientId), {
         outstanding: increment(-amount),
+        active: true,
+        lastPaymentDate: paymentYmd,
       })
     }
 
@@ -2289,10 +2393,22 @@ export const useClientStore = create((set, get) => ({
   },
 
   fetchClients: (initialLimit = 200) => {
+    if ((get().clients || []).length === 0) {
+      readIdbCache('clients_cache_v1')
+        .then((cached) => {
+          if (Array.isArray(cached) && cached.length > 0 && (get().clients || []).length === 0) {
+            set({ clients: cached })
+          }
+        })
+        .catch(() => {})
+    }
     const q = query(collection(db, 'customers'), orderBy('name'), limit(initialLimit))
     return onSnapshot(q, (snapshot) => {
       const liveDocs = snapshot.docs.map((doc) => normalizeClientDoc(doc.id, doc.data()))
       const lastDoc = snapshot.docs[snapshot.docs.length - 1] || null
+      if (liveDocs.length > 0) {
+        writeIdbCache('clients_cache_v1', liveDocs.slice(0, 300)).catch(() => {})
+      }
 
       set((state) => {
         const liveIds = new Set(liveDocs.map((d) => d.id))
@@ -2428,11 +2544,27 @@ export const useClientStore = create((set, get) => ({
   },
 
   fetchOrders: (initialLimit = 100) => {
+    if ((get().orders || []).length === 0) {
+      readIdbCache('orders_cache_v1')
+        .then((cached) => {
+          if (Array.isArray(cached) && cached.length > 0 && (get().orders || []).length === 0) {
+            set({ orders: cached })
+          }
+        })
+        .catch(() => {})
+    }
     const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(initialLimit))
     return onSnapshot(q, (snapshot) => {
       const docs = snapshot.docs
-        .map((doc) => normalizeOrderDoc({ id: doc.id, ...doc.data() }))
+        .map((doc) => ({
+          ...normalizeOrderDoc({ id: doc.id, ...doc.data() }),
+          _hasPendingWrites: Boolean(doc.metadata?.hasPendingWrites),
+        }))
         .sort((a, b) => getOrderSortTime(b) - getOrderSortTime(a))
+
+      if (docs.length > 0) {
+        writeIdbCache('orders_cache_v1', docs.slice(0, 150)).catch(() => {})
+      }
 
       const lastDoc = snapshot.docs[snapshot.docs.length - 1] || null
 
@@ -2565,8 +2697,11 @@ export const useClientStore = create((set, get) => ({
     const normalizedData = normalizeOrderWriteData(data, true)
     const orderRef = doc(db, 'orders', id)
     const localExisting = get().orders.find((o) => o.id === id)
-    const orderSnap = await getDoc(orderRef)
-    const remoteExisting = orderSnap.exists() ? { id, ...orderSnap.data() } : null
+    let orderSnap = null
+    if (!(isOfflineMode() && localExisting)) {
+      orderSnap = await getDoc(orderRef)
+    }
+    const remoteExisting = orderSnap?.exists?.() ? { id, ...orderSnap.data() } : null
     const existing = localExisting || remoteExisting
     if (
       existing &&
@@ -2819,11 +2954,15 @@ export const useClientStore = create((set, get) => ({
         })
       }
     }
-    await updateDoc(orderRef, {
-      ...normalizedData,
-      ...getLegacyLocationCleanupPatch(),
-      ...extraOrderPatch,
-    })
+    const writeRes = await awaitOfflineAwareWrite(
+      updateDoc(orderRef, {
+        ...normalizedData,
+        ...getLegacyLocationCleanupPatch(),
+        ...extraOrderPatch,
+      }),
+      { id, offlineQueued: true },
+    )
+    return { id, ...(writeRes?.offlineQueued ? { offlineQueued: true } : {}) }
   },
 
   deleteOrder: async (id) => {

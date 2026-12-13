@@ -1,7 +1,19 @@
 import fs from 'fs'
 import path from 'path'
+import { Buffer } from 'node:buffer'
 import { fileURLToPath } from 'url'
+import { createRequire } from 'node:module'
 import { describe, expect, it } from 'vitest'
+
+const require = createRequire(import.meta.url)
+const {
+  CANONICAL_SKUS_FALLBACK,
+  getCoreSkillRules,
+  getTextAgentSkillRules,
+  getVisionSkillRules,
+  formatSkuSlangForPrompt,
+  buildStaticSystemInstruction,
+} = require('../../functions/aiSkillPrompt')
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -11,10 +23,11 @@ describe('Anjani Operations Skill Contract', () => {
   const srcSkillPath = path.join(repoRoot, 'src/skills/anjani-operations/SKILL.md')
   const fnSkillPath = path.join(repoRoot, 'functions/skills/anjani-operations/SKILL.md')
 
-  it('keeps client and Cloud Functions SKILL.md copies byte-for-byte synchronized', () => {
+  it('keeps client and Cloud Functions SKILL.md copies byte-for-byte synchronized and compact (~6.8 KB)', () => {
     const srcSkill = fs.readFileSync(srcSkillPath, 'utf8')
     const fnSkill = fs.readFileSync(fnSkillPath, 'utf8')
     expect(srcSkill).toBe(fnSkill)
+    expect(Buffer.byteLength(fnSkill, 'utf8')).toBeLessThanOrEqual(7200)
   })
 
   it('enforces best-practice operational rules including two-layer UI harmony, draft mutability, WhatsApp ownership, prior image references, surname conflict guard, deliveryContactPerson, and zero hardwiring', () => {
@@ -24,13 +37,14 @@ describe('Anjani Operations Skill Contract', () => {
       path.join(repoRoot, '.agents/skills/anjani-ai-architecture/SKILL.md'),
       'utf8',
     )
-    expect(skill).toContain('version: 5.7.0')
+    expect(skill).toContain('version: 5.8.0')
     expect(skill).toContain('Active Expense Categories')
     expect(skill).toContain('visualActionText')
     expect(skill).toContain('fromParty')
     expect(skill).toContain('toParty')
     expect(skill.toLowerCase()).not.toContain('shree sai petroleum')
     expect(skill.toLowerCase()).not.toContain('petroleum')
+    expect(skill).toContain('\n## 2.')
     expect(skill).toContain('\n## 3.')
     expect(skill).toContain('\n## 4.')
     expect(skill).toContain('manage_staff')
@@ -38,6 +52,9 @@ describe('Anjani Operations Skill Contract', () => {
     expect(skill).toContain('edit_staff_advance')
     expect(skill).toContain('staff_advance')
     expect(skill).toContain('salary_settlements')
+    expect(skill).toContain('intelligence_reports')
+    expect(skill).toContain('sms_schedules')
+    expect(skill).toContain('expense_categories')
     expect(skill).toContain('deletePermanent: true')
     expect(skill).toContain('reconcile: true')
     expect(skill).toContain("days`/`startDate`/`endDate` + `status: 'completed'")
@@ -48,6 +65,8 @@ describe('Anjani Operations Skill Contract', () => {
     expect(skill).toContain('Prior Image & Thread References')
     expect(skill).toContain('inspect_prior_image')
     expect(skill).toContain('submit_ai_feedback')
+    expect(skill).toContain('This is beyond my current AI capabilities')
+    expect(skill).toContain('Submit improvement feedback')
     expect(skill).toContain('record_staff_advance')
     expect(skill).toContain('cancel_staff_advance')
     expect(skill).toContain('settle_staff_salary')
@@ -64,7 +83,10 @@ describe('Anjani Operations Skill Contract', () => {
     expect(skill).toContain('deliveryContactPerson')
     expect(skill).toContain('sequential: true')
     expect(skill).toContain('Finance Direction Split')
-    expect(skill).toContain('vendorName, billNumber, billDate')
+    expect(skill).toContain('vendorName,billNumber,billDate')
+    expect(skill).toContain('amountCollected')
+    expect(skill).toContain('sourceAccountId:"bank"|"counter"|"<staffId>"')
+    expect(skill).toContain('staffName,payeeName,mobile,amount')
     expect(skill).not.toContain('supplierName')
     expect(skill).not.toContain('invoiceNumber')
     expect(skill).not.toContain('Bailey 1 Liter')
@@ -94,5 +116,49 @@ describe('Anjani Operations Skill Contract', () => {
     expect(archSkill).not.toContain('update_time')
     expect(archSkill).not.toContain('all 5 SKUs')
     expect(archSkill).not.toContain('all 5 canonical SKUs')
+  })
+
+  it('slices SKILL.md cleanly per mode and covers all 9 canonical SKUs dynamically in formatSkuSlangForPrompt', () => {
+    const skill = fs.readFileSync(fnSkillPath, 'utf8')
+    const core = getCoreSkillRules(skill)
+    const textAgent = getTextAgentSkillRules(skill)
+    const vision = getVisionSkillRules(skill)
+
+    // Zero-tool JSON extractors never ingest tool/UI rules
+    expect(core).toContain('Core Grounding & Guardrails')
+    expect(core).not.toContain('update_draft')
+    expect(core).not.toContain('edit_order')
+    expect(core).not.toContain('---NEXT---')
+    expect(core).not.toContain('inspect_prior_image')
+    expect(core).not.toContain('submit_ai_feedback')
+    expect(core).not.toContain('\n## 2.')
+    expect(core).not.toContain('\n## 3.')
+    expect(core).not.toContain('\n## 4.')
+
+    // Stage 2 text agent includes ## 1-3 and excludes Vision ## 4
+    expect(textAgent).toContain('\n## 2.')
+    expect(textAgent).toContain('\n## 3.')
+    expect(textAgent).not.toContain('\n## 4.')
+    expect(buildStaticSystemInstruction(skill)).toBe(textAgent)
+
+    // Vision OCR includes ## 1 + ## 4 and excludes agent/tool sections ## 2-3
+    expect(vision).toContain('Core Grounding & Guardrails')
+    expect(vision).toContain('Multimodal Vision OCR')
+    expect(vision).not.toContain('\n## 2.')
+    expect(vision).not.toContain('\n## 3.')
+
+    // Dynamic 9-SKU coverage in formatSkuSlangForPrompt
+    const slangDefault = formatSkuSlangForPrompt()
+    expect(CANONICAL_SKUS_FALLBACK).toHaveLength(9)
+    for (const sku of CANONICAL_SKUS_FALLBACK) {
+      expect(slangDefault).toContain(sku.label)
+    }
+
+    const slangCustom = formatSkuSlangForPrompt([
+      { id: 'anjani_200ml', label: 'Anjani 200ml', unit: 'Box', piecesPerBox: 48 },
+      { id: 'bisleri_1l', label: 'Bisleri 1 Liter', unit: 'Case / Box' },
+    ])
+    expect(slangCustom).toContain('Bisleri 1 Liter')
+    expect(slangCustom).not.toContain('Rushi 500ml')
   })
 })

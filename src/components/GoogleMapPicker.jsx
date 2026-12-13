@@ -147,21 +147,23 @@ export default function GoogleMapPicker({ initialAddress = '', onChange }) {
   const activeSearchIdRef = useRef(0)
 
   const [searchTerm, setSearchTerm] = useState(initialAddress || '')
+  const [prevInitialAddress, setPrevInitialAddress] = useState(initialAddress)
   const [predictions, setPredictions] = useState([])
   const [isSearching, setIsSearching] = useState(false)
   const [error, setError] = useState('')
   const [isFocused, setIsFocused] = useState(false)
   const [gettingGps, setGettingGps] = useState(false)
 
-  useEffect(() => {
-    onChangeRef.current = onChange
-  }, [onChange])
-
-  useEffect(() => {
+  if (initialAddress !== prevInitialAddress) {
+    setPrevInitialAddress(initialAddress)
     if (!isFocused) {
       setSearchTerm(initialAddress || '')
     }
-  }, [initialAddress, isFocused])
+  }
+
+  useEffect(() => {
+    onChangeRef.current = onChange
+  }, [onChange])
 
   useEffect(() => {
     let isActive = true
@@ -192,9 +194,11 @@ export default function GoogleMapPicker({ initialAddress = '', onChange }) {
   useEffect(() => {
     const cleanTerm = searchTerm ? searchTerm.trim() : ''
     if (!cleanTerm || cleanTerm.length < 2) {
-      setPredictions([])
-      setIsSearching(false)
-      return
+      const resetTimer = setTimeout(() => {
+        setPredictions([])
+        setIsSearching(false)
+      }, 0)
+      return () => clearTimeout(resetTimer)
     }
 
     if (suppressNextSearchRef.current) {
@@ -230,26 +234,26 @@ export default function GoogleMapPicker({ initialAddress = '', onChange }) {
         mapLink: cleanTerm,
       })
 
-      setPredictions([
-        {
-          id: 'pasted-url',
-          label: initialLabel,
-          resolvedAddress: directPlace || cleanTerm,
-          lat: initLat,
-          lng: initLng,
-          mapLink: cleanTerm,
-          source: 'pasted-url',
-        },
-      ])
-      setIsSearching(false)
-
-      if (
+      const shouldResolveMapLink =
         cleanTerm.includes('maps.app.goo.gl') ||
         cleanTerm.includes('goo.gl/maps') ||
         cleanTerm.includes('google.com/maps')
-      ) {
-        setIsSearching(true)
-        if (app) {
+
+      const urlTimer = setTimeout(() => {
+        setPredictions([
+          {
+            id: 'pasted-url',
+            label: initialLabel,
+            resolvedAddress: directPlace || cleanTerm,
+            lat: initLat,
+            lng: initLng,
+            mapLink: cleanTerm,
+            source: 'pasted-url',
+          },
+        ])
+        setIsSearching(shouldResolveMapLink && Boolean(app))
+
+        if (shouldResolveMapLink && app) {
           try {
             const functions = getFunctions(app, 'asia-south1')
             const resolveMapLink = httpsCallable(functions, 'resolveMapLink')
@@ -296,18 +300,15 @@ export default function GoogleMapPicker({ initialAddress = '', onChange }) {
           } catch (_e) {
             setIsSearching(false)
           }
-        } else {
-          setIsSearching(false)
         }
-      }
-      return
+      }, 0)
+      return () => clearTimeout(urlTimer)
     }
 
     // Step 1: Instant local Vadodara + 50 km landmarks for zero-latency feedback
     const localMatches = searchVadodaraLandmarks(cleanTerm, 6)
-    if (localMatches.length > 0) {
-      setPredictions(localMatches)
-    }
+    const localTimer =
+      localMatches.length > 0 ? setTimeout(() => setPredictions(localMatches), 0) : null
 
     const currentSearchId = ++activeSearchIdRef.current
 
@@ -471,6 +472,7 @@ export default function GoogleMapPicker({ initialAddress = '', onChange }) {
     }, 200)
 
     return () => {
+      if (localTimer) clearTimeout(localTimer)
       clearTimeout(timer)
     }
   }, [searchTerm])

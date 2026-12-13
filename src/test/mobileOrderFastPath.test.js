@@ -121,6 +121,27 @@ describe('mobileOrderFastPath (Zero-Token Speed + Full Mobile Accuracy)', () => 
       promptText: 'Balance for +91 97777 66666',
     })
     expect(textSel.knownClientsMode).toBe('filtered')
-    expect(textSel.knownClients).toEqual(['Client 5 [9800000005 | 9777766666]'])
+    expect(textSel.knownClients).toEqual(['Client 5 [9800000005]'])
+
+    const rateAltSel = selectClientPayloadForAi({
+      clients: [
+        {
+          id: 'c-alt',
+          name: 'Upendrabhai',
+          displayName: 'Unnati Caterers',
+          contactPerson: 'Sureshbhai',
+          mobile: '9879656042',
+          alternateMobile: '9988776655',
+          rate: 130,
+          active: true,
+        },
+      ],
+      filePayload: null,
+      apiMode: 'auto',
+      promptText: 'Order for Unnati Caterers',
+    })
+    expect(rateAltSel.knownClients).toEqual(['Unnati Caterers [Upendrabhai | ₹130 | 9879656042]'])
+    expect(rateAltSel.knownClients[0]).not.toContain('contact:')
+    expect(rateAltSel.knownClients[0]).not.toContain('9988776655')
   })
 })

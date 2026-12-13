@@ -8,12 +8,16 @@
 ---
 
 ## Product Catalog & SKUs (`src/constants/skus.js`)
-All water products are defined centrally in `src/constants/skus.js`:
-- **`Anjani 200ml`** (Default SKU, Unit: `Box`, Brand: `Anjani`, Color: Blue)
+All 9 canonical water products are defined centrally in `src/constants/skus.js`:
+- **`Anjani 200ml`** (Default SKU, Unit: `Box`, 48 pcs/box, Brand: `Anjani`, Color: Blue)
 - **`Bailey 250ml`** (Unit: `Case / Box`, Brand: `Bailey`, Color: Emerald)
 - **`Bailey 500ml`** (Unit: `Case / Box`, Brand: `Bailey`, Color: Cyan)
 - **`Bailey 1 Liter`** (Unit: `Case / Box`, Brand: `Bailey`, Color: Indigo)
 - **`Bailey 2 Liter`** (Unit: `Case / Box`, Brand: `Bailey`, Color: Purple)
+- **`Bisleri 200ml`** (Unit: `Case / Box`, Brand: `Bisleri`, Color: Teal)
+- **`Bisleri 1 Liter`** (Unit: `Case / Box`, Brand: `Bisleri`, Color: Emerald)
+- **`Rushi 500ml`** (Unit: `Case / Box`, Brand: `Rushi`, Color: Amber)
+- **`Rushi 1 Liter`** (Unit: `Case / Box`, Brand: `Rushi`, Color: Orange)
 
 ### Helper Functions:
 - `getSkuMeta(skuLabel)`: Case-insensitive lookup returning the SKU configuration object, falling back to `Anjani 200ml` for legacy/unspecified records.
@@ -87,7 +91,7 @@ All water products are defined centrally in `src/constants/skus.js`:
   - When an order is marked `Delivered` in `clientStore.js`, stock is debited individually for each SKU in `order.items` (or fallback top-level `order.sku`).
   - Deleting a delivered order reverses each line-item's debit individually.
 - **Factory Batch Stock Inward (`AddStockModal.jsx`):**
-  - Allows receiving plant shipments across all 5 SKUs in a single entry (`addStockBatch(entries, defaultNarration)`).
+  - Allows receiving plant shipments across all 9 SKUs in a single entry (`addStockBatch(entries, defaultNarration)`).
   - Also supports single-SKU manual inward (+) and wastage/outward (-) adjustments.
   - Automatically syncs total quantity aggregate in `meta/stockSummary`.
 - `StockDashboard.jsx` includes full SKU filtering and integrates `AddStockModal`.
@@ -114,10 +118,12 @@ All water products are defined centrally in `src/constants/skus.js`:
   - `importantFields` includes `sku` and `product`.
   - Notification SMS and push alert format includes `SKU: ${resolved.sku || 'Anjani 200ml'}` and `${sQty} ${sSku} for ${sName}`.
 - `sendOrderReminder`: Daily reminder SMS includes SKU.
-- `askAnjaniAi`: OnCall callable function in region `asia-south1`. Uses Gemini 2.5 (`gemini-2.5-flash-lite` primary with `gemini-2.5-flash` fallback) with structured JSON Tool Calling / Operational Intent Classification.
-  - Strict Token & Budget Guards: 300 requests/day per user ceiling (< ₹4/day maximum cost) and strict `maxOutputTokens: 500`.
-  - Structured Intent Actions: `orders_query`, `order_create`, `staff_reminder`, `accounts_query`, `stock_query`, `dues_query`, `tasks_query`, `location_update`, `update_date`, `update_time`, `update_price`, `update_qty`, `chat_reply`.
-  - Multimodal Vision: High-precision vendor bill OCR, payment receipt verification, and customer onboarding card scanning.
+- `askAnjaniAi`: OnCall callable function in region `asia-south1`. Uses Gemini 4 (`gemini-4-hydrogen` via Vertex AI `global` primary) with regional fallback (`gemini-3.6-flash` / `gemini-3.5-flash-lite` in `asia-south1`), hot-swappable via `config/aiSettings`.
+  - Two-Stage Token Optimizer (`functions/aiRouter.js`) + Composable ReAct Read Engine (`functions/aiReadTools.js`) + Slicing/Prompt Cache (`functions/aiSkillPrompt.js`) + Zero-Token Vision Reconciliation (`functions/visionReconcile.js`):
+    - Compact runtime `SKILL.md` (~6.8 KB) sliced cleanly for zero-tool JSON extractors (`getCoreSkillRules()`), 100% static cacheable Stage 2 text turns (`getTextAgentSkillRules()`), and multimodal Vision OCR (`getVisionSkillRules()`).
+    - Dynamic 9-SKU `formatSkuSlangForPrompt()` injected outside `staticSystemInstruction` and outside `buildBoundedRuntimeContext`'s 4,200-char client/memory budget.
+    - Daily IST per-user rate/voice caps (default 300 requests/day), `maxOutputTokens: 1200` default (`2500+` for JSON extraction), and `meta/aiUsage_*` cached-token telemetry (benchmarked via `functions/aiEvalBenchmark.js` & `scripts/evalAiBenchmark.cjs`).
+  - Multimodal Vision & OCR: Payment receipts (`receive_payment`, `accounts_cash`, `staff_advance`), retail sales / WhatsApp chat screenshots (`retail_sales`), vendor bills (`vendor_bill`), visiting cards (`create_client`), and compound actions (`compound_action`).
 - Deploy command: `firebase deploy --only functions:askAnjaniAi` or `firebase deploy --only functions`.
 
 ---
@@ -127,23 +133,24 @@ All water products are defined centrally in `src/constants/skus.js`:
    - All conversational text typed by the user (English, Gujarati, Hindi, Hinglish) flows DIRECTLY to `askAnjaniAi` (Gemini Tool Calling Agent).
    - NEVER add natural language regex patterns, regex keyword interceptors, or manual grammar parsers in client-side code.
    - When new natural language features or commands are added:
-     1. Add the tool/intent schema in `functions/index.js` (`operationalAgentPrompt`).
-     2. Add the structured intent handler in `src/components/AiAssistantDrawer.jsx` (`resData.type === 'your_new_intent'`).
+     1. Add the tool schema in `functions/index.js` (`ANJANI_FUNCTION_DECLARATIONS` or `READ_AGENT_TOOL_DECLARATIONS`) and map it in `functions/aiRouter.js` (`DOMAIN_TOOL_MAP`).
+     2. Add concise, zero-hardwiring behavioral/routing rules in `src/skills/anjani-operations/SKILL.md` and keep `functions/skills/anjani-operations/SKILL.md` byte-for-byte identical (`<= 7200` bytes).
+     3. Add the structured intent handler in `src/components/AiAssistantDrawer.jsx` (`resData.type === 'your_new_intent'`).
 2. **Deterministic Client-Side Actions (0ms Latency, 0 Tokens):**
    - **Interactive Chatbot Flows (`src/utils/chatbotFlowEngine.js`):** Multi-step clickable chip questionnaires for `flow_order`, `flow_task`, `flow_payment`, `flow_expense`, `flow_cash`, `flow_staff`.
-   - **Main Menu Quick Chips:** 5 categorized domain sections (Orders & Dispatch, Staff Tasks & Operations, Payments & Expenses, Cash & Staff Advances, Reports & Balances). Direct chip clicks execute instant client-side queries without calling the LLM.
+   - **`menu` / `bot` Command (`getMainMenuMessage`):** Empty drawer state is minimal (`Anjani AI`); typing `menu` / `bot` / `main menu` renders `MAIN_MENU_CHIPS` (grouped across 5 domain sections in `MAIN_MENU_GROUPS`) for instant 0ms client-side queries (`query_orders`, `query_tasks`, `query_dues`, `query_stock`) or launching guided flows without calling the LLM.
    - **Numbered Card Action Selection:** When an order card or draft sheet is open with numbered options (`[1] Confirm [2] Reschedule [3] Cancel`), typing `1`, `2`, or `3` triggers that button directly.
    - **Utility Autocomplete:** Typing `/` opens the SKU rate menu; typing `@` opens the customer picker.
 3. **Client-Side Image Downsampler (`src/utils/aiImageHelper.js`):**
    - High-resolution vendor invoice/challan photos are resized via HTML5 Canvas to max 1280px JPEG (~150KB) in the browser before sending.
    - Keeps multimodal vision token consumption fixed at ~258 tokens (~₹0.001 INR per scan).
 4. **Strict SKU Mapping & 1-Tap Inward:**
-   - Multimodal OCR is constrained to Annapurna's 5 exact warehouse SKUs: `Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, and `Bailey 2 Liter`.
+   - Multimodal OCR maps across all 9 canonical warehouse SKUs (`Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, `Bailey 2 Liter`, `Bisleri 200ml`, `Bisleri 1 Liter`, `Rushi 500ml`, `Rushi 1 Liter`).
    - Renders an interactive confirmation card with quantity steppers (`+` / `-`).
    - "Confirm & Inward to Stock" invokes `addStockBatch()` to record a batch inward transaction in Firestore `collection('stock')` and update `meta/stockSummary`.
 5. **Dynamic Model Upgrades (`SettingsTab.jsx` & Firestore `config/aiSettings`):**
    - Configurable in `SettingsTab` under the "AI & Models" sub-tab.
-   - Primary model defaults to `gemini-2.5-flash-lite`, with fallback to `gemini-2.5-flash`.
+   - Primary model defaults to `gemini-4-hydrogen` (`global`), with regional fallback to `gemini-3.6-flash` (`asia-south1`) and budget option `gemini-3.5-flash-lite`.
    - Supports custom model names and token caps without redeploying code.
 
 ---
@@ -186,7 +193,7 @@ All water products are defined centrally in `src/constants/skus.js`:
 
 1. **Zero Client-Side Regex for Natural Language:**
    - Never add regex matchers in `AiAssistantDrawer.jsx` or client code to interpret user queries.
-   - 100% of natural language queries (English, Gujarati, Hinglish) route directly to the backend Cloud Function `askAnjaniAi` (Gemini 2.5 Tool Calling Agent).
+   - 100% of natural language queries (English, Gujarati, Hinglish) route directly to the backend Cloud Function `askAnjaniAi` (Gemini 4 / 3.x Tool Calling Agent).
 
 2. **Strict Date Isolation for Order Inquiries (`orders_query`):**
    - When the user asks for tomorrow's or today's orders (*"tomorrow's order"*, *"kale ketla order chhe"*, *"today orders"*), Gemini calls `query_orders({ dateFilter: "tomorrow" | "today", targetDate: "YYYY-MM-DD" })`.
@@ -194,9 +201,9 @@ All water products are defined centrally in `src/constants/skus.js`:
    - Frontend `AiAssistantDrawer.jsx` strictly matches `o.deliveryDate || o.date` against `effectiveTargetDate`.
    - **Zero Leakage / Fallthrough Rule:** When `dateFilter` is set to `'tomorrow'` or `'today'`, the filter MUST NOT fall through to return all open orders across other dates. If no orders exist for that day, an empty list with an informative badge is rendered.
 
-3. **Universal Multi-Field Order & Entity Mutator (`edit_order`, `edit_client`):**
-   - Follow-up commands such as *"Update location as P G Party Plot Harni"*, *"Change to 50 boxes and 4 PM"*, or *"Change product to Bailey 500ml"* resolve customer and order from recent message context.
-   - Client drawer and backend support updating ANY single attribute or MULTIPLE attributes simultaneously via `updates: { qty, rate, date, time, location, sku, paymentMode, notes, status }` or `fieldToUpdate`/`newValue`.
+3. **Universal Draft & Saved Order Mutators (`update_draft`, `edit_order`, `edit_client`):**
+   - Unconfirmed draft card corrections (`retail_sales`, `order_draft`, `create_client`, `receive_payment`, `accounts_cash`, `staff_advance`) route to `update_draft` without writing to Firestore.
+   - Follow-up commands on saved orders (*"Update location as P G Party Plot Harni"*, *"Change to 50 boxes and 4 PM"*, *"Change product to Bailey 500ml"*) or confirming `order_draft` cards route to `edit_order` (`updates: { qty, rate, deliveryDate, deliveryTime, location, sku, paymentMode, notes, status }` or `fieldToUpdate`/`newValue`).
    - Never falls through to ask *"What would you like to update?"* when any field or modification was specified. Persists atomically via `updateOrder` and `updateClient`.
 
 4. **Universal Payment Lifecycle Engine A to Z (`receive_payment`, `edit_payment`, `cancel_payment`):**
@@ -215,7 +222,7 @@ All water products are defined centrally in `src/constants/skus.js`:
 
 7. **Universal Stock Inventory Engine A to Z (`add_stock`, `query_stock`):**
    - Inward warehouse stock receiving from plant / factory (e.g. *"Add stock 200 boxes Anjani 200ml from factory"*).
-   - Real-time stock telemetry across all 5 canonical SKUs (`query_stock`).
+   - Real-time stock telemetry across all 9 canonical SKUs (`query_stock`).
 
 8. **Prospective B2B Leads Engine A to Z (`query_leads`, `discover_leads`):**
    - Explores and lists active B2B prospect leads discovered by AI radar (`query_leads`).
@@ -230,6 +237,7 @@ All water products are defined centrally in `src/constants/skus.js`:
 
 ## Commands & Verification Workflow
 - **Unit Tests:** `npm test` (`vitest run`)
+- **PWA Refresh & Config Contract Gate:** Whenever modifying `vite.config.js`, `firebase.json`, service workers, or app-shell refresh wiring (`src/utils/pwaUpdate.js`, `src/main.jsx`, `src/App.jsx`), verify `npx vitest run src/test/pwaUpdate.test.js`, full `npm test`, `npm run lint`, and `npm run build` before deploying (see `docs/Anjani-AI-URS.md` Section 11).
 - **Lint Check:** `npm run lint` (`eslint .`)
 - **Vite Build:** `npm run build`
 - **Deploy Hosting:** `npx firebase deploy --only hosting`

@@ -147,10 +147,11 @@ describe('functions/visionReconcile (Zero-Token Post-OCR Continuous Learning)', 
         docType: 'receive_payment',
         payerName: 'Nilesh',
         amount: 1500,
-        paymentMode: 'online',
+        paymentMode: 'cash',
+        sourceAccountId: 'hiteshbhai',
       },
       clientNames: [],
-      staffDirectory: [{ id: 'nilesh', name: 'Nilesh' }],
+      staffDirectory: [{ id: 'nilesh', name: 'Nilesh', mobile: '7990943652' }],
       activeMemories: [],
       expenseCategories: dynamicCategories,
       historicalPayeeMap: new Map(),
@@ -161,5 +162,7 @@ describe('functions/visionReconcile (Zero-Token Post-OCR Continuous Learning)', 
     expect(result.reconciledBy).toBe('staff_directory')
     expect(result.parsedData.docType).toBe('staff_advance')
     expect(result.parsedData.staffName).toBe('Nilesh')
+    expect(result.parsedData.sourceAccountId).toBe('hiteshbhai')
+    expect(result.parsedData.mobile).toBe('7990943652')
   })
 })

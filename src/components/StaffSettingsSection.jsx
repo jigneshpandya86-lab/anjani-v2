@@ -400,10 +400,11 @@ export default function StaffSettingsSection() {
             <form onSubmit={handleSubmit} className="p-5 space-y-4 max-h-[85vh] overflow-y-auto">
               {/* Full Name */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1">
+                <label htmlFor="staff-full-name" className="block text-xs font-bold text-gray-700 mb-1">
                   Full Name <span className="text-red-500">*</span>
                 </label>
                 <input
+                  id="staff-full-name"
                   type="text"
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
@@ -416,7 +417,7 @@ export default function StaffSettingsSection() {
               {/* Mobile Number */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-bold text-gray-700">
+                  <label htmlFor="staff-mobile" className="block text-xs font-bold text-gray-700">
                     Mobile Number (10 Digits)
                   </label>
                   <span className="text-[10px] text-gray-400 font-medium">
@@ -428,6 +429,7 @@ export default function StaffSettingsSection() {
                     +91
                   </span>
                   <input
+                    id="staff-mobile"
                     type="tel"
                     value={formMobile}
                     onChange={handleMobileInput}
@@ -445,10 +447,11 @@ export default function StaffSettingsSection() {
               {/* Role / Designation */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                  <label htmlFor="staff-role" className="block text-xs font-bold text-gray-700 mb-1">
                     Role / Designation
                   </label>
                   <select
+                    id="staff-role"
                     value={formRole}
                     onChange={(e) => setFormRole(e.target.value)}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-gray-300 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-hidden font-medium bg-white"
@@ -463,10 +466,11 @@ export default function StaffSettingsSection() {
 
                 {formRole === 'Other' && (
                   <div>
-                    <label className="block text-xs font-bold text-gray-700 mb-1">
+                    <label htmlFor="staff-custom-role" className="block text-xs font-bold text-gray-700 mb-1">
                       Custom Role Title
                     </label>
                     <input
+                      id="staff-custom-role"
                       type="text"
                       value={customRole}
                       onChange={(e) => setCustomRole(e.target.value)}
@@ -480,7 +484,7 @@ export default function StaffSettingsSection() {
               {/* Base Salary & Cycle */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                  <label htmlFor="staff-base-salary" className="block text-xs font-bold text-gray-700 mb-1">
                     Base Salary (₹)
                   </label>
                   <div className="relative">
@@ -488,6 +492,7 @@ export default function StaffSettingsSection() {
                       ₹
                     </span>
                     <input
+                      id="staff-base-salary"
                       type="number"
                       min="0"
                       step="500"
@@ -500,9 +505,9 @@ export default function StaffSettingsSection() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                  <span className="block text-xs font-bold text-gray-700 mb-1">
                     Salary Cycle
-                  </label>
+                  </span>
                   <div className="flex rounded-xl bg-gray-100 p-1 border border-gray-200">
                     <button
                       type="button"
@@ -532,9 +537,9 @@ export default function StaffSettingsSection() {
 
               {/* Color Theme */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                <span className="block text-xs font-bold text-gray-700 mb-1.5">
                   Avatar Color Theme
-                </label>
+                </span>
                 <div className="flex items-center gap-2">
                   {COLOR_PALETTE.map((pal) => (
                     <button
@@ -567,6 +572,7 @@ export default function StaffSettingsSection() {
                 </div>
                 <button
                   type="button"
+                  aria-label="Toggle Active Status"
                   onClick={() => setFormActive((prev) => !prev)}
                   className={`w-11 h-6 rounded-full transition-colors cursor-pointer relative p-0.5 ${
                     formActive ? 'bg-emerald-500' : 'bg-gray-300'

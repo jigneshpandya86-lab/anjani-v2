@@ -1,18 +1,24 @@
 const { onDocumentCreated, onDocumentWritten, onDocumentUpdated } = require('firebase-functions/v2/firestore')
 const { onSchedule } = require('firebase-functions/v2/scheduler')
-const { onCall } = require('firebase-functions/v2/https')
+const { onCall, HttpsError } = require('firebase-functions/v2/https')
 const { setGlobalOptions } = require('firebase-functions/v2')
 const logger = require('firebase-functions/logger')
 const admin = require('firebase-admin')
-const fs = require('fs')
-const path = require('path')
 const { GoogleGenAI } = require('@google/genai')
+const {
+  getCoreSkillRules,
+  getTextAgentSkillRules,
+  getVisionSkillRules,
+  formatSkuSlangForPrompt,
+  buildStaticSystemInstruction,
+} = require('./aiSkillPrompt')
 const {
   SERVER_READ_TOOLS,
   READ_AGENT_TOOL_DECLARATIONS,
   executeServerReadTool,
 } = require('./aiReadTools')
 const {
+  CLIENT_CONTEXT_DOMAINS,
   compactToolDeclarations,
   selectScopedDeclarations,
   filterRelevantClientNames,
@@ -20,6 +26,13 @@ const {
   mergeUsageStats,
   classifyIntentMicroRouter,
   executeFastReadDomain,
+  normalizeDeliveryTime,
+  normalizeOrderCreateArgs,
+  resolveGeminiEndpointLocation,
+  resolveAdaptiveThinkingLevel,
+  normalizeGenerationConfigForModel,
+  capPromptSegment,
+  buildBoundedRuntimeContext,
 } = require('./aiRouter')
 const {
   buildHistoricalPayeeMap,
@@ -33,26 +46,36 @@ const {
   loadFullCustomerDirectory,
   upsertCustomerInShard,
 } = require('./clientSearchIndex')
+const {
+  DEFAULT_INACTIVITY_DAYS,
+  toIstYmd,
+  extractYmdFromField,
+  runInactiveClientDeactivation,
+} = require('./clientLifecycle')
 
 admin.initializeApp()
 
 const project = process.env.GCLOUD_PROJECT || 'anjaniappnew'
-const genAI = new GoogleGenAI({ vertexai: true, project, location: 'asia-south1' })
+const genAIRegional = new GoogleGenAI({ vertexai: true, project, location: 'asia-south1' })
+const genAIGlobal = new GoogleGenAI({ vertexai: true, project, location: 'global' })
 
 /**
  * Invokes Vertex AI Gemini via the unified @google/genai SDK.
+ * Routes Gemini 4 models to Vertex AI global endpoint with LOW thinking by default,
+ * while regional 3.x/2.5 fallback models execute in asia-south1.
  */
 async function generateWithGemini({
-  model = 'gemini-3.5-flash-lite',
+  model = 'gemini-4-hydrogen',
   contents,
   systemInstruction,
   tools,
   generationConfig = {},
 }) {
-  const config = { ...generationConfig }
+  const client = resolveGeminiEndpointLocation(model) === 'global' ? genAIGlobal : genAIRegional
+  const config = normalizeGenerationConfigForModel(model, generationConfig)
   if (systemInstruction) config.systemInstruction = systemInstruction
   if (tools) config.tools = tools
-  return genAI.models.generateContent({
+  return client.models.generateContent({
     model,
     contents,
     config,
@@ -83,54 +106,6 @@ setGlobalOptions({
 
 // Global Constants
 const STAFF_MOBILE = '917990943652'
-
-let cachedSkillInstructions = null
-function getCachedSkillInstructions() {
-  if (cachedSkillInstructions !== null) return cachedSkillInstructions
-  try {
-    const skillPath = path.join(__dirname, 'skills/anjani-operations/SKILL.md')
-    cachedSkillInstructions = fs.readFileSync(skillPath, 'utf8')
-    return cachedSkillInstructions
-  } catch (skillErr) {
-    logger.warn('Failed to load SKILL.md from disk:', skillErr.message)
-    cachedSkillInstructions = ''
-    return ''
-  }
-}
-
-function stripSkillFrontmatter(text) {
-  if (!text) return ''
-  const trimmed = text.trim()
-  if (!trimmed.startsWith('---')) return trimmed
-  const closeIdx = trimmed.indexOf('\n---', 3)
-  if (closeIdx === -1) return trimmed
-  return trimmed.slice(closeIdx + 4).trim()
-}
-
-function getCoreSkillRules() {
-  const full = stripSkillFrontmatter(getCachedSkillInstructions())
-  if (!full) return ''
-  const idx = full.indexOf('\n## 3.')
-  return (idx > 0 ? full.slice(0, idx) : full).trim()
-}
-
-function getTextAgentSkillRules() {
-  const full = stripSkillFrontmatter(getCachedSkillInstructions())
-  if (!full) return ''
-  const idxVision = full.indexOf('\n## 4.')
-  return (idxVision > 0 ? full.slice(0, idxVision) : full).trim()
-}
-
-function getVisionSkillRules() {
-  const full = stripSkillFrontmatter(getCachedSkillInstructions())
-  if (!full) return ''
-  const idxTools = full.indexOf('\n## 3.')
-  const idxVision = full.indexOf('\n## 4.')
-  if (idxTools > 0 && idxVision > idxTools) {
-    return `${full.slice(0, idxTools).trim()}\n\n${full.slice(idxVision + 1).trim()}`
-  }
-  return full.trim()
-}
 
 // --- EXISTING FUNCTIONS ---
 
@@ -218,14 +193,24 @@ exports.sendSmsViaMacrodroid = onDocumentCreated('leads/{docId}', async (event) 
     smsPhone = '91' + smsPhone.slice(-10)
   }
 
-  const isBailey =
-    (leadData.target_product && String(leadData.target_product).toLowerCase().includes('bailey')) ||
-    leadData.source === 'Bailey_Water_Radar' ||
-    (leadData.business_type && /restaurant|snack|farsan|dhaba|cafe|food/i.test(leadData.business_type))
+  const message = `Dear Sir/Madam,
+I'm Jignesh Pandya, owner of *Anjani Water* (Vadodara). 💧
 
-  const message = isBailey
-    ? 'Need Bailey Water (250ml, 500ml, 1L, 2L bottles & jars) or Anjani 200ml for your outlet at direct bulk distributor rates? Order: https://wa.me/919925997750'
-    : 'Vadodara events & business: Serve Anjani 200ml & Bailey Water (250ml, 500ml, 1L, 2L) at direct bulk distributor rates! Order: https://wa.me/919925997750'
+Along with *Anjani Water*, we provide *Bisleri* as well at direct wholesale rates!
+
+Looking for packaged water for:
+🎉 *Marriages & Family Events*
+📦 *Retail & Daily Supply*
+
+Let us know your requirement! 😊
+
+To view photo of Anjani Water:
+
+https://maps.app.goo.gl/TgqHa1veYG6Da8MRA?g_st=ac
+
+To Order Anjani Water:
+
+https://www.anjaniwater.in/contact.html#order`
   const packet = `${smsPhone}@@@${message}`
 
   const baseUrl = 'https://trigger.macrodroid.com/25efcbac-eb13-4461-ae90-3158ba6c5b90/anjani_sms'
@@ -1048,18 +1033,34 @@ exports.sendIntelligentOrderReminders = onSchedule(
 
 /**
  * Standalone scheduled job to discover new B2B leads using dynamic festival radar.
- * Runs weekly on Monday at 08:00 AM India Time or can be triggered via console.
+ * Checks the saved lead discovery schedule hourly in India Time.
  */
 exports.discoverLeadsWithAI = onSchedule(
   {
-    schedule: '0 8 * * 1',
+    schedule: '0 * * * *',
     timeZone: 'Asia/Kolkata',
     retryCount: 1,
   },
   async () => {
-    logger.info('Starting scheduled dynamic AI lead discovery job...')
-    const db = admin.firestore()
-    await processDynamicLeadDiscovery(db, null, null, true)
+    try {
+      logger.info('Starting scheduled dynamic AI lead discovery job...')
+      const db = admin.firestore()
+      const localParts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour: 'numeric',
+        hourCycle: 'h23',
+        weekday: 'short',
+      }).formatToParts(new Date())
+      const localHour = Number(localParts.find((part) => part.type === 'hour')?.value)
+      const weekdayIndex = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
+      const localDay = weekdayIndex[localParts.find((part) => part.type === 'weekday')?.value]
+      const result = await processDynamicLeadDiscovery(db, localHour, localDay, false)
+      if (result?.success === false) {
+        logger.error('Scheduled lead discovery failed:', result.error || 'Unknown error')
+      }
+    } catch (error) {
+      logger.error('Scheduled lead discovery failed:', error)
+    }
   }
 )
 
@@ -1127,6 +1128,33 @@ async function sendNotificationToUser(
  * and record it in the Firestore notifications collection with targetRole: 'admin'.
  * Staff members (like Nilesh) will NEVER receive these notifications.
  */
+function resolveServerNotificationRoute(tag = '', title = '', message = '') {
+  const cleanTag = String(tag || '').trim()
+  const lowerTag = cleanTag.toLowerCase()
+  const systemTags = new Set([
+    'admin-notification',
+    'broadcast-notification',
+    'daily-expense-summary',
+    'ai-feedback-resolved',
+    'ai-code-deployed',
+    'dormant-clients-archived',
+  ])
+  const orderId = cleanTag && !systemTags.has(lowerTag) ? cleanTag : ''
+  if (lowerTag === 'daily-expense-summary') return { targetTab: 'expenses', orderId: '' }
+  if (lowerTag === 'ai-feedback-resolved' || lowerTag === 'ai-code-deployed') return { targetTab: 'ai', orderId: '' }
+  if (lowerTag === 'dormant-clients-archived') return { targetTab: 'clients', orderId: '' }
+  if (orderId) return { targetTab: 'orders', orderId }
+
+  const text = `${cleanTag} ${title || ''} ${message || ''}`.toLowerCase()
+  if (/(expense|daily expense|fuel|labour)/i.test(text)) return { targetTab: 'expenses', orderId: '' }
+  if (/(feedback|correction deployed)/i.test(text)) return { targetTab: 'ai', orderId: '' }
+  if (/(dormant client|inactive client|defaulter)/i.test(text)) return { targetTab: 'clients', orderId: '' }
+  if (/(lead|b2b)/i.test(text)) return { targetTab: 'leads', orderId: '' }
+  if (/(stock|inventory)/i.test(text)) return { targetTab: 'stock', orderId: '' }
+  if (/(birthday|anniversary|celebration)/i.test(text)) return { targetTab: 'celebrations', orderId: '' }
+  return { targetTab: 'orders', orderId: '' }
+}
+
 async function sendNotificationToAdmins(
   message,
   title = 'Admin Notification',
@@ -1135,9 +1163,13 @@ async function sendNotificationToAdmins(
 ) {
   const db = admin.firestore()
   try {
+    const route = resolveServerNotificationRoute(tag, title, message)
     const newNotification = {
       message,
       title,
+      tag: tag || 'admin-notification',
+      targetTab: route.targetTab,
+      ...(route.orderId ? { orderId: route.orderId } : {}),
       targetRole: 'admin',
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
     }
@@ -1269,7 +1301,9 @@ async function sendNotificationToAdmins(
         data: {
           title,
           body: message,
-          click_action: 'https://app1.anjaniwater.in',
+          click_action: `/#${route.targetTab}`,
+          targetTab: route.targetTab,
+          ...(route.orderId ? { orderId: route.orderId } : {}),
           type: 'admin-alert',
           tag: tag || 'admin-notification',
         },
@@ -1297,7 +1331,7 @@ async function sendNotificationToAdmins(
             renotify: true,
             tag: tag || 'admin-notification',
           },
-          fcm_options: { link: 'https://app1.anjaniwater.in' },
+          fcm_options: { link: `https://anjaniappnew.web.app/#${route.targetTab}` },
         },
       }))
 
@@ -1312,7 +1346,9 @@ async function sendNotificationToAdmins(
             const failedTokenObj = tokenChunk[idx]
             if (
               errCode === 'messaging/registration-token-not-registered' ||
-              errCode === 'messaging/invalid-registration-token'
+              errCode === 'messaging/invalid-registration-token' ||
+              errCode === 'messaging/third-party-auth-error' ||
+              errCode === 'messaging/mismatched-credential'
             ) {
               failedTokenObj.ref
                 .update({
@@ -1350,9 +1386,13 @@ async function broadcastNotification(
 ) {
   const db = admin.firestore()
   try {
+    const route = resolveServerNotificationRoute(tag, title, message)
     const newNotification = {
       message,
       title,
+      tag: tag || 'broadcast-notification',
+      targetTab: route.targetTab,
+      ...(route.orderId ? { orderId: route.orderId } : {}),
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
     }
 
@@ -1396,9 +1436,11 @@ async function broadcastNotification(
         data: {
           title,
           body: message,
-          click_action: 'https://anjaniappnew.firebaseapp.com',
+          click_action: `/#${route.targetTab}`,
+          targetTab: route.targetTab,
           type: 'broadcast',
-          orderId: tag !== 'broadcast-notification' ? tag : '',
+          orderId: route.orderId || '',
+          tag: tag || 'broadcast-notification',
         },
         android: {
           priority: 'high',
@@ -1424,7 +1466,7 @@ async function broadcastNotification(
             renotify: true,
             tag: tag || 'order-alert',
           },
-          fcm_options: { link: 'https://anjaniappnew.firebaseapp.com' },
+          fcm_options: { link: `https://anjaniappnew.web.app/#${route.targetTab}` },
         },
       }))
 
@@ -1442,7 +1484,9 @@ async function broadcastNotification(
             )
             if (
               errCode === 'messaging/registration-token-not-registered' ||
-              errCode === 'messaging/invalid-registration-token'
+              errCode === 'messaging/invalid-registration-token' ||
+              errCode === 'messaging/third-party-auth-error' ||
+              errCode === 'messaging/mismatched-credential'
             ) {
               failedTokenObj.ref
                 .update({
@@ -1566,18 +1610,18 @@ async function getAiSettings() {
       cachedAiSettings = doc.data()
     } else {
       cachedAiSettings = {
-        activeModel: 'gemini-3.5-flash-lite',
-        fallbackModel: 'gemini-2.5-flash',
-        maxOutputTokens: 600,
+        activeModel: 'gemini-4-hydrogen',
+        fallbackModel: 'gemini-3.6-flash',
+        maxOutputTokens: 1200,
         temperature: 0.15,
       }
     }
   } catch (e) {
     logger.warn('Failed to read config/aiSettings, using default:', e.message)
     cachedAiSettings = {
-      activeModel: 'gemini-3.5-flash-lite',
-      fallbackModel: 'gemini-2.5-flash',
-      maxOutputTokens: 600,
+      activeModel: 'gemini-4-hydrogen',
+      fallbackModel: 'gemini-3.6-flash',
+      maxOutputTokens: 1200,
       temperature: 0.15,
     }
   }
@@ -1610,7 +1654,7 @@ async function getAiMemories() {
         .firestore()
         .collection('ai_feedbacks')
         .where('status', 'in', ['reviewed', 'completed'])
-        .limit(20)
+        .limit(6)
         .get()
 
       feedbackMemories = fbSnap.docs
@@ -1620,7 +1664,7 @@ async function getAiMemories() {
           return {
             id: 'fb-' + d.id,
             category: 'error_correction',
-            rule: data.message,
+            rule: capPromptSegment(data.message, 180),
             active: true,
           }
         })
@@ -1682,7 +1726,7 @@ function formatMemoriesForPrompt(memories = []) {
 function sliceMemoriesForContext(memories = [], queryText = '', mode = 'auto') {
   if (!Array.isArray(memories) || memories.length === 0) return []
   const active = memories.filter((m) => m && m.active !== false && m.rule)
-  if (active.length <= 15) return active
+  if (active.length <= 12) return active
 
   const qLower = String(queryText || '').toLowerCase()
   const selected = []
@@ -1724,29 +1768,11 @@ function sliceMemoriesForContext(memories = [], queryText = '', mode = 'auto') {
     remaining.push(m)
   }
 
-  while (selected.length < 20 && remaining.length > 0) {
+  while (selected.length < 12 && remaining.length > 0) {
     selected.push(remaining.shift())
   }
 
-  return selected
-}
-
-function formatSkuSlangForPrompt() {
-  return `\n\n## 🍶 BEVERAGE & PRODUCT SLANG DICTIONARY (INDIAN DISTRIBUTION):
-- "petli", "petly", "patli": Anjani 200ml box (or bottle box). Default unit: Box.
-- "chhota botal", "chhoti", "mini", "250ml": Bailey 250ml (Case / Box).
-- "500ml", "aadho liter", "half liter", "500": Bailey 500ml (Case / Box).
-- "1 liter", "1L", "badi botal", "ek liter": Bailey 1 Liter (Case / Box).
-- "2 liter", "2L", "jumbo", "family pack": Bailey 2 Liter (Case / Box).
-- "kedi", "crate", "khokhu", "case", "box": Box unit.
-- "nung", "nang", "નંગ", "piece", "pieces", "pcs", "bottle", "bottel", "બોટલ": Individual bottle pieces. CRITICAL CONVERSION RULE: For Anjani 200ml, 48 pieces (નંગ) = 1 Box. All order quantities MUST be recorded in whole Boxes rounded UP using ceiling! When quantity is specified in pieces/nung/bottles, convert to boxes by dividing by 48 and round up to whole number (e.g. "48 nung" = 1 box, "96 nung" = 2 boxes, "4800 nung" = 100 boxes, "2400 nung" = 50 boxes, "1000 nung" = 21 boxes, "4000 nung" = 84 boxes).
-- "hajar", "હજાર": Thousand. CRITICAL: In vernacular Gujarati, people often say "4000 hajar nung" redundantly to mean 4,000 bottles (NOT 4,000,000). If the number is already >= 100, do not multiply by 1000! If they say "4 hajar", then it is 4,000 bottles (4000 / 48 = 83.33 boxes).
-- "sanje", "સાંજે", "evening": Evening shift delivery.
-- "savare", "સવારે", "morning": Morning shift delivery.
-- "bapore", "બપોરે", "afternoon": Afternoon shift delivery.
-- "party plot", "પાર્ટી પ્લોટ", "wadi", "hall": Event venue or delivery address.
-- "caterers", "કેટરર્સ", "catering": Catering business client.
-When parsing voice speech or shorthand notes containing these words, resolve them to the standard product labels above.\n`
+  return selected.slice(0, 12)
 }
 
 let cachedKnownCustomerDirectory = null
@@ -1878,31 +1904,54 @@ function formatActiveTasksForPrompt(tasks = []) {
 
 function formatKnownClientsForPrompt(clientNames = []) {
   if (!Array.isArray(clientNames) || clientNames.length === 0) return ''
-  const uniqueNames = Array.from(new Set(clientNames.filter(Boolean))).slice(0, 300)
+  const uniqueNames = Array.from(new Set(clientNames.filter(Boolean))).slice(0, 120)
   if (uniqueNames.length === 0) return ''
 
-  let block = '\n\n## 👥 KNOWN EXISTING CUSTOMERS / CLIENT MASTER (STRICT REUSE & DEDUPLICATION):\n'
-  block += 'Annapurna already has these registered customers and display aliases in the system:\n'
-  block += uniqueNames.map((n) => `• "${n}"`).join(', ') + '\n\n'
-  block += 'MANDATORY CLIENT MATCHING & PHONETIC DEDUPLICATION RULES:\n'
-  block += '1. ZOHO-STYLE DISPLAY NAME & ALIAS RECOGNITION: Clients often have display names combining business and person (e.g., "Maa Excellence (Nirmalbhai)"). If the user mentions "Maa Excellence", recognize them immediately as that existing client! Never ask if they are new if either the business name or person name matches any known customer or alias above.\n'
-  block += '2. PHONETIC & SPELLING VARIATION MATCHING: If the user dictates or writes a name that is phonetically or functionally identical to any existing customer above (e.g., "Sandeep" vs "Sandip", "Pradeep" vs "Pradip", "Rohit" vs "Rohitbhai", "Jay Ambe" vs "Jay Ambe Provision Store"), you MUST output the EXACT canonical name from the KNOWN EXISTING CUSTOMERS list above.\n'
-  block += '3. REGULAR CLIENT COMMAND: If the user requests to make/mark a client regular ("make Maa Excellence regular client", "mark Nirmalbhai as regular"), confirm setting them as a regular customer.\n'
-  block += '4. Only output a new customer name if the business or person is genuinely new and does not match any existing customer or alias above.\n'
-  block += '5. PHONE NUMBER LOOKUP: Known clients may be listed with mobile numbers in parentheses or brackets (e.g. "Dhanlaxmi Caterers [9714417771]"). If the user provides a phone number, match it to that client and output their canonical name! If an unregistered phone number is provided, set clientName to "Customer (<mobile>)". NEVER classify an order with a phone number or delivery address as "Retail"!\n'
-  block += '6. NEVER COERCE SUPPLIER / VENDOR NAMES INTO CUSTOMERS: When recording a supplier/factory bill payment ("bill payment towards <Vendor>", "inward bill payment", "paid to <Vendor/Fuel Station>"), treat the payee strictly as a vendor/expense payee — NEVER match or replace that vendor name with a phonetically similar customer from the list above.\n'
-  block += '7. SHARED SURNAME CONFLICT GUARD: NEVER substitute a different person/customer from the list above merely because they share a surname with the user query (e.g. if user specifies "<GivenA> Patel" and only "<GivenB> Patel" is listed, NEVER return "<GivenB> Patel" — preserve "<GivenA> Patel" verbatim!).\n'
+  let block = '\n\n## 👥 KNOWN EXISTING CUSTOMERS:\n'
+  block += uniqueNames.map((n) => `• "${n}"`).join(', ') + '\n'
+  block += 'Entries list Display Name [Alternate Name | Anjani Rate | Primary Mobile]. Match display aliases, phonetics, and 10-digit phones to canonical names above. NEVER swap customers sharing a surname, never coerce vendors into clients, and never mark orders with phone/address as "Retail".'
   return block
 }
 
 exports.askAnjaniAi = onCall(async (request) => {
-  // Graceful auth handling: prioritize verified UID, fallback gracefully to app user session
-  const uid = request.auth?.uid || 'anjani-app-user'
+  const uid = request.auth?.uid
+  if (!uid) {
+    throw new HttpsError('unauthenticated', 'Authentication required to access Anjani AI.')
+  }
+
+  const authEmail = String(request.auth?.token?.email || '').toLowerCase()
+  const knownStaffUids = new Set(['7JhyNPnmLBUCH5f6YhZtMCeL0BA3'])
+  const knownAdminUids = new Set([
+    'kb2RgmI7Iafjd8iSpJFE84kUwuJ2',
+    '99sjK9Fgn4Y6jv4tZiIsTOoGVLm1',
+    'zmlSrAFLycN1Z4qpQaylggm9VCy1',
+  ])
+  const userSnap = await admin.firestore().collection('users').doc(uid).get()
+  const docRole = userSnap.exists ? String(userSnap.data()?.role || '').toLowerCase() : ''
+  const isExplicitStaff =
+    docRole === 'staff' ||
+    knownStaffUids.has(uid) ||
+    authEmail === 'nilesh@gmail.com' ||
+    authEmail.includes('nilesh')
+  const isAdminCaller =
+    !isExplicitStaff &&
+    (docRole === 'admin' ||
+      knownAdminUids.has(uid) ||
+      authEmail.includes('admin') ||
+      authEmail.includes('owner') ||
+      authEmail.includes('jignesh'))
+  if (!isAdminCaller) {
+    throw new HttpsError(
+      'permission-denied',
+      'Anjani AI access is restricted to administrators. Staff accounts only have view access to Orders.',
+    )
+  }
 
   const {
     text,
     imageBase64,
     mimeType = 'image/jpeg',
+    attachments = [],
     mode = 'auto',
     conversationHistory = [],
     knownClients = [],
@@ -1917,18 +1966,32 @@ exports.askAnjaniAi = onCall(async (request) => {
     forceIntent = '',
   } = request.data || {}
 
-  if (!text && !imageBase64) {
+  const mediaAttachments = Array.isArray(attachments) && attachments.length > 0
+    ? attachments
+        .filter((a) => a && typeof a.imageBase64 === 'string' && a.imageBase64.length > 0)
+        .slice(0, 4)
+        .map((a) => ({
+          imageBase64: a.imageBase64,
+          mimeType: a.mimeType || mimeType || 'image/jpeg',
+          fileName: a.fileName || '',
+        }))
+    : imageBase64
+      ? [{ imageBase64, mimeType: mimeType || 'image/jpeg', fileName: '' }]
+      : []
+  const hasMediaAttachment = mediaAttachments.length > 0
+
+  if (!text && !hasMediaAttachment) {
     throw new Error('Either text prompt or image is required')
   }
 
-  // Anti-abuse payload guard: reject oversized base64 (> 3MB)
-  if (imageBase64 && imageBase64.length > 3 * 1024 * 1024) {
-    throw new Error('Image too large. Please upload an image under 2MB.')
+  // Anti-abuse payload guard: reject oversized base64 (> 3MB per item)
+  if (mediaAttachments.some((m) => m.imageBase64.length > 3 * 1024 * 1024)) {
+    throw new Error('Image too large. Please upload images under 2MB each.')
   }
 
   // Parallel pre-AI context cache warmups (zero sequential Firestore round-trips)
   const hasClientNamesFromClient = Array.isArray(knownClients) && knownClients.length > 0
-  const shouldLoadServerDirectory = knownClientsMode === 'delta' || !hasClientNamesFromClient || Boolean(imageBase64)
+  const shouldLoadServerDirectory = knownClientsMode === 'delta' || !hasClientNamesFromClient || hasMediaAttachment
   const hasExpenseCatsFromClient = Array.isArray(knownExpenseCategories) && knownExpenseCategories.length > 0
   const [
     aiSettings,
@@ -1989,7 +2052,6 @@ exports.askAnjaniAi = onCall(async (request) => {
   const activeMemories = Array.from(activeMemoriesMap.values())
   const slicedMemories = sliceMemoriesForContext(activeMemories, text, mode)
   const memoriesBlock = formatMemoriesForPrompt(slicedMemories)
-  const skuSlangBlock = formatSkuSlangForPrompt()
   const deltaTuplePool = (Array.isArray(knownClients) ? knownClients : [])
     .filter(Boolean)
     .map((entry, idx) => {
@@ -2023,6 +2085,7 @@ exports.askAnjaniAi = onCall(async (request) => {
   const resolvedSkus = Array.isArray(knownSkus) && knownSkus.length > 0
     ? knownSkus.filter((s) => s && (s.label || s.name))
     : []
+  const skuSlangBlock = formatSkuSlangForPrompt(resolvedSkus)
   const activeSkuCatalogBlock = resolvedSkus.length > 0
     ? `\n- Active SKU Catalog (strictly use these canonical labels, units & defaults): ${resolvedSkus
         .map((s) => {
@@ -2063,10 +2126,12 @@ exports.askAnjaniAi = onCall(async (request) => {
   const recentImagesBlock = recentImagesList.length > 0
     ? `\n- Recent User-Uploaded Images in This Chat (ONLY actual user attachments, NEVER generated cards): ${recentImagesList.map((img) => `${img.imageRefId} ("${img.fileName || 'photo'}"${img.extractedSummary ? ` -> ${img.extractedSummary}` : ''})`).join('; ')}`
     : '\n- Recent User-Uploaded Images in This Chat: None'
-  const contextInjections = `${memoriesBlock}${skuSlangBlock}${knownClientsBlock}${tasksBlock}`
-  const primaryModelName = aiSettings.activeModel || 'gemini-3.5-flash-lite'
-  const fallbackModelName = aiSettings.fallbackModel || 'gemini-2.5-flash'
-  const configuredMaxOutputTokens = Math.min(1500, Math.max(200, Number(aiSettings.maxOutputTokens) || 600))
+  const contextInjectionsNoSku = `${memoriesBlock}${knownClientsBlock}`
+  const contextInjectionsWithSku = `${memoriesBlock}${knownClientsBlock}${skuSlangBlock}`
+  const primaryModelName = aiSettings.activeModel || 'gemini-4-hydrogen'
+  const fallbackModelName = aiSettings.fallbackModel || 'gemini-3.6-flash'
+  const rawMaxOut = Number(aiSettings.maxOutputTokens) || 1200
+  const configuredMaxOutputTokens = Math.min(2000, Math.max(/gemini-4/i.test(primaryModelName) ? 800 : 400, rawMaxOut))
   const chatMaxTokens = configuredMaxOutputTokens
   const jsonMaxTokens = Math.max(configuredMaxOutputTokens, 2500)
   const temperature = Number(aiSettings.temperature) || 0.15
@@ -2093,9 +2158,6 @@ exports.askAnjaniAi = onCall(async (request) => {
     }
   }
 
-  const IMMEDIATE_DELIVERY_TIME_REGEX =
-    /(?:\b(?:now|immediately|immediate|urgent|asap|right\s*now|abhi(?:\s*bhejna)?|turant|hamna)\b|અત્યારે|હમણાં)/i
-
   const formatCurrentIstClockTime = (dateObj = new Date()) =>
     new Intl.DateTimeFormat('en-IN', {
       timeZone: 'Asia/Kolkata',
@@ -2106,28 +2168,8 @@ exports.askAnjaniAi = onCall(async (request) => {
       .format(dateObj)
       .toUpperCase()
 
-  const normalizeDeliveryTimeHelper = (rawTime, fallbackNow = formatCurrentIstClockTime()) => {
-    if (!rawTime || typeof rawTime !== 'string' || !rawTime.trim() || rawTime.trim() === 'N/A') {
-      return '11 AM'
-    }
-    const t = rawTime.trim()
-    if (IMMEDIATE_DELIVERY_TIME_REGEX.test(t)) {
-      return fallbackNow
-    }
-    if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(t)) {
-      return '4 PM'
-    }
-    if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(t)) {
-      return '9 AM'
-    }
-    if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(t)) {
-      return '1 PM'
-    }
-    if (/\b(?:am|pm)\b/i.test(t)) {
-      return t.replace(/\s+/g, ' ').replace(/(\d+)\s*(am|pm)/gi, '$1 $2').replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase())
-    }
-    return t
-  }
+  const normalizeDeliveryTimeHelper = (rawTime, fallbackNow = formatCurrentIstClockTime()) =>
+    normalizeDeliveryTime(rawTime, fallbackNow)
 
   const DIGIT_MAP = {
     '૦': '0', '૧': '1', '૨': '2', '૩': '3', '૪': '4',
@@ -2357,7 +2399,6 @@ exports.askAnjaniAi = onCall(async (request) => {
     return ''
   }
 
-  const loadSkillInstructions = () => getTextAgentSkillRules();
   const coreSkillRules = getCoreSkillRules();
   const coreSkillPrefix = coreSkillRules ? `${coreSkillRules}\n\n---\n` : '';
 
@@ -2404,17 +2445,6 @@ exports.askAnjaniAi = onCall(async (request) => {
       return `${year}-${month}-${day}`;
     }
     return null;
-  };
-
-  const extractTimeFromText = (str) => {
-    if (!str || typeof str !== 'string') return '';
-    const tm = str.match(/\b(\d{1,2}(?::\d{2})?)\s*(am|pm)\b/i);
-    if (tm) return `${tm[1].trim()} ${tm[2].toUpperCase()}`;
-    if (IMMEDIATE_DELIVERY_TIME_REGEX.test(str)) return istTimeNow;
-    if (/(?:\b(?:sanje|saanj|saanje|evening|shyam)\b|સાંજે|સાંજ)/i.test(str)) return '4 PM';
-    if (/(?:\b(?:savare|sakal|morning)\b|સવારે|સવાર)/i.test(str)) return '9 AM';
-    if (/(?:\b(?:bapore|dupahar|afternoon)\b|બપોરે|બપોર)/i.test(str)) return '1 PM';
-    return '';
   };
 
   // Helper: Sanitize AI-generated follow-up prompts into concise 2-5 word pills (Strictly 0 regex)
@@ -2584,11 +2614,48 @@ exports.askAnjaniAi = onCall(async (request) => {
     return { text: mainText, followUps: sanitizeFollowUps(tailLines) };
   };
 
+  const db = admin.firestore()
+  const recordUsageTelemetry = (usageObj, routeMode, domainTag, extraMeta = {}) => {
+    try {
+      const inc = admin.firestore.FieldValue.increment
+      const usedModelKey = String(extraMeta.modelUsed || usageObj.modelUsed || primaryModelName || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_')
+      const thinkingTag = extraMeta.thinkingLevel || usageObj.thinkingLevel || 'LOW'
+      db.collection('meta').doc(`aiUsage_${istToday}`).set(
+        {
+          date: istToday,
+          requests: inc(1),
+          promptTokens: inc(usageObj.promptTokens || 0),
+          outputTokens: inc(usageObj.outputTokens || 0),
+          cachedTokens: inc(usageObj.cachedTokens || 0),
+          totalTokens: inc(usageObj.totalTokens || 0),
+          lastRouteMode: routeMode || 'unknown',
+          lastDomain: domainTag || 'ALL',
+          lastThinkingLevel: thinkingTag,
+          models: {
+            [usedModelKey]: {
+              requests: inc(1),
+              promptTokens: inc(usageObj.promptTokens || 0),
+              outputTokens: inc(usageObj.outputTokens || 0),
+              cachedTokens: inc(usageObj.cachedTokens || 0),
+              totalTokens: inc(usageObj.totalTokens || 0),
+            },
+          },
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      ).catch(() => {})
+    } catch {
+      // Non-critical telemetry
+    }
+  }
+
   const tryGenerate = async (modelName) => {
-    if (imageBase64) {
+    if (hasMediaAttachment) {
       const visionSkillInstructions = getVisionSkillRules();
-      const isAudio = mimeType && mimeType.startsWith('audio/');
-      const userTextPrompt = text ? `\nUSER SPECIFIC INSTRUCTION / NOTE: "${text}"\n` : '';
+      const firstMime = mediaAttachments[0]?.mimeType || mimeType || 'image/jpeg'
+      const isAudio = firstMime && firstMime.startsWith('audio/');
+      const isMultiAttachment = mediaAttachments.length > 1
+      const userTextPrompt = text ? `\nUSER SPECIFIC INSTRUCTION / NOTE: "${capPromptSegment(text, 1200)}"\n` : '';
       const explicitOrderOverride = forceIntent === 'order';
       const modeHint = explicitOrderOverride
         ? `\nUSER EXPLICIT INTENT OVERRIDE ("order"): Even if this image looks like a UPI/bank receipt or screenshot, extract ORDER / DELIVERY / SALES DETAILS (payer/sender as customer, venue/remark/note as delivery address, estimated boxes from amount / default ₹130 if qty not printed) and return docType "retail_sales".\n`
@@ -2599,7 +2666,18 @@ exports.askAnjaniAi = onCall(async (request) => {
       const includeVisionSkuSlang =
         explicitOrderOverride || !['receive_payment', 'accounts_cash', 'create_client'].includes(mode)
       const includeVisionClients = mode !== 'accounts_cash'
-      const visionContextInjections = `${memoriesBlock}${includeVisionSkuSlang ? skuSlangBlock : ''}${includeVisionClients ? knownClientsBlock : ''}`
+      const visionContextInjections = buildBoundedRuntimeContext({
+        baseHeader: '',
+        recentImagesBlock: '',
+        memoriesBlock,
+        clientsBlock: includeVisionClients ? knownClientsBlock : '',
+        maxChars: 5500,
+      })
+      const visionSkuBlock = includeVisionSkuSlang ? skuSlangBlock : ''
+
+      const multiImageInstruction = isMultiAttachment
+        ? `\nMULTIPLE ATTACHMENTS (${mediaAttachments.length} items): Analyze EVERY attached image/slip cleanly. If there are multiple independent receipts/orders/expenses, return { "docType": "batch_actions", "actions": [ <one JSON object per extracted slip using exact docType schemas> ], "followUps": [...] }. If they belong to a single multi-page bill, return one unified object.`
+        : '';
 
       const multimodalPrompt = `${visionSkillInstructions}
 
@@ -2607,22 +2685,29 @@ exports.askAnjaniAi = onCall(async (request) => {
 RUNTIME CONTEXT:
 - Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow is: ${istTomorrow}. Day after tomorrow is: ${istDayAfter}.
 - Available Internal Accounts: "counter" (drawer / owner), "bank" (Bank / UPI), plus active driver custody accounts.${dynamicOpsContextBlock}
-${modeHint}${userTextPrompt}${visionContextInjections}
+${modeHint}${userTextPrompt}${visionContextInjections}${visionSkuBlock}
 
 TASK INSTRUCTION:
-Analyze this attached ${isAudio ? 'audio recording' : 'photo, document, or payment screenshot'} strictly following the skill rules above.
-For payment/receipt images, extract in order BEFORE choosing "docType": "visualActionText" (verbatim header/status line e.g. Paid to / Received from), "fromParty", "toParty", "transactionDirection" ("incoming" | "outgoing"), and "suggestedCategory" (best match from Active Expense Categories if expense, or "Miscellaneous").
-Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word next actions after this entry is saved) matching the schema for ${explicitOrderOverride ? 'retail_sales' : 'retail_sales, accounts_cash, staff_advance, receive_payment, create_client, compound_action, or vendor_bill'}.`;
+Analyze ${isMultiAttachment ? `these ${mediaAttachments.length} attached photos/receipts` : `this attached ${isAudio ? 'audio recording' : 'photo, document, or payment screenshot'}`} strictly following the skill rules above.
+For payment/receipt images, extract in order BEFORE choosing "docType": "visualActionText" (verbatim header/status line e.g. Paid to / Received from), "fromParty", "toParty", "transactionDirection" ("incoming" | "outgoing"), and "suggestedCategory" (best match from Active Expense Categories if expense, or "Miscellaneous").${multiImageInstruction}
+Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word next actions after this entry is saved) matching the schema for ${explicitOrderOverride ? 'retail_sales' : isMultiAttachment ? 'batch_actions (containing retail_sales, accounts_cash, staff_advance, receive_payment, create_client, compound_action, or vendor_bill entries)' : 'retail_sales, accounts_cash, staff_advance, receive_payment, create_client, compound_action, or vendor_bill'}.`;
 
       const parts = [
-        {
+        ...mediaAttachments.map((att) => ({
           inlineData: {
-            data: imageBase64,
-            mimeType: mimeType || 'image/jpeg',
+            data: att.imageBase64,
+            mimeType: att.mimeType || 'image/jpeg',
           },
-        },
+        })),
         { text: multimodalPrompt },
       ];
+
+      const visionThinkingLevel = resolveAdaptiveThinkingLevel({
+        domain: isMultiAttachment || mode === 'compound_action' ? 'COMPOUND' : '',
+        modelName,
+        isMultimodal: true,
+        attachmentCount: mediaAttachments.length,
+      })
 
       // Warm historical expense payee cache concurrently while Gemini processes the image
       const historicalPayeePromise = getHistoricalExpensePayeeMap()
@@ -2633,31 +2718,35 @@ Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word
           maxOutputTokens: jsonMaxTokens,
           temperature,
           responseMimeType: 'application/json',
+          ...(visionThinkingLevel ? { thinkingConfig: { thinkingLevel: visionThinkingLevel } } : {}),
         },
       });
 
       const rawJson = (res.candidates?.[0]?.content?.parts?.[0]?.text || res.text || '').trim()
       const rawParsedData = parseStructuredJson(rawJson)
       const historicalPayeeMap = await historicalPayeePromise
-      const { parsedData, reconciledBy } = reconcileVisionClassification({
-        parsedData: rawParsedData,
-        clientNames: fullReconcileDirectory.length > 0 ? fullReconcileDirectory : clientNames,
-        staffDirectory: resolvedStaffList,
-        activeMemories,
-        expenseCategories: resolvedExpenseCategories,
-        historicalPayeeMap,
-        isMerchantName,
-        istToday,
-        mode,
-      })
-      if (reconciledBy) {
-        logger.info('Zero-token Vision post-OCR reconciliation applied', {
-          reconciledBy,
-          docType: parsedData.docType,
-        })
-      }
+      const visionUsage = extractUsageStats(res)
 
-      const resolveVisionResult = () => {
+      const processSingleVisionItem = (itemRaw) => {
+        const { parsedData, reconciledBy } = reconcileVisionClassification({
+          parsedData: itemRaw,
+          clientNames: fullReconcileDirectory.length > 0 ? fullReconcileDirectory : clientNames,
+          staffDirectory: resolvedStaffList,
+          activeMemories,
+          expenseCategories: resolvedExpenseCategories,
+          historicalPayeeMap,
+          isMerchantName,
+          istToday,
+          mode,
+        })
+        if (reconciledBy) {
+          logger.info('Zero-token Vision post-OCR reconciliation applied', {
+            reconciledBy,
+            docType: parsedData.docType,
+          })
+        }
+
+        const resolveVisionResult = () => {
       // 1. Explicit Compound Action: Trigger only when combination requested or multimodal explicitly outputs compound_action
       if (
         (mode === 'compound_action' || parsedData.docType === 'compound_action') ||
@@ -2892,19 +2981,49 @@ Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word
           parsedData.summary.date = normalizeDateStringHelper(parsedData.summary.date) || parsedData.summary.date || istToday
         }
         const summaryDateFallback = parsedData.summary?.date || istToday
+        const defaultVisionSkuLabel = resolvedSkus[0]?.label || resolvedSkus[0]?.name || 'Anjani 200ml'
+        const defaultVisionPpb = Number(resolvedSkus[0]?.piecesPerBox) || 48
         if (Array.isArray(parsedData.sales)) {
           for (const s of parsedData.sales) {
             if (s) {
               const resolvedDate = normalizeDateStringHelper(s.deliveryDate || s.date) || s.deliveryDate || s.date || summaryDateFallback
               s.date = normalizeDateStringHelper(s.date) || resolvedDate
               s.deliveryDate = normalizeDateStringHelper(s.deliveryDate) || resolvedDate
-              const textHintTime = extractTimeFromText(`${text || ''} ${s.notes || ''}`)
-              const rawTimeVal = s.deliveryTime || s.time || textHintTime || '11 AM'
-              const normVisionTime = normalizeDeliveryTimeHelper(rawTimeVal, istTimeNow)
-              s.deliveryTime =
-                normVisionTime === '11 AM' && textHintTime && !/\b11\b/.test(`${text || ''} ${s.notes || ''}`)
-                  ? textHintTime
-                  : normVisionTime
+              const rawTimeVal = s.deliveryTime || s.time || '11 AM'
+              s.deliveryTime = normalizeDeliveryTimeHelper(rawTimeVal, istTimeNow)
+              if (s.amountCollected !== undefined) {
+                s.amountCollected = Number(s.amountCollected) || 0
+              }
+              if (Array.isArray(s.items)) {
+                for (const it of s.items) {
+                  if (!it || typeof it !== 'object') continue
+                  if (!it.sku || it.sku.toLowerCase() === 'box' || it.sku.toLowerCase() === 'case' || it.sku.toLowerCase() === 'peti') {
+                    it.sku = defaultVisionSkuLabel
+                  }
+                  if (!it.rate || Number(it.rate) <= 0 || it.isExplicitRate === false) {
+                    it.rate = 0
+                    it.isExplicitRate = false
+                  }
+                  const matchedSkuCfg = resolvedSkus.find(
+                    (sk) => String(sk.label || sk.name || '').toLowerCase() === String(it.sku || '').toLowerCase(),
+                  )
+                  const ppb = Number(matchedSkuCfg?.piecesPerBox) || defaultVisionPpb || 48
+                  const skuStr = String(it.sku || '').toLowerCase()
+                  const unitStr = String(it.unit || '').toLowerCase()
+                  if (skuStr.includes('200') || skuStr.includes('anjani') || !it.sku || Number(matchedSkuCfg?.piecesPerBox) > 0) {
+                    if (
+                      unitStr === 'piece' ||
+                      unitStr === 'bottle' ||
+                      (Number(it.qty) > 100 && !unitStr.includes('box') && !unitStr.includes('case'))
+                    ) {
+                      const rawPieces = Number(it.qty) || 1
+                      it.originalPieces = rawPieces
+                      it.qty = Math.ceil(rawPieces / ppb)
+                      it.unit = matchedSkuCfg?.unit || 'Box'
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -3015,14 +3134,48 @@ Return a single valid JSON object with "followUps" (2–3 ultra-short 2–5 word
       }
       }
       const visionResult = resolveVisionResult()
-      const visionFollowUps = sanitizeFollowUps(parsedData?.followUps)
+      const itemFollowUps = sanitizeFollowUps(parsedData?.followUps)
       if (visionResult && visionResult.data && typeof visionResult.data === 'object' && 'followUps' in visionResult.data) {
         const { followUps: _dropVisionFollowUps, ...cleanVisionData } = visionResult.data
         visionResult.data = cleanVisionData
       }
       return {
         ...visionResult,
-        followUps: visionFollowUps,
+        followUps: itemFollowUps,
+      }
+      }
+
+      const visionUsagePayload = {
+        ...visionUsage,
+        routeMode: mediaAttachments.length > 1 ? 'multi_vision' : 'vision',
+        domain: rawParsedData?.docType || mode || 'AUTO',
+        thinkingLevel: visionThinkingLevel || 'DEFAULT',
+        modelUsed: modelName,
+      }
+      recordUsageTelemetry(visionUsagePayload, visionUsagePayload.routeMode, visionUsagePayload.domain, {
+        modelUsed: modelName,
+        thinkingLevel: visionUsagePayload.thinkingLevel,
+      })
+
+      if (rawParsedData?.docType === 'batch_actions' && Array.isArray(rawParsedData.actions) && rawParsedData.actions.length > 0) {
+        const actions = rawParsedData.actions
+          .filter((a) => a && typeof a === 'object')
+          .map((itemRaw) => processSingleVisionItem(itemRaw))
+        const visionFollowUps = sanitizeFollowUps(rawParsedData.followUps)
+        return {
+          type: 'batch_actions',
+          modelUsed: modelName,
+          text: '',
+          data: { actions },
+          followUps: visionFollowUps,
+          tokenUsage: visionUsagePayload,
+        }
+      }
+
+      const singleVisionOut = processSingleVisionItem(rawParsedData)
+      return {
+        ...singleVisionOut,
+        tokenUsage: visionUsagePayload,
       }
     } else {
       // Text mode
@@ -3091,7 +3244,7 @@ ${rawText.slice(0, 3000)}`
         try {
           const res = await generateWithGemini({
             model: modelName,
-            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${accountsCashPrompt}${contextInjections}` }] }],
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${accountsCashPrompt}${contextInjectionsNoSku}` }] }],
             generationConfig: {
               maxOutputTokens: jsonMaxTokens,
               temperature,
@@ -3184,7 +3337,7 @@ User Text: ${rawText.slice(0, 1000)}`
         try {
           const res = await generateWithGemini({
             model: modelName,
-            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textCompoundPrompt}${contextInjections}` }] }],
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textCompoundPrompt}${contextInjectionsWithSku}` }] }],
             generationConfig: {
               maxOutputTokens: jsonMaxTokens,
               temperature,
@@ -3249,7 +3402,7 @@ User Text: ${rawText.slice(0, 1000)}`
                   deliveryDate: rawHasDate
                     ? (orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || orderData.deliveryDate) : (normalizeDateStringHelper(rawText) || istToday))
                     : (orderData.deliveryDate ? (normalizeDateStringHelper(orderData.deliveryDate) || istToday) : istToday),
-                  deliveryTime: normalizeDeliveryTimeHelper(orderData.deliveryTime || orderData.time || extractTimeFromText(rawText) || '11 AM'),
+                  deliveryTime: normalizeDeliveryTimeHelper(orderData.deliveryTime || orderData.time || '11 AM'),
                   address: orderData.address || orderData.location || '',
                   location: orderData.location || orderData.address || '',
                   deliveryContactPerson: orderData.deliveryContactPerson || sanitizedClient.contactPerson || '',
@@ -3300,7 +3453,7 @@ User Text: ${rawText.slice(0, 1000)}`
         try {
           const res = await generateWithGemini({
             model: modelName,
-            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textClientPrompt}${contextInjections}` }] }],
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textClientPrompt}${contextInjectionsNoSku}` }] }],
             generationConfig: {
               maxOutputTokens: jsonMaxTokens,
               temperature,
@@ -3353,7 +3506,7 @@ User Text: ${rawText.slice(0, 1000)}`
         try {
           const res = await generateWithGemini({
             model: modelName,
-            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textPaymentPrompt}${contextInjections}` }] }],
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textPaymentPrompt}${contextInjectionsNoSku}` }] }],
             generationConfig: {
               maxOutputTokens: jsonMaxTokens,
               temperature,
@@ -3451,7 +3604,7 @@ CRITICAL RULES & USER INSTRUCTIONS:
 6. MULTI-DATE / CATERING / EVENT ORDERS (MANDATORY): If a note or message contains multiple dates, shifts (sanje/evening, savare/morning), or venues (e.g. Party Plots, marriage halls), each date/event represents a SEPARATE ORDER for that client. Generate an individual entry in the "sales" array for EACH date/event.
    - Populate "date": "YYYY-MM-DD" for that specific order. When NO date is written in the notes, ALWAYS use "${istToday}". Convert dates like "30.11.26", "18/11/26", or "18/11/2026" to "YYYY-MM-DD".
    - Populate "deliveryDate": "YYYY-MM-DD" matching date (always "${istToday}" if undated).
-   - Current IST clock time is ${istTimeNow}. Populate "deliveryTime": shift/time. When a specific time is written (e.g. "5 Pm", "5:00 PM", "11 AM"), extract the exact time! When order says "Now" / "Abhi" / "Immediately" / "Urgent" / "અત્યારે" / "હમણાં", set "${istTimeNow}". When order time says "sanje" (or "evening", "saanj", "સાંજે"), set "4 PM". When order time says "savare" (or "morning", "સવારે"), set "9 AM". When NO time or shift is defined, ALWAYS set "11 AM".
+   - Current IST clock time is ${istTimeNow}. Populate "deliveryTime": preserve any explicit clock time or range literally (e.g. "8 PM", "5 PM", "7:30 AM", "20:00" -> "8 PM", "ratre 8" -> "8 PM")! IMPORTANT: ignore WhatsApp message metadata header timestamps like "[08/12, 11:57 am] Name:" — they are chat timestamps, NOT delivery time. When order says "Now" / "Abhi" / "Immediately" / "Urgent" / "અત્યારે" / "હમણાં", set "${istTimeNow}". When shift-only "sanje" / "evening" / "saanj" / "સાંજે" (without clock time), set "4 PM". When shift-only "savare" / "morning" / "સવારે", set "9 AM". When shift-only "bapore" / "afternoon" / "બપોરે", set "1 PM". When NO time or shift is defined, set "11 AM".
    - Populate "address": venue/location in English Title Case.
    - Understand Gujarati colloquial expressions:
      * "nung" / "nang" / "નંગ" / "bottle" / "બોટલ" = Individual bottle pieces. CRITICAL CONVERSION: ${defaultSkuPiecesPerBox} pieces (નંગ) = 1 Box of ${defaultSkuLabel} (or piecesPerBox from Active SKU Catalog). All order quantities MUST be output in whole Boxes rounded UP using ceiling!
@@ -3475,7 +3628,7 @@ Return strict JSON:
       "deliveryContactPerson": string (site contact person if different from clientName, else ""),
       "date": string (order or event date in YYYY-MM-DD; ALWAYS use "${istToday}" unless another date is explicitly written),
       "deliveryDate": string (delivery/event date in YYYY-MM-DD; ALWAYS use "${istToday}" unless another date is explicitly written),
-      "deliveryTime": string (delivery shift/time: set "${istTimeNow}" for now/abhi/urgent/immediately, "4 PM" for sanje/evening, "9 AM" for savare/morning, "11 AM" if no time defined, else specific time written),
+      "deliveryTime": string (delivery shift/time: set "${istTimeNow}" for now/abhi/urgent/immediately, "4 PM" for sanje/evening, "1 PM" for bapore/afternoon, "9 AM" for savare/morning, "11 AM" if no time is defined, else the specific clock time written),
       "items": [
         {
           "sku": ${skuEnumHint},
@@ -3500,7 +3653,7 @@ ${rawText.slice(0, 3000)}`
         try {
           const res = await generateWithGemini({
             model: modelName,
-            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textSalesPrompt}${contextInjections}` }] }],
+            contents: [{ role: 'user', parts: [{ text: `${coreSkillPrefix}${textSalesPrompt}${contextInjectionsWithSku}` }] }],
             generationConfig: {
               maxOutputTokens: jsonMaxTokens,
               temperature,
@@ -3528,12 +3681,8 @@ ${rawText.slice(0, 3000)}`
                 sale.deliveryDate = rawHasExplicitDate
                   ? (normalizeDateStringHelper(sale.deliveryDate || sale.date) || sale.deliveryDate || sale.date || istToday)
                   : istToday
-                const textTimeHint = extractTimeFromText(`${rawText} ${sale.notes || ''}`)
-                const normSaleTime = normalizeDeliveryTimeHelper(sale.deliveryTime || sale.time || textTimeHint || '11 AM', istTimeNow)
-                sale.deliveryTime =
-                  normSaleTime === '11 AM' && textTimeHint && !/\b11\b/.test(`${rawText} ${sale.notes || ''}`)
-                    ? textTimeHint
-                    : normSaleTime
+                const rawModelTime = sale.deliveryTime || sale.time || ''
+                sale.deliveryTime = normalizeDeliveryTimeHelper(rawModelTime, istTimeNow)
                 if (!sale.mapLink && rawMapLink && cleanSalesData.sales.length === 1) {
                   sale.mapLink = rawMapLink
                 } else if (!sale.mapLink && sale.notes) {
@@ -3562,7 +3711,7 @@ ${rawText.slice(0, 3000)}`
                   const matchedSkuCfg = resolvedSkus.find(
                     (s) => String(s.label || s.name || '').toLowerCase() === String(it.sku || '').toLowerCase(),
                   )
-                  if (!it.rate || Number(it.rate) <= 0) {
+                  if (!it.rate || Number(it.rate) <= 0 || it.isExplicitRate === false) {
                     it.rate = 0
                     it.isExplicitRate = false
                   }
@@ -3605,7 +3754,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'edit_order',
           description:
-            'Searches, views, or modifies an existing order or active unconfirmed order draft. Supports quantity, rate, delivery date, delivery time, location, deliveryContactPerson, SKU, payment mode, notes, or status. CRITICAL: When editing fields (e.g. time, date, qty) on an unconfirmed draft, NEVER set status to "Confirmed" unless the user explicitly asks to confirm/place it now.',
+            'Modifies a saved Firestore order, OR confirms/cancels an active unconfirmed order_draft/retail_sales draft (fieldToUpdate: "confirm"/"cancel", with targetDate or confirmAll: true). Supports quantity, rate, delivery date, delivery time, location, deliveryContactPerson, SKU, payment mode, notes, or status. CRITICAL: When editing fields on an unconfirmed draft card before confirmation, prefer update_draft and NEVER set status to "Confirmed" unless the user explicitly asks to confirm/place it now.',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -3635,6 +3784,11 @@ ${rawText.slice(0, 3000)}`
               targetDate: {
                 type: 'STRING',
                 description: 'Order date if known (YYYY-MM-DD)',
+              },
+              confirmAll: {
+                type: 'BOOLEAN',
+                description:
+                  'Set true ONLY when user explicitly asks to confirm/place ALL or BOTH active unconfirmed order drafts in chat (or emit separate edit_order calls with distinct targetDate values).',
               },
               updates: {
                 type: 'OBJECT',
@@ -3669,8 +3823,13 @@ ${rawText.slice(0, 3000)}`
               qty: { type: 'INTEGER', description: 'Total quantity of boxes' },
               deliveryDate: { type: 'STRING', description: 'Delivery date (YYYY-MM-DD)' },
               date: { type: 'STRING', description: 'Order date (YYYY-MM-DD)' },
-              time: { type: 'STRING', description: 'Delivery time, e.g. 11 AM, 4 PM' },
-              location: { type: 'STRING', description: 'Delivery venue or address' },
+              deliveryTime: {
+                type: 'STRING',
+                description:
+                  'Delivery clock time or range preserved literally from user text (e.g. "8 PM", "7:30 AM", "4:00 PM – 5:00 PM"; "20:00" -> "8 PM"; "4 PM" for evening/sanje without clock time; "9 AM" for morning/savare; "1 PM" for afternoon/bapore; current IST time for now/abhi; "11 AM" ONLY if no time is mentioned). Ignore WhatsApp forward header timestamps like [08/12, 11:57 am].',
+              },
+              time: { type: 'STRING', description: 'Optional alias for deliveryTime' },
+              location: { type: 'STRING', description: 'Full delivery venue, hall, or address preserved completely' },
               address: { type: 'STRING', description: 'Delivery address or area name' },
               deliveryContactPerson: { type: 'STRING', description: 'Optional delivery contact person or receiver name at the venue' },
               mapLink: { type: 'STRING', description: 'Google Maps URL if provided (e.g. https://maps.app.goo.gl/... or https://maps.google.com/...)' },
@@ -3680,9 +3839,10 @@ ${rawText.slice(0, 3000)}`
                 items: {
                   type: 'OBJECT',
                   properties: {
-                    sku: { type: 'STRING', description: 'Product SKU, e.g. Anjani 200ml, Bailey 500ml' },
+                    sku: { type: 'STRING', description: 'Product SKU from Active SKU Catalog (default Anjani 200ml)' },
                     qty: { type: 'INTEGER', description: 'Quantity' },
-                    rate: { type: 'NUMBER', description: 'Rate per box or bottle' }
+                    rate: { type: 'NUMBER', description: 'Rate per box or bottle ONLY if user explicitly stated a price, else 0' },
+                    isExplicitRate: { type: 'BOOLEAN', description: 'true ONLY if user explicitly wrote a price/rate, else false' }
                   }
                 }
               }
@@ -3908,7 +4068,7 @@ ${rawText.slice(0, 3000)}`
                 properties: {
                   sku: { type: 'STRING', description: 'Product SKU (default: Anjani 200ml)' },
                   qty: { type: 'INTEGER', description: 'Total quantity of boxes or cases' },
-                  rate: { type: 'NUMBER', description: 'Rate per box (default 130)' },
+                  rate: { type: 'NUMBER', description: 'Agreed rate per box if explicitly stated, else 0' },
                   deliveryDate: { type: 'STRING', description: 'Delivery date (YYYY-MM-DD)' },
                   deliveryTime: { type: 'STRING', description: 'Delivery time slot, e.g. 4:00 PM – 5:00 PM, 11 AM' },
                   location: { type: 'STRING', description: 'Delivery venue, landmark, or party plot' },
@@ -4744,39 +4904,64 @@ ${rawText.slice(0, 3000)}`
             },
             required: ['actionType'],
           },
+        },
+        {
+          name: 'update_draft',
+          description:
+            'Updates fields on the latest unconfirmed draft card in the chat (retail_sales batch, order_draft, create_client, receive_payment, accounts_cash, or staff_advance) when the user corrects a spelling, customer name, mobile, qty, rate, date, time, address, category, or amount BEFORE confirming/saving to Firestore (e.g. "I made spell error it\'s Utsavbhai Patel", "change qty to 50", "make it 4 PM").',
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              draftType: {
+                type: 'STRING',
+                enum: ['any', 'retail_sales', 'order_draft', 'create_client', 'receive_payment', 'accounts_cash', 'staff_advance'],
+                description: 'Target draft card type, or "any" for the latest unconfirmed draft',
+              },
+              targetIndex: {
+                type: 'NUMBER',
+                description: 'Optional 0-based row index for multi-row batches; omit or -1 to update all rows in the draft',
+              },
+              updates: {
+                type: 'OBJECT',
+                description: 'Fields to update on the draft',
+                properties: {
+                  clientName: { type: 'STRING' },
+                  name: { type: 'STRING' },
+                  mobile: { type: 'STRING' },
+                  address: { type: 'STRING' },
+                  location: { type: 'STRING' },
+                  deliveryContactPerson: { type: 'STRING' },
+                  deliveryDate: { type: 'STRING' },
+                  deliveryTime: { type: 'STRING' },
+                  sku: { type: 'STRING' },
+                  qty: { type: 'NUMBER' },
+                  rate: { type: 'NUMBER' },
+                  paymentMode: { type: 'STRING' },
+                  amount: { type: 'NUMBER' },
+                  category: { type: 'STRING' },
+                  accountId: { type: 'STRING' },
+                  staffName: { type: 'STRING' },
+                  payeeName: { type: 'STRING' },
+                  sourceAccountId: { type: 'STRING' },
+                  date: { type: 'STRING' },
+                  utr: { type: 'STRING' },
+                  notes: { type: 'STRING' },
+                  mapLink: { type: 'STRING' },
+                },
+              },
+            },
+            required: ['updates'],
+          },
         }
       ]
-
-      const db = admin.firestore()
-      const recordUsageTelemetry = (usageObj, routeMode, domainTag) => {
-        try {
-          const inc = admin.firestore.FieldValue.increment
-          db.collection('meta').doc(`aiUsage_${istToday}`).set(
-            {
-              date: istToday,
-              requests: inc(1),
-              promptTokens: inc(usageObj.promptTokens || 0),
-              outputTokens: inc(usageObj.outputTokens || 0),
-              cachedTokens: inc(usageObj.cachedTokens || 0),
-              totalTokens: inc(usageObj.totalTokens || 0),
-              lastRouteMode: routeMode || 'unknown',
-              lastDomain: domainTag || 'ALL',
-              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          ).catch(() => {})
-        } catch {
-          // Non-critical telemetry
-        }
-      }
 
       const safeHistory = Array.isArray(conversationHistory)
         ? conversationHistory
             .filter((m) => m && m.text && String(m.text).trim().length > 0)
-            .slice(-6)
+            .slice(-4)
             .map((m) => ({
               role: m.sender === 'user' ? 'user' : 'model',
-              parts: [{ text: String(m.text || '').slice(0, 400) }],
+              parts: [{ text: capPromptSegment(String(m.text || ''), 280) }],
             }))
         : []
 
@@ -4824,42 +5009,44 @@ ${rawText.slice(0, 3000)}`
         }
       }
 
-      // Stage 2: Domain-Scoped Tool Agent (only 2-7 tools + top 15 matched clients + cacheable static prefix)
-      const skillInstructions = loadSkillInstructions()
+      // Stage 2: Domain-Scoped Tool Agent (only 2-7 tools + top 12 matched clients + 100% static cacheable prefix)
+      const skillInstructions = getTextAgentSkillRules()
       const allToolDeclarations = [...READ_AGENT_TOOL_DECLARATIONS, ...ANJANI_FUNCTION_DECLARATIONS]
       const scopedRawDeclarations = route?.domain
         ? selectScopedDeclarations(allToolDeclarations, route.domain)
         : allToolDeclarations
       const enrichedDeclarations = compactToolDeclarations(scopedRawDeclarations)
 
-      const scopedClientNames = route?.domain
-        ? filterRelevantClientNames(clientNames, route.entity, rawText, 15)
-        : clientNames.slice(0, 60)
+      const needsClients = !route?.domain || CLIENT_CONTEXT_DOMAINS.has(route.domain)
+      const scopedClientNames = needsClients
+        ? (route?.domain
+            ? filterRelevantClientNames(clientNames, route.entity, rawText, 12)
+            : clientNames.slice(0, 25))
+        : []
       const scopedClientsBlock = formatKnownClientsForPrompt(scopedClientNames)
-      const includeSkuContext = !route?.domain || ['READ_ORDERS', 'WRITE_ORDER', 'READ_STOCK', 'WRITE_STOCK'].includes(route.domain)
+      const includeSkuContext = !route?.domain || ['READ_ORDERS', 'WRITE_ORDER', 'READ_STOCK', 'WRITE_STOCK', 'WRITE_CLIENT', 'WRITE_PAYMENT', 'COMPOUND'].includes(route.domain)
+      const includeExpenseCatsContext = !route?.domain || ['READ_EXPENSES', 'WRITE_EXPENSE', 'READ_ANALYTICS', 'COMPOUND'].includes(route.domain)
       const includeTasksContext = !route?.domain || ['READ_STAFF', 'WRITE_STAFF', 'READ_ORDERS', 'WRITE_ORDER'].includes(route.domain)
-      const includeRecentImages = recentImagesList.length > 0 && (!route?.domain || route.domain === 'PRIOR_IMAGE' || route.domain === 'WRITE_ORDER' || route.domain === 'WRITE_PAYMENT')
-      const dynamicRuntimeTurnContext = `[RUNTIME CONTEXT]
-- Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow: ${istTomorrow}. Day after: ${istDayAfter}.${dynamicOpsContextBlock}${includeRecentImages ? recentImagesBlock : ''}${memoriesBlock}${scopedClientsBlock}${includeTasksContext ? tasksBlock : ''}`
+      const includeRecentImages = recentImagesList.length > 0 && (!route?.domain || ['PRIOR_IMAGE', 'WRITE_ORDER', 'WRITE_PAYMENT', 'WRITE_EXPENSE', 'COMPOUND'].includes(route.domain))
+      const stage2OpsContextBlock = `${includeSkuContext ? activeSkuCatalogBlock : ''}\n- Active Staff Directory: ${staffSummaryText}\n- Active Custody & Cash Accounts: ${accountsSummaryText}${includeExpenseCatsContext ? `\n- Active Expense Categories: ${expenseCategoriesText}` : ''}`
+      const boundedTurnContext = buildBoundedRuntimeContext({
+        baseHeader: `[RUNTIME CONTEXT]\n- Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow: ${istTomorrow}. Day after: ${istDayAfter}.${stage2OpsContextBlock}`,
+        recentImagesBlock: includeRecentImages ? recentImagesBlock : '',
+        memoriesBlock,
+        clientsBlock: scopedClientsBlock,
+        tasksBlock: includeTasksContext ? tasksBlock : '',
+        maxChars: 4200,
+      })
+      const dynamicRuntimeTurnContext = `${boundedTurnContext}${includeSkuContext ? skuSlangBlock : ''}`
 
-      // Keep systemInstruction strictly static (100% cache-friendly across turns)
-      const staticSystemInstruction = `${skillInstructions}${includeSkuContext ? skuSlangBlock : ''}
-
----
-TOOL & RESPONSE RULES:
-- For ambiguous customer names or multi-criteria historical comparisons, call search_entities and/or query_records first, then present_records_view or concise text.
-- Capability Boundary: If a request is not supported by your tools or ERP data, NEVER guess or give random answers — clearly state "This is beyond my current AI capabilities" with a 1-line reason and append ---NEXT--- with "- Submit improvement feedback".
-- Whenever calling a tool, populate followUps with 2-3 short next-step prompts (2-5 words, strictly grounded in this turn's active entity/date).
-- Whenever replying with plain text (no tool call), append at the end:
----NEXT---
-- <2-5 word next action>
-- <2-5 word next action>`
+      // Keep systemInstruction 100% static across turns (cache-friendly; dynamic SKU slang stays in turn context)
+      const staticSystemInstruction = buildStaticSystemInstruction(skillInstructions)
 
       const rawTurns = [
         { role: 'user', parts: [{ text: dynamicRuntimeTurnContext }] },
         { role: 'model', parts: [{ text: 'Understood.' }] },
         ...safeHistory,
-        { role: 'user', parts: [{ text: rawText.slice(0, 800) }] },
+        { role: 'user', parts: [{ text: capPromptSegment(rawText, 1200) }] },
       ]
       const loopContents = []
       for (const turn of rawTurns) {
@@ -4872,31 +5059,48 @@ TOOL & RESPONSE RULES:
       }
 
       let activeTurnModel = modelName
+      let lastThinkingLevel = 'LOW'
       let candidate = null
       let candidateParts = []
       let funcCallParts = []
       let textPart = null
+      let lastFinishReason = ''
+      let stage2OutputTokens = 0
 
       const MAX_REACT_TURNS = 4
       for (let turnIdx = 0; turnIdx < MAX_REACT_TURNS; turnIdx++) {
         const hasTools = enrichedDeclarations.length > 0
-        const remainingOutputBudget = Math.max(80, chatMaxTokens - (totalUsage.outputTokens || 0))
+        const remainingOutputBudget = Math.max(250, chatMaxTokens - stage2OutputTokens)
+        const turnThinkingLevel = resolveAdaptiveThinkingLevel({
+          domain: route?.domain || '',
+          directCard: Boolean(route?.directCard),
+          modelName: activeTurnModel,
+          reactTurnIdx: turnIdx,
+          rawText,
+        })
+        if (turnThinkingLevel) {
+          lastThinkingLevel = turnThinkingLevel
+        }
         const res = await generateWithGemini({
           model: activeTurnModel,
           contents: loopContents,
           systemInstruction: staticSystemInstruction,
           ...(hasTools ? { tools: [{ functionDeclarations: enrichedDeclarations }] } : {}),
           generationConfig: {
-            maxOutputTokens: Math.min(remainingOutputBudget, hasTools ? chatMaxTokens : Math.min(chatMaxTokens, 350)),
+            maxOutputTokens: Math.min(remainingOutputBudget, hasTools ? chatMaxTokens : Math.min(chatMaxTokens, 600)),
             temperature: 0.1,
+            ...(turnThinkingLevel ? { thinkingConfig: { thinkingLevel: turnThinkingLevel } } : {}),
           },
         })
-        totalUsage = mergeUsageStats(totalUsage, extractUsageStats(res))
+        const stepUsage = extractUsageStats(res)
+        stage2OutputTokens += Number(stepUsage.outputTokens || 0)
+        totalUsage = mergeUsageStats(totalUsage, stepUsage)
 
+        lastFinishReason = res.candidates?.[0]?.finishReason || ''
         candidate = res.candidates?.[0]?.content
         candidateParts = candidate?.parts || []
         funcCallParts = candidateParts.filter((p) => Boolean(p && p.functionCall))
-        textPart = candidateParts.find((p) => Boolean(p && p.text))
+        textPart = candidateParts.find((p) => Boolean(p && p.text && !p.thought))
 
         const allServerReads =
           funcCallParts.length > 0 &&
@@ -4952,20 +5156,31 @@ TOOL & RESPONSE RULES:
         const summary = output?.summary || {}
         const records = Array.isArray(output?.records) ? output.records.slice(0, 12) : []
         const matches = Array.isArray(output?.matches) ? output.matches.slice(0, 10) : []
-        const metrics = []
-        if (summary.totalBoxes !== undefined) metrics.push({ label: 'Total Boxes', value: String(summary.totalBoxes), tone: 'info' })
-        if (summary.totalAmount !== undefined) metrics.push({ label: 'Total Amount', value: `₹${Number(summary.totalAmount || 0).toLocaleString('en-IN')}`, tone: 'positive' })
-        if (summary.netDelta !== undefined) metrics.push({ label: 'Net Delta', value: `₹${Number(summary.netDelta || 0).toLocaleString('en-IN')}`, tone: 'info' })
+        const metrics = Array.isArray(summary.metrics) ? [...summary.metrics] : []
+        if (summary.totalBoxes !== undefined && metrics.length < 4) metrics.push({ label: 'Total Boxes', value: String(summary.totalBoxes), tone: 'info' })
+        if (summary.totalAmount !== undefined && metrics.length < 4) metrics.push({ label: 'Total Amount', value: `₹${Number(summary.totalAmount || 0).toLocaleString('en-IN')}`, tone: 'positive' })
+        if (summary.netDelta !== undefined && metrics.length < 4) metrics.push({ label: 'Net Delta', value: `₹${Number(summary.netDelta || 0).toLocaleString('en-IN')}`, tone: 'info' })
         if (summary.count !== undefined && metrics.length < 4) metrics.push({ label: 'Records', value: String(summary.count), tone: 'neutral' })
         const rows = records.length > 0
-          ? records.map((r) => ({
-              date: String(r.deliveryDate || r.date || '').slice(0, 10),
-              badge: String(r.status || r.type || r.category || '').slice(0, 18),
-              title: String(r.clientName || r.narration || r.category || r.note || r.id || 'Record').slice(0, 60),
-              subtitle: r.totalBoxes ? `${r.totalBoxes} boxes` : String(r.note || r.accountId || '').slice(0, 50),
-              amount: r.amount !== undefined ? `₹${Math.abs(Number(r.amount || 0)).toLocaleString('en-IN')}` : '',
-              tone: Number(r.amount || 0) < 0 ? 'positive' : 'neutral',
-            }))
+          ? records.map((r) => {
+              const isIntelReport = Boolean(r.sales || r.topSkus || r.customerSegments)
+              const intelSubtitle = isIntelReport && Array.isArray(r.topSkus) && r.topSkus.length > 0
+                ? `Top SKUs: ${r.topSkus.slice(0, 3).map((s) => `${s.sku || s.name}: ${s.qty || s.boxes || 0}`).join(', ')}`
+                : ''
+              const intelAmount = isIntelReport && Number(r.sales?.month?.revenue || r.sales?.week?.revenue || 0) > 0
+                ? `₹${Number(r.sales?.month?.revenue || r.sales?.week?.revenue || 0).toLocaleString('en-IN')}`
+                : ''
+              return {
+                date: String(r.deliveryDate || r.date || '').slice(0, 10),
+                badge: String(r.badge || r.status || r.type || r.category || r.role || (isIntelReport ? 'Report' : '')).slice(0, 18),
+                title: String(r.title || r.clientName || r.name || r.narration || r.category || r.note || (isIntelReport ? `Intelligence Report (${r.date || r.id})` : r.id) || 'Record').slice(0, 60),
+                subtitle: r.subtitle || intelSubtitle || (r.totalBoxes ? `${r.totalBoxes} boxes` : String(r.note || r.mobile || r.accountId || '').slice(0, 50)),
+                amount: typeof r.amount === 'string'
+                  ? r.amount
+                  : (r.amount !== undefined ? `₹${Math.abs(Number(r.amount || 0)).toLocaleString('en-IN')}` : intelAmount),
+                tone: r.tone || (Number(r.amount || 0) < 0 ? 'positive' : 'neutral'),
+              }
+            })
           : matches.map((m) => ({
               badge: m.entityType || 'Match',
               title: String(m.displayName || m.name || m.id || 'Match'),
@@ -4981,8 +5196,10 @@ TOOL & RESPONSE RULES:
           modelUsed: activeTurnModel,
           text: '',
           data: {
-            title: fc.name === 'search_entities' ? `Matches (${matches.length})` : `${fc.args?.collection || 'Records'} (${summary.count ?? rows.length})`,
-            subtitle: route?.entity || fc.args?.status || '',
+            title: fc.name === 'search_entities'
+              ? `Matches (${matches.length})`
+              : (output?.title || `${fc.args?.collection || 'Records'} (${summary.count ?? rows.length})`),
+            subtitle: output?.subtitle || route?.entity || fc.args?.status || '',
             metrics,
             rows,
           },
@@ -5035,6 +5252,7 @@ TOOL & RESPONSE RULES:
                 totalAmount,
                 deliveryDate: normalizeDateStringHelper(rawOrder.deliveryDate || rawOrder.date) || rawOrder.deliveryDate || rawOrder.date || istToday,
                 deliveryTime: normalizeDeliveryTimeHelper(rawOrder.deliveryTime || rawOrder.time || '11 AM'),
+                time: normalizeDeliveryTimeHelper(rawOrder.deliveryTime || rawOrder.time || '11 AM'),
                 location: rawOrder.location || rawOrder.address || clientData.address || '',
                 address: rawOrder.address || clientData.address || '',
                 deliveryContactPerson: rawOrder.deliveryContactPerson || clientData.contactPerson || '',
@@ -5088,7 +5306,8 @@ TOOL & RESPONSE RULES:
                 rate: orderRate,
                 totalAmount,
                 deliveryDate: normalizeDateStringHelper(orderArgs.deliveryDate || orderArgs.date) || orderArgs.deliveryDate || orderArgs.date || istToday,
-                deliveryTime: normalizeDeliveryTimeHelper(orderArgs.time || orderArgs.deliveryTime || '11 AM'),
+                deliveryTime: normalizeDeliveryTimeHelper(orderArgs.deliveryTime || orderArgs.time || '11 AM'),
+                time: normalizeDeliveryTimeHelper(orderArgs.deliveryTime || orderArgs.time || '11 AM'),
                 location: orderArgs.location || clientData.address || '',
                 address: orderArgs.address || orderArgs.location || clientData.address || '',
                 deliveryContactPerson: orderArgs.deliveryContactPerson || clientData.contactPerson || '',
@@ -5100,7 +5319,7 @@ TOOL & RESPONSE RULES:
           }
         }
 
-        const funcCallPart = funcCallParts[0]
+        const normalizeSingleToolCall = (funcCallPart) => {
         const fc = funcCallPart.functionCall
         let returnType = fc.name
         // Normalize tool names to client-expected action types
@@ -5116,7 +5335,10 @@ TOOL & RESPONSE RULES:
         if (returnType === 'query_clients') returnType = 'clients_list'
         if (returnType === 'record_vendor_bill') returnType = 'vendor_bill'
 
-        const args = fc.args || {}
+        const rawArgs = fc.args || {}
+        const args = returnType === 'order_create'
+          ? normalizeOrderCreateArgs(rawArgs, { fallbackNow: istTimeNow })
+          : rawArgs
         const pickEntityArg = (primaryKeys = [], fallbackVal = '') => {
           for (const k of primaryKeys) {
             const v = args[k]
@@ -5134,12 +5356,24 @@ TOOL & RESPONSE RULES:
           if (!args.items || !Array.isArray(args.items) || args.items.length === 0) {
             const qty = Number(args.qty) || 0
             if (qty > 0) {
+              const hasExplicitTopRate = args.isExplicitRate !== false && Number(args.rate) > 0
               args.items = [{
                 sku: args.sku && String(args.sku).trim() ? String(args.sku).trim() : 'Anjani 200ml',
                 qty,
-                ...(Number(args.rate) > 0 ? { rate: Number(args.rate) } : {}),
+                ...(hasExplicitTopRate ? { rate: Number(args.rate), isExplicitRate: true } : { rate: 0, isExplicitRate: false }),
               }]
             }
+          } else {
+            args.items = args.items.map((it) => {
+              if (!it || typeof it !== 'object') return it
+              const explicit = it.isExplicitRate !== false && Number(it.rate) > 0
+              return {
+                ...it,
+                sku: it.sku && String(it.sku).trim() ? String(it.sku).trim() : 'Anjani 200ml',
+                qty: Number(it.qty) || Number(args.qty) || 1,
+                ...(explicit ? { rate: Number(it.rate), isExplicitRate: true } : { rate: 0, isExplicitRate: false }),
+              }
+            })
           }
           if (!args.mapLink) {
             const extractedMap = extractMapLinkFromText([args.location, args.address, rawText].filter(Boolean).join(' '))
@@ -5941,12 +6175,72 @@ TOOL & RESPONSE RULES:
           }
         }
 
+        if (returnType === 'update_draft') {
+          return {
+            type: 'update_draft',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              draftType: args.draftType || 'any',
+              targetIndex: typeof args.targetIndex === 'number' ? args.targetIndex : -1,
+              updates: args.updates && typeof args.updates === 'object' ? args.updates : {},
+            },
+          }
+        }
+
+        const KNOWN_RETURN_TYPES = new Set([
+          'compound_action', 'create_client', 'receive_payment', 'vendor_bill', 'retail_sales',
+          'accounts_cash', 'clients_list', 'orders_query', 'orders_list', 'location_update',
+          'update_price', 'edit_client', 'cancel_payment', 'edit_payment', 'record_expense',
+          'edit_expense', 'cancel_expense', 'query_expenses', 'record_transfer', 'add_stock',
+          'cancel_stock_entry', 'query_leads', 'discover_leads', 'record_stock_damage',
+          'cancel_transfer', 'edit_transfer', 'convert_lead', 'update_lead', 'query_celebrations',
+          'send_celebration_wish', 'add_celebration', 'update_celebration', 'create_lead',
+          'generate_invoice', 'generate_statement', 'navigate_ui', 'send_roster',
+          'query_staff_balance', 'staff_advance', 'record_staff_advance', 'edit_staff_advance',
+          'cancel_staff_advance', 'settle_staff_salary', 'update_date', 'update_time',
+          'edit_order', 'order_edit', 'mark_orders_delivered', 'order_create', 'order_draft',
+          'client_message', 'staff_reminder', 'staff_task', 'update_staff_task', 'manage_staff',
+          'manage_ai_memory', 'accounts_query', 'stock_query', 'dues_query', 'records_view',
+          'transactions_query', 'tasks_query', 'inspect_prior_image', 'submit_ai_feedback',
+          'update_draft', 'chat_reply',
+        ])
+
+        if (!KNOWN_RETURN_TYPES.has(returnType)) {
+          return {
+            type: 'beyond_capabilities',
+            modelUsed: modelName,
+            text: textPart?.text || '',
+            data: {
+              reason: `Unhandled tool "${returnType}"`,
+              problemStatement: rawText,
+            },
+          }
+        }
+
         return {
           type: returnType,
           modelUsed: modelName,
           text: textPart?.text || '',
           data: args,
         }
+        }
+        const actionCalls = funcCallParts.filter((p) => p?.functionCall && !SERVER_READ_TOOLS.has(p.functionCall.name))
+        const partsToResolve = actionCalls.length > 0 ? actionCalls : [funcCallParts[0]]
+        if (partsToResolve.length > 1) {
+          const normalizedActions = partsToResolve.map((part) => normalizeSingleToolCall(part))
+          const validActions = normalizedActions.filter((a) => a && a.type !== 'beyond_capabilities')
+          if (validActions.length > 1) {
+            return {
+              type: 'batch_actions',
+              modelUsed: activeTurnModel,
+              text: textPart?.text || '',
+              data: { actions: validActions },
+            }
+          }
+          return normalizedActions[0]
+        }
+        return normalizeSingleToolCall(partsToResolve[0])
         }
         const toolResult = resolveToolResult()
         const primaryArgs = funcCallParts[0]?.functionCall?.args || {}
@@ -5958,9 +6252,9 @@ TOOL & RESPONSE RULES:
           const { followUps: _dropFollowUps, ...cleanData } = toolResult.data
           toolResult.data = cleanData
         }
-        const routeModeTag = route?.domain ? 'scoped_domain' : 'full_agent'
-        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL' }
-        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL')
+        const routeModeTag = toolResult?.type === 'batch_actions' ? 'compound_batch' : (route?.domain ? 'scoped_domain' : 'full_agent')
+        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL', thinkingLevel: lastThinkingLevel, modelUsed: activeTurnModel }
+        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL', { modelUsed: activeTurnModel, thinkingLevel: lastThinkingLevel })
         return {
           ...toolResult,
           text: parsedTextMeta.text,
@@ -5969,6 +6263,24 @@ TOOL & RESPONSE RULES:
         }
       } else {
         const parsedChatMeta = extractTextAndFollowUps(textPart?.text || '')
+        if (!parsedChatMeta.text) {
+          if (activeTurnModel === primaryModelName && primaryModelName !== fallbackModelName) {
+            throw new Error('Empty model response (no tool call and no text)')
+          }
+          const routeModeTag = route?.domain === 'CHAT' ? 'micro_chat' : (route?.domain ? 'scoped_domain' : 'full_agent')
+          const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'CHAT' }
+          recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'CHAT')
+          return {
+            type: 'beyond_capabilities',
+            modelUsed: activeTurnModel,
+            text: '',
+            data: {
+              reason: `Empty response (${activeTurnModel}, domain: ${route?.domain || 'ALL'}, finishReason: ${lastFinishReason || 'UNKNOWN'})`,
+              problemStatement: rawText,
+            },
+            tokenUsage: finalUsage,
+          }
+        }
         const routeModeTag = route?.domain === 'CHAT' ? 'micro_chat' : (route?.domain ? 'scoped_domain' : 'full_agent')
         const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'CHAT' }
         recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'CHAT')
@@ -7332,7 +7644,8 @@ async function processDynamicLeadDiscovery(
       hour: 9,
       days: [1], // Monday default
       mode: 'auto',
-      baileyTargeting: true,
+      targetProduct: 'Anjani 200ml Packaged Drinking Water',
+      cities: ['Vadodara'],
       corridors: [
         'Alkapuri & Race Course',
         'Gotri & Sevasi',
@@ -7347,6 +7660,7 @@ async function processDynamicLeadDiscovery(
         'Restaurants & Dining',
         'Snacks & Farsan Outlets',
       ],
+      searchKeywords: [],
     };
 
     if (configDoc.exists) {
@@ -7401,7 +7715,11 @@ async function processDynamicLeadDiscovery(
       targetCount = 5;
     }
 
-    const isBaileyRadar = config.baileyTargeting !== false;
+    const targetProduct =
+      config.targetProduct === 'Bailey Packaged Drinking Water'
+        ? 'Bailey Packaged Drinking Water'
+        : 'Anjani 200ml Packaged Drinking Water';
+    const isBaileyRadar = targetProduct.toLowerCase().includes('bailey');
     const isMarriageSeason = [11, 12, 1, 2, 4, 5, 6].includes(currentMonth);
     const defaultVadodaraCorridors = [
       'Alkapuri & Race Course',
@@ -7417,6 +7735,17 @@ async function processDynamicLeadDiscovery(
         : '';
     const requestedCorridorLower = requestedCorridor.toLowerCase();
 
+    const cities = Array.isArray(config.cities)
+      ? [
+          ...new Set(
+            config.cities
+              .map((city) => String(city || '').trim().slice(0, 60))
+              .filter(Boolean),
+          ),
+        ].slice(0, 20)
+      : ['Vadodara'];
+    if (cities.length === 0) cities.push('Vadodara');
+
     let corridors =
       Array.isArray(config.corridors) && config.corridors.length > 0
         ? config.corridors
@@ -7426,6 +7755,9 @@ async function processDynamicLeadDiscovery(
     } else if (requestedCorridorLower === 'vadodara') {
       corridors = defaultVadodaraCorridors;
     }
+    const vadodaraAreas = cities.some((city) => city.toLowerCase() === 'vadodara')
+      ? corridors
+      : [];
 
     const marriageCategories = [
       'Caterers & Wedding Event Planners',
@@ -7434,39 +7766,55 @@ async function processDynamicLeadDiscovery(
     let categories =
       Array.isArray(config.categories) && config.categories.length > 0
         ? config.categories
+            .map((category) => String(category || '').trim().slice(0, 100))
+            .filter(Boolean)
+            .slice(0, 30)
         : [...marriageCategories, 'Restaurants & Dining', 'Snacks & Farsan Outlets'];
     if (runtimeConfig && Array.isArray(runtimeConfig.categories) && runtimeConfig.categories.length > 0) {
-      categories = runtimeConfig.categories;
+      categories = runtimeConfig.categories
+        .map((category) => String(category || '').trim().slice(0, 100))
+        .filter(Boolean)
+        .slice(0, 30);
     } else if (runtimeConfig && typeof runtimeConfig.categories === 'string' && runtimeConfig.categories.trim()) {
       categories = runtimeConfig.categories
         .split(',')
         .map((c) => c.trim())
         .filter(Boolean);
     } else if (isMarriageSeason) {
-      // Prioritize Caterers & Banquet Halls first during marriage season
-      categories = Array.from(new Set([...marriageCategories, ...categories]));
+      // Prioritize selected event categories without restoring categories the owner removed.
+      categories = [
+        ...categories.filter((category) => marriageCategories.includes(category)),
+        ...categories.filter((category) => !marriageCategories.includes(category)),
+      ];
     }
+    const searchKeywords = Array.isArray(config.searchKeywords)
+      ? config.searchKeywords
+          .map((keyword) => String(keyword || '').trim())
+          .filter(Boolean)
+          .slice(0, 20)
+      : []
 
     const seasonName = isMarriageSeason
-      ? 'Marriage Season Caterers & Banquet Halls Radar (Vadodara)'
-      : isBaileyRadar
-        ? 'Bailey & Anjani Key Corridor Radar'
-        : 'Routine Business Coverage';
-    const corridorsStr = corridors.join(', ');
+      ? `Marriage Season Event Water Buyers Radar (${cities.join(', ')})`
+      : `${targetProduct} Lead Radar (${cities.join(', ')})`;
+    const corridorsStr = vadodaraAreas.join(', ');
+    const citiesStr = cities.join(', ');
     const categoriesStr = categories.join(', ');
 
-    logger.info(`Dynamic Lead Discovery: Starting ${seasonName} (Target: ${targetCount} leads in ${corridorsStr})...`);
+    logger.info(`Dynamic Lead Discovery: Starting ${seasonName} (Target: ${targetCount} leads)...`);
 
     const prompt = `
-Search Google for real, verified businesses in categories: "${categoriesStr}" located strictly in or around these areas: ${corridorsStr} in Vadodara, Gujarat, India.
-${isMarriageSeason ? 'PRIORITIZE Wedding/Marriage Caterers, Banquet Halls, and Party Plots in Vadodara that book bulk water boxes for events.\n' : ''}These outlets are key commercial buyers of Anjani 200ml event boxes and Bailey Packaged Drinking Water (250ml, 500ml, 1L, 2L bottles and 20L jars).
+Search Google for real, verified businesses in categories: "${categoriesStr}" located in these cities in India: ${citiesStr}.${corridorsStr ? ` For Vadodara, prioritize these selected areas: ${corridorsStr}.` : ''}
+${searchKeywords.length ? `Also search for businesses matching each of these owner-configured category/location phrases: ${searchKeywords.map((keyword) => `"${keyword}"`).join(', ')}. Treat each phrase as an additional independent search target; use the location in that phrase even when it differs from the selected corridors.\n` : ''}
+${isMarriageSeason ? 'PRIORITIZE Wedding/Marriage Caterers, Banquet Halls, and Party Plots that book bulk packaged water for events.\n' : ''}Find suitable buyers for ${targetProduct}.
 Extract their verified 10-digit Indian mobile numbers (do NOT include landline numbers starting with 0265 or +91-265).
 Return ONLY a raw JSON array containing up to ${targetCount} objects with the keys:
 'name': Business, caterer, banquet hall, or venue name,
 'mobile': clean 10-digit mobile number as a string,
 'business_type': category (e.g. 'Caterer', 'Banquet Hall', 'Party Plot', 'Restaurant'),
-'area': specific Vadodara area or corridor (e.g. from ${corridorsStr}),
-'notes': brief note mentioning suitability for marriage/event water supply or Bailey Water,
+'city': city from the requested city list,
+'area': specific local area or corridor when available,
+'notes': brief note mentioning suitability for ${targetProduct},
 'relevance_score': number 1-10.
 Do not include markdown codeblocks like \`\`\`json or backticks. Just the raw JSON array.`;
 
@@ -7537,45 +7885,52 @@ Do not include markdown codeblocks like \`\`\`json or backticks. Just the raw JS
             name: lead.name || 'Unknown Business',
             mobile: last10,
             business_type: lead.business_type || 'Restaurant / Snacks Outlet',
-            area: lead.area || corridors[addedCount % corridors.length],
-            target_product: 'Bailey Packaged Drinking Water',
-            source: 'Bailey_Water_Radar',
+            city: lead.city || cities[addedCount % cities.length],
+            area:
+              lead.area ||
+              (vadodaraAreas.length
+                ? vadodaraAreas[addedCount % vadodaraAreas.length]
+                : lead.city || cities[addedCount % cities.length]),
+            target_product: targetProduct,
+            source: isBaileyRadar ? 'Bailey_Water_Radar' : 'Anjani_Water_Radar',
             season: seasonName,
-            notes: lead.notes || `Key customer for Bailey Water at ${lead.area || 'Vadodara'}`,
+            notes:
+              lead.notes ||
+              `Potential buyer for ${targetProduct} at ${lead.area || lead.city || cities[0]}`,
             createdAt: new Date().toISOString(),
             Tag: null,
             relevance_score: lead.relevance_score || 9,
           };
 
+          const returnedCity = String(lead.city || '').trim().toLowerCase();
+          leadDoc.city = cities.find((city) => city.toLowerCase() === returnedCity) || cities[addedCount % cities.length];
           await db.collection('leads').add(leadDoc);
           addedCount++;
           addedLeads.push(leadDoc);
-          logger.info(`Dynamic Lead Discovery: Added Bailey Water lead: ${lead.name} (${last10}) in ${lead.area}`);
+          logger.info(
+            `Dynamic Lead Discovery: Added ${targetProduct} lead: ${lead.name} (${last10}) in ${lead.city || cities[0]}`,
+          );
         } else {
           logger.info(`Dynamic Lead Discovery: Duplicate lead/client found for ${last10}. Skipping.`);
         }
       }
     }
 
-    // Update config record with execution statistics
+    // Record the date so the hourly trigger does not repeat a completed run.
     await configRef.set(
       {
         lastRunDate: todayStr,
-        lastRunCount: addedCount,
-        lastRunSeason: seasonName,
-        lastRunCorridors: corridors,
-        lastRunCategories: categories,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true },
     );
 
-    logger.info(`Dynamic Lead Discovery: Completed. Added ${addedCount} new leads.`);
     return {
       success: true,
       addedCount,
       totalCandidates: leads.length,
       corridors,
+      cities,
       leads: addedLeads,
     };
   } catch (error) {
@@ -7598,7 +7953,7 @@ Do not include markdown codeblocks like \`\`\`json or backticks. Just the raw JS
  * - Updates `ai_feedbacks/{docId}` to 'completed'.
  * - Dispatches push & in-app notifications to owner.
  */
-async function processSingleFeedbackWithGemini(feedbackData, docId, db = admin.firestore()) {
+async function _processSingleFeedbackWithGemini(feedbackData, docId, db = admin.firestore()) {
   logger.info(`Autonomous AI: Starting processing for feedback ${docId}...`)
 
   const textMessage = feedbackData.message || ''
@@ -7925,8 +8280,15 @@ exports.resolveMapLink = onCall(async (request) => {
     return { success: false, error: 'No URL provided' }
   }
   try {
+    let loc = ''
     const res = await fetch(url, { method: 'HEAD', redirect: 'manual' })
-    const loc = res.headers.get('location') || ''
+    loc = res.headers.get('location') || ''
+    if (!loc || loc.includes('share.google')) {
+      const getRes = await fetch(loc || url, { method: 'GET', redirect: 'follow' })
+      if (getRes.url && !getRes.url.includes('share.google') && !getRes.url.includes('/httpservice/retry')) {
+        loc = getRes.url
+      }
+    }
     let title = ''
     let lat = null
     let lng = null
@@ -8041,4 +8403,64 @@ exports.onCustomerWritten = onDocumentWritten('customers/{customerId}', async (e
   cachedKnownCustomerNames = null
   cachedKnownCustomersTime = 0
 })
+
+/**
+ * Trigger 6: Auto-track `lastOrderDate` & reactivate dormant clients on new order creation.
+ */
+exports.onOrderCreatedLifecycle = onDocumentCreated('orders/{orderId}', async (event) => {
+  const orderData = event.data?.data()
+  const clientId = orderData?.clientId
+  if (!clientId) return
+
+  const db = admin.firestore()
+  const orderYmd =
+    extractYmdFromField(orderData.deliveryDate) ||
+    extractYmdFromField(orderData.date) ||
+    toIstYmd(new Date())
+
+  try {
+    const custRef = db.collection('customers').doc(clientId)
+    const custSnap = await custRef.get()
+    if (!custSnap.exists) return
+    const custData = custSnap.data() || {}
+    const existingLastOrder = extractYmdFromField(custData.lastOrderDate)
+    const patch = {}
+    if (custData.active === false) {
+      patch.active = true
+      patch.autoDeactivatedAt = admin.firestore.FieldValue.delete()
+      patch.deactivatedReason = admin.firestore.FieldValue.delete()
+    }
+    if (orderYmd && (!existingLastOrder || orderYmd > existingLastOrder)) {
+      patch.lastOrderDate = orderYmd
+    }
+    if (Object.keys(patch).length > 0) {
+      patch.updatedAt = admin.firestore.FieldValue.serverTimestamp()
+      await custRef.update(patch)
+    }
+  } catch (err) {
+    logger.warn(`onOrderCreatedLifecycle failed for client ${clientId}:`, err.message)
+  }
+})
+
+/**
+ * Scheduled 30-day logical deactivation for non-regular ₹0-due dormant clients (Sundays 2:00 AM IST).
+ */
+exports.weeklyDeactivateDormantClients = onSchedule(
+  {
+    schedule: '0 2 * * 0',
+    timeZone: 'Asia/Kolkata',
+    region: 'asia-south1',
+  },
+  async () => {
+    const res = await runInactiveClientDeactivation({
+      db: admin.firestore(),
+      adminModule: admin,
+      inactivityDays: DEFAULT_INACTIVITY_DAYS,
+      notifyFn: async (body, title) => {
+        await sendNotificationToAdmins(body, title, body, 'dormant-clients-archived')
+      },
+    })
+    logger.info('weeklyDeactivateDormantClients finished', res)
+  },
+)
 

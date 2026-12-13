@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react'
 import toast, { Toaster, ToastBar, useToasterStore } from 'react-hot-toast'
 import { useClientStore } from './store/clientStore'
 import {
@@ -35,9 +35,7 @@ import {
   getDocs,
   query,
   orderBy,
-  where,
   limit,
-  startAfter,
 } from 'firebase/firestore'
 import { db, auth } from './firebase-config'
 import { signOut, onAuthStateChanged } from 'firebase/auth'
@@ -47,29 +45,36 @@ import OrdersDashboard from './components/OrdersDashboard'
 import OrderModal from './components/OrderModal'
 import PaymentDashboard from './components/PaymentDashboard'
 import PaymentModal from './components/PaymentModal'
-import LeadsDashboard from './components/LeadsDashboard'
-import StockDashboard from './components/StockDashboard'
+const LeadsDashboard = lazy(() => import('./components/LeadsDashboard'))
+const StockDashboard = lazy(() => import('./components/StockDashboard'))
 import AiAssistantDrawer from './components/AiAssistantDrawer'
 import Login from './components/Login'
-import TasksPage from './TasksPage'
-import SettingsTab from './components/SettingsTab'
+const TasksPage = lazy(() => import('./TasksPage'))
+const SettingsTab = lazy(() => import('./components/SettingsTab'))
 import DefaulterReminderSettings from './components/DefaulterReminderSettings'
-import IntelligenceDashboard from './components/IntelligenceDashboard'
-import CelebrationsTab from './components/CelebrationsTab'
-import ExpensesDashboard from './components/ExpensesDashboard'
-import AccountsDashboard from './components/AccountsDashboard'
-import StaffSalariesDashboard from './components/StaffSalariesDashboard'
-import AccountsLedgerReportModal from './components/AccountsLedgerReportModal'
-import CustomerLedgerReportModal from './components/CustomerLedgerReportModal'
+const IntelligenceDashboard = lazy(() => import('./components/IntelligenceDashboard'))
+const CelebrationsTab = lazy(() => import('./components/CelebrationsTab'))
+const ExpensesDashboard = lazy(() => import('./components/ExpensesDashboard'))
+const AccountsDashboard = lazy(() => import('./components/AccountsDashboard'))
+const StaffSalariesDashboard = lazy(() => import('./components/StaffSalariesDashboard'))
+const AccountsLedgerReportModal = lazy(() => import('./components/AccountsLedgerReportModal'))
+const CustomerLedgerReportModal = lazy(() => import('./components/CustomerLedgerReportModal'))
 import NetworkStatusBar from './components/NetworkStatusBar'
-import { parseShareTargetUrl, getLatestSharedRecord } from './utils/shareTargetUtils'
+import ConfirmDialogHost from './components/ConfirmDialogHost'
+import { showPromptDialog } from './utils/confirmDialog'
+import { resolveNotificationDestination } from './utils/notificationRouting'
+import { isAdminRole, sanitizeTabForRole, canAccessAi } from './utils/roleAccess'
+import {
+  parseShareTargetUrl,
+  peekLatestSharedRecord,
+  clearLatestSharedRecord,
+} from './utils/shareTargetUtils'
 import { processAiBillImage } from './utils/aiImageHelper'
 import { subscribePwaUpdate, applyPendingPwaUpdate } from './utils/pwaUpdate'
 import { parseGoogleMapsLocation, extractGoogleMapsUrl, normalizeCoordinate } from './utils/locationUtils'
 import {
   isMobileOrNative,
   shareOrDownloadPdf,
-  resolveTimestamp,
   buildTabularReportPdf,
   buildSimpleInvoicePdfFile,
 } from './utils/pdf'
@@ -153,21 +158,26 @@ function App() {
   const NOTIFICATION_READ_STORAGE_PREFIX = 'anjani-notification-read-v1'
   const [activeTab, setActiveTabState] = useState(getInitialTab)
 
-  const setActiveTab = useCallback((tab) => {
-    if (!VALID_TABS.includes(tab)) return
-    setActiveTabState(tab)
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem(TAB_STORAGE_KEY, tab)
-        if (window.location.hash.replace(/^#\/?/, '').trim() !== tab) {
-          window.history.replaceState(null, '', `#${tab}`)
+  const setActiveTab = useCallback(
+    (tab) => {
+      if (!VALID_TABS.includes(tab)) return
+      const currentRole = useClientStore.getState().userRole
+      const resolvedTab = currentRole ? sanitizeTabForRole(tab, currentRole) : tab
+      setActiveTabState(resolvedTab)
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(TAB_STORAGE_KEY, resolvedTab)
+          if (window.location.hash.replace(/^#\/?/, '').trim() !== resolvedTab) {
+            window.history.replaceState(null, '', `#${resolvedTab}`)
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
       }
-      window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
-    }
-  }, [])
+    },
+    [],
+  )
   const [editOrder, setEditOrder] = useState(null)
   const [editClient, setEditClient] = useState(null)
   const [addClientOpen, setAddClientOpen] = useState(false)
@@ -195,8 +205,20 @@ function App() {
   // ─────────────────────────────────────────
   // AUTH — DO NOT MODIFY WITHOUT TEAM REVIEW
   // ─────────────────────────────────────────
-  const [user, setUser] = useState(null)
-  const [authLoading, setAuthLoading] = useState(true)
+  const AUTH_CACHE_KEY = 'anjani_cached_user_v1'
+  const [cachedAuthUser] = useState(() => {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return null
+      const raw = window.localStorage.getItem('anjani_cached_user_v1')
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      return parsed && parsed.uid ? parsed : null
+    } catch {
+      return null
+    }
+  })
+  const [user, setUser] = useState(cachedAuthUser)
+  const [authLoading, setAuthLoading] = useState(!cachedAuthUser)
   const {
     fetchClients,
     fetchOrders,
@@ -207,20 +229,35 @@ function App() {
     fetchExpensesData,
     aiDrawerOpen,
     setAiDrawerOpen,
+    setAiPrefill,
     orders,
     clients,
     userRole,
     fetchUserRole,
   } = useClientStore()
   const [aiInitialMode, setAiInitialMode] = useState(null)
+  const shareCheckInFlightRef = useRef(false)
 
-  const openAiWithMode = (mode = 'auto', initialPrompt = '', initialFile = null) => {
-    setAiInitialMode(mode)
-    setAiDrawerOpen(true, initialPrompt, initialFile)
-    if (typeof window !== 'undefined' && window.history?.pushState) {
-      window.history.pushState({ modal: 'ai-drawer' }, '')
-    }
-  }
+  const openAiWithMode = useCallback(
+    (mode = 'auto', initialPrompt = '', initialFile = null, { useAiTab = false } = {}) => {
+      if (!canAccessAi(useClientStore.getState().userRole)) return false
+      setAiInitialMode(mode)
+      if (useAiTab || activeTab === 'ai') {
+        setAiDrawerOpen(false)
+        setAiPrefill(initialPrompt, initialFile)
+        if (activeTab !== 'ai') {
+          setActiveTab('ai')
+        }
+        return true
+      }
+      setAiDrawerOpen(true, initialPrompt, initialFile)
+      if (typeof window !== 'undefined' && window.history?.pushState) {
+        window.history.pushState({ modal: 'ai-drawer' }, '')
+      }
+      return true
+    },
+    [activeTab, setActiveTab, setAiDrawerOpen, setAiPrefill],
+  )
 
   const handleCloseAiDrawer = () => {
     setAiDrawerOpen(false)
@@ -261,7 +298,9 @@ function App() {
     if (!currentHash || !VALID_TABS.includes(currentHash)) {
       try {
         window.history.replaceState(null, '', `#${activeTab}`)
-      } catch {}
+      } catch (_err) {
+        // Ignore history API errors in restricted environments
+      }
     }
     const handleHashChange = () => {
       const hash = window.location.hash.replace(/^#\/?/, '').trim()
@@ -269,7 +308,9 @@ function App() {
         setActiveTabState(hash)
         try {
           localStorage.setItem(TAB_STORAGE_KEY, hash)
-        } catch {}
+        } catch (_err) {
+          // Ignore storage errors
+        }
       }
     }
     window.addEventListener('hashchange', handleHashChange)
@@ -279,8 +320,14 @@ function App() {
   // Android Web Share Target handler (captures shared phone/text/mapLink and GPay receipts on launch)
   useEffect(() => {
     if (typeof window === 'undefined') return
+    if (authLoading || !user || !userRole) return
 
     const handleParsedShare = (parsedShare) => {
+      const currentRole = useClientStore.getState().userRole
+      if (currentRole && !isAdminRole(currentRole)) {
+        setActiveTab('orders')
+        return
+      }
       // Clean query search from URL so browser refresh does not re-trigger modal
       try {
         const fallbackHash = parsedShare.hasMapLink ? '#orders' : '#leads'
@@ -326,19 +373,29 @@ function App() {
     }
 
     const checkIncomingShare = async () => {
-      // 1. Check for POST Web Share Target Level 2 in IndexedDB (GPay payment receipt or PDF)
+      if (shareCheckInFlightRef.current) return
+      shareCheckInFlightRef.current = true
       try {
-        const sharedRecord = await getLatestSharedRecord()
+        // 1. Check for POST Web Share Target Level 2 in IndexedDB (GPay payment receipt or PDF)
+        const sharedRecord = await peekLatestSharedRecord()
         if (sharedRecord) {
           // Clean search params if ?shared=media was in URL
           if (window.location.search.includes('shared=')) {
             try {
-              const cleanUrl = window.location.pathname + (window.location.hash || '#orders')
+              const cleanUrl = window.location.pathname + (window.location.hash || '#ai')
               window.history.replaceState(null, '', cleanUrl)
-            } catch {}
+            } catch (_err) {
+              // Ignore history API errors
+            }
           }
 
           if (sharedRecord.hasFile && (sharedRecord.file || sharedRecord.blob)) {
+            const currentRole = useClientStore.getState().userRole
+            if (!canAccessAi(currentRole)) {
+              await clearLatestSharedRecord()
+              setActiveTab('orders')
+              return
+            }
             const rawFile = sharedRecord.file || sharedRecord.blob
             const fileObj =
               rawFile instanceof File
@@ -350,25 +407,38 @@ function App() {
             const processed = await processAiBillImage(fileObj)
             const prompt = sharedRecord.text || ''
 
-            openAiWithMode('auto', prompt, processed)
-            toast.success('📷 Receipt/Image attached to AI Assistant!', {
-              id: 'media-share-toast',
-              duration: 3000,
-            })
+            const opened = openAiWithMode('auto', prompt, processed, { useAiTab: true })
+            if (opened) {
+              await clearLatestSharedRecord()
+              toast.success('📷 Receipt/Image attached to AI Assistant!', {
+                id: 'media-share-toast',
+                duration: 3000,
+              })
+            }
             return
           }
 
           if (sharedRecord.text || sharedRecord.url || sharedRecord.title) {
             const queryStr = `?share_text=${encodeURIComponent(sharedRecord.text)}&share_title=${encodeURIComponent(sharedRecord.title)}&share_url=${encodeURIComponent(sharedRecord.url)}`
             const parsedShare = parseShareTargetUrl(queryStr)
+            await clearLatestSharedRecord()
             if (parsedShare) {
               handleParsedShare(parsedShare)
               return
             }
+          } else {
+            await clearLatestSharedRecord()
           }
         }
       } catch (dbErr) {
         console.warn('Error reading shared record:', dbErr)
+        await clearLatestSharedRecord()
+        toast.error('Could not attach shared receipt. Please try again.', {
+          id: 'media-share-toast',
+          duration: 3500,
+        })
+      } finally {
+        shareCheckInFlightRef.current = false
       }
 
       // 2. Check for traditional GET query share (?share_text=... or ?mapLink=...)
@@ -397,7 +467,7 @@ function App() {
         navigator.serviceWorker.removeEventListener('message', handleSwMessage)
       }
     }
-  }, [setActiveTab])
+  }, [authLoading, user, userRole, setActiveTab, openAiWithMode])
 
   // Handle native Android deep links (e.g. opened via Open With: Anjani Water from Google Maps link)
   useEffect(() => {
@@ -438,13 +508,15 @@ function App() {
   }, [setActiveTab])
 
   useEffect(() => {
-    if (!authLoading && userRole && userRole !== 'admin') {
-      const adminOnlyTabs = ['accounts', 'expenses']
-      if (adminOnlyTabs.includes(activeTab)) {
-        setActiveTab('orders')
+    if (!authLoading && userRole && !isAdminRole(userRole)) {
+      const safeTab = sanitizeTabForRole(activeTab, userRole)
+      if (activeTab !== safeTab) {
+        setActiveTab(safeTab)
       }
+      if (aiDrawerOpen) setAiDrawerOpen(false)
+      if (editOrder !== null) setEditOrder(null)
     }
-  }, [authLoading, userRole, activeTab, setActiveTab])
+  }, [authLoading, userRole, activeTab, setActiveTab, aiDrawerOpen, setAiDrawerOpen, editOrder])
 
   const readStorageKey = user?.uid ? `${NOTIFICATION_READ_STORAGE_PREFIX}-${user.uid}` : null
 
@@ -478,6 +550,14 @@ function App() {
       if (currentUser) {
         // Fast-path: immediate cache check so user sees UI instantly
         try {
+          window.localStorage.setItem(
+            AUTH_CACHE_KEY,
+            JSON.stringify({
+              uid: currentUser.uid,
+              email: currentUser.email || '',
+              displayName: currentUser.displayName || '',
+            }),
+          )
           const cachedRole = window.localStorage.getItem(`anjani_user_role_${currentUser.uid}`)
           if (cachedRole) {
             useClientStore.setState({ userRole: cachedRole })
@@ -497,6 +577,11 @@ function App() {
         // Fetch/sync fresh role in background without blocking screen
         fetchUserRole(currentUser.uid)
       } else {
+        try {
+          window.localStorage.removeItem(AUTH_CACHE_KEY)
+        } catch (_e) {
+          // Ignore localStorage errors
+        }
         await fetchUserRole(null)
         setAuthLoading(false)
       }
@@ -508,14 +593,14 @@ function App() {
     }
   }, [fetchUserRole])
 
-  // FCM Auto-initialization for robustness
+  // FCM Auto-initialization for robustness (wait until Firebase Auth session is verified so we never double-register)
   useEffect(() => {
-    if (user && Notification.permission === 'granted') {
+    const canNotify = typeof Notification !== 'undefined' && Notification.permission === 'granted'
+    if (user?.uid && auth?.currentUser?.uid === user.uid && canNotify) {
       const initFcmAuto = async () => {
         try {
           const { initializeFcm } = await import('./services/fcm-setup')
           await initializeFcm(user.uid, user.email)
-          console.log('FCM auto-initialized for user:', user.uid)
         } catch (err) {
           console.error('FCM auto-init error:', err)
         }
@@ -618,6 +703,40 @@ function App() {
     setNotificationPanelOpen((prev) => !prev)
   }
 
+  const navigateFromNotification = useCallback(
+    (item = {}, { openOrderModal = false } = {}) => {
+      const { targetTab, orderId } = resolveNotificationDestination(item, { userRole })
+      setNotificationPanelOpen(false)
+      setActiveTab(targetTab)
+      if (isAdminRole(userRole) && openOrderModal && orderId && Array.isArray(orders)) {
+        const matched = orders.find((o) => o && (o.id === orderId || o.orderId === orderId))
+        if (matched) {
+          setEditOrder(matched)
+        }
+      }
+    },
+    [orders, setActiveTab, userRole],
+  )
+
+  const handleNotificationClick = (item) => {
+    if (!item) return
+    markNotificationAsRead(item.id)
+    navigateFromNotification(item, { openOrderModal: Boolean(item.orderId) })
+  }
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return undefined
+    const handleSwMessage = (event) => {
+      if (event?.data?.type !== 'ANJANI_NOTIFICATION_ACTION') return
+      const payload = event.data.data || {}
+      navigateFromNotification(payload, {
+        openOrderModal: event.data.action === 'open_order' || Boolean(payload.orderId),
+      })
+    }
+    navigator.serviceWorker.addEventListener('message', handleSwMessage)
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage)
+  }, [navigateFromNotification])
+
   useEffect(() => {
     if (!readStorageKey) {
       setNotificationReadMap({})
@@ -709,6 +828,11 @@ function App() {
   // AUTH: signs out the current user and clears session
   const handleLogout = async () => {
     try {
+      try {
+        window.localStorage.removeItem(AUTH_CACHE_KEY)
+      } catch (_e) {
+        // Ignore localStorage errors
+      }
       await signOut(auth)
       toast.success('Signed out successfully')
     } catch {
@@ -724,43 +848,47 @@ function App() {
     { id: 'orders', label: 'Orders', icon: <ShoppingCart size={20} /> },
     { id: 'clients', label: 'Clients', icon: <Users size={20} /> },
     { id: 'ai', label: 'AI', icon: <Bot size={20} /> },
-    { id: 'expenses', label: 'Expenses', icon: <Receipt size={20} /> },
-  ].filter((item) => userRole === 'admin' || item.id === 'orders' || item.id === 'ai')
+  ].filter((item) => isAdminRole(userRole) || item.id === 'orders')
 
   const drawerNavItems = [
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
       id: 'payments',
       label: 'Transactions',
       icon: <CreditCard size={20} />,
     },
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
       id: 'stock',
       label: 'Stock',
       icon: <Package size={20} />,
     },
-    { id: 'tasks', label: 'Tasks', icon: <CheckSquare size={20} /> },
-    userRole === 'admin' && {
+    isAdminRole(userRole) && { id: 'tasks', label: 'Tasks', icon: <CheckSquare size={20} /> },
+    isAdminRole(userRole) && {
       id: 'accounts',
       label: 'Accounts & Staff Cash',
       icon: <Wallet size={20} />,
     },
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
       id: 'staff',
       label: 'Staff & Salaries',
       icon: <UserCheck size={20} />,
     },
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
       id: 'intelligence',
       label: 'Intelligence Hub',
       icon: <Brain size={20} />,
     },
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
       id: 'celebrations',
       label: 'Celebrations',
       icon: <Gift size={20} />,
     },
     ...navItems.filter((i) => i.id !== 'ai'),
-    userRole === 'admin' && {
+    isAdminRole(userRole) && {
+      id: 'expenses',
+      label: 'Expenses',
+      icon: <Receipt size={20} />,
+    },
+    isAdminRole(userRole) && {
       id: 'settings',
       label: 'Settings',
       icon: <Sliders size={20} />,
@@ -1065,7 +1193,12 @@ function App() {
       return
     }
 
-    const searchValue = window.prompt('Enter Order ID, client name, or mobile number')
+    const searchValue = await showPromptDialog({
+      title: 'Find Order for Print',
+      message: 'Enter Order ID, client name, or mobile number:',
+      placeholder: 'e.g. ORD-1234 or Ramesh...',
+      confirmText: 'Find Order',
+    })
     if (searchValue === null) return
 
     const searchTerm = searchValue.trim().toLowerCase()
@@ -1221,7 +1354,7 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f8f9fa] font-sans">
+    <div className="min-h-screen bg-[#f8f9fa] font-sans overflow-x-clip">
       <AutoDismissToastGuard />
       <Toaster
         position="top-center"
@@ -1246,7 +1379,12 @@ function App() {
           <ToastBar toast={t}>
             {({ icon, message }) => (
               <div
+                role="button"
+                tabIndex={0}
                 onClick={() => toast.dismiss(t.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') toast.dismiss(t.id)
+                }}
                 className="flex items-center gap-2 cursor-pointer w-full select-none"
               >
                 {icon}
@@ -1288,14 +1426,16 @@ function App() {
         </div>
         {/* AUTH: user email + logout button — do not remove */}
         <div className="flex items-center gap-2 relative" ref={notificationPanelRef}>
-          <button
-            onClick={() => setActiveTab('ai')}
-            className="p-2 rounded-xl text-[#ff9900] bg-orange-50 hover:bg-orange-100 transition-colors relative flex items-center justify-center border border-orange-200"
-            aria-label="Anjani AI Assistant"
-            title="Anjani AI Assistant (Scan Vendor Bill / Queries)"
-          >
-            <Sparkles size={19} className="text-[#ff9900]" />
-          </button>
+          {canAccessAi(userRole) && (
+            <button
+              onClick={() => setActiveTab('ai')}
+              className="p-2 rounded-xl text-[#ff9900] bg-orange-50 hover:bg-orange-100 transition-colors relative flex items-center justify-center border border-orange-200"
+              aria-label="Anjani AI Assistant"
+              title="Anjani AI Assistant (Scan Vendor Bill / Queries)"
+            >
+              <Sparkles size={19} className="text-[#ff9900]" />
+            </button>
+          )}
           <button
             onClick={handleBellClick}
             className="p-2 rounded-xl text-orange-500 hover:bg-orange-50 transition-colors relative"
@@ -1338,9 +1478,10 @@ function App() {
                     const isRead = !!notificationReadMap[item.id]
                     return (
                       <button
+                        type="button"
                         key={item.id}
-                        onClick={() => markNotificationAsRead(item.id)}
-                        className={`w-full text-left px-4 py-3 border-b border-gray-50 hover:bg-gray-50 transition-colors ${isRead ? 'bg-white' : 'bg-orange-50/40'}`}
+                        onClick={() => handleNotificationClick(item)}
+                        className={`w-full text-left px-4 py-3 border-b border-gray-50 hover:bg-gray-50 transition-colors cursor-pointer ${isRead ? 'bg-white' : 'bg-orange-50/40'}`}
                       >
                         <p className="text-sm font-bold text-[#131921]">
                           {item.title || item.message || 'Notification'}
@@ -1348,9 +1489,10 @@ function App() {
                         {item.message && item.title ? (
                           <p className="mt-1 text-xs text-gray-600">{item.message}</p>
                         ) : null}
-                        <p className="mt-2 text-[11px] text-gray-400">
-                          {formatNotificationTime(item.timestamp)}
-                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                          <span>{formatNotificationTime(item.timestamp)}</span>
+                          <span className="font-bold text-orange-500">Tap to open →</span>
+                        </div>
                       </button>
                     )
                   })
@@ -1381,13 +1523,13 @@ function App() {
         }`}
       >
         <div
-          className={`max-w-5xl mx-auto w-full ${
+          className={`max-w-5xl mx-auto w-full min-w-0 ${
             activeTab === 'ai'
               ? 'flex-1 flex flex-col h-full p-0 overflow-hidden'
               : 'px-3.5 sm:px-4 pb-28'
           }`}
         >
-          {activeTab === 'orders' && (
+          {(activeTab === 'orders' || !isAdminRole(userRole)) && (
             <OrdersDashboard
               onEdit={setEditOrder}
               onCopy={(o) => {
@@ -1413,88 +1555,120 @@ function App() {
               onShareInvoice={handleOrderInvoiceWhatsApp}
             />
           )}
-          {activeTab === 'stock' && (
-            <StockDashboard
-              onOpenReport={() => setStockModalOpen(true)}
-            />
-          )}
-          {activeTab === 'payments' && (
-            <PaymentDashboard onNavigateAccounts={() => setActiveTab('accounts')} />
-          )}
-          {activeTab === 'accounts' && userRole === 'admin' && <AccountsDashboard />}
-          {activeTab === 'staff' && userRole === 'admin' && <StaffSalariesDashboard />}
-          {activeTab === 'clients' && (
-            <div className="space-y-6">
-              <ClientList
-                onEdit={setEditClient}
-                onPay={(client) => {
-                  setPaymentPrefill(null)
-                  setPayClient(client)
-                }}
-                onLedger={(client) => {
-                  setLedgerClientId(client?.id || '')
-                  setLedgerModalOpen(true)
-                }}
-                onOrder={(client) =>
-                  setEditOrder({
-                    clientId: client.id,
-                    clientName: client.name || '',
-                    address: client.address || '',
-                    location: client.location || client.mapLink || '',
-                    mapLink: client.mapLink || '',
-                    locationLat: normalizeCoordinate(client.locationLat),
-                    locationLng: normalizeCoordinate(client.locationLng),
-                    rate: Number(client.rate) || 0,
-                  })
-                }
-              />
-              {userRole === 'admin' && <DefaulterReminderSettings />}
-            </div>
-          )}
-          {activeTab === 'tasks' && (
-            <TasksPage onOpenAiAssistant={() => setAiDrawerOpen(true)} />
-          )}
-          {activeTab === 'intelligence' && <IntelligenceDashboard />}
-          {activeTab === 'celebrations' && <CelebrationsTab />}
-          {activeTab === 'expenses' && userRole === 'admin' && (
-            <ExpensesDashboard
-              showAddForm={addExpenseOpen}
-              onOpenAddForm={() => setAddExpenseOpen(true)}
-              onCloseAddForm={() => setAddExpenseOpen(false)}
-            />
-          )}
-          {activeTab === 'leads' && (
-            <LeadsDashboard
-              pendingAction={pendingLeadAction}
-              onPendingActionHandled={() => setPendingLeadAction(null)}
-              incomingSharedLead={incomingSharedLead}
-              onClearSharedLead={() => setIncomingSharedLead(null)}
-            />
-          )}
-          {activeTab === 'settings' && <SettingsTab />}
-          {activeTab === 'ai' && (
-            <div className="w-full flex-1 flex flex-col h-full overflow-hidden bg-white sm:h-[calc(100dvh-135px)] sm:max-w-2xl sm:mx-auto sm:rounded-2xl sm:border sm:border-gray-200 sm:shadow-xs">
-              <AiAssistantDrawer
-                isOpen={true}
-                isPage={true}
-                onClose={() => setActiveTab('orders')}
-                initialMode={aiInitialMode}
-                onNavigateTab={(tab) => setActiveTab(tab)}
-                onOpenPaymentModal={(prefill) => handleAiOpenPaymentModal(prefill)}
-                onOpenAddClient={(prefill) => {
-                  setClientPrefill(prefill || null)
-                  setAddClientOpen(true)
-                }}
-                onOpenEditClient={(client) => {
-                  setEditClient(client || null)
-                }}
-                onOpenOrderModal={(order) => {
-                  setEditOrder(order)
-                }}
-                onOpenModal={(target, payload) => handleAiOpenModal(target, payload)}
-                onShareInvoice={handleOrderInvoiceWhatsApp}
-              />
-            </div>
+          {isAdminRole(userRole) && (
+            <>
+              {activeTab === 'stock' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Stock...</div>}>
+                  <StockDashboard
+                    onOpenReport={() => setStockModalOpen(true)}
+                  />
+                </Suspense>
+              )}
+              {activeTab === 'payments' && (
+                <PaymentDashboard onNavigateAccounts={() => setActiveTab('accounts')} />
+              )}
+              {activeTab === 'accounts' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Accounts...</div>}>
+                  <AccountsDashboard />
+                </Suspense>
+              )}
+              {activeTab === 'staff' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Staff...</div>}>
+                  <StaffSalariesDashboard />
+                </Suspense>
+              )}
+              {activeTab === 'clients' && (
+                <div className="space-y-6">
+                  <ClientList
+                    onEdit={setEditClient}
+                    onPay={(client) => {
+                      setPaymentPrefill(null)
+                      setPayClient(client)
+                    }}
+                    onLedger={(client) => {
+                      setLedgerClientId(client?.id || '')
+                      setLedgerModalOpen(true)
+                    }}
+                    onOrder={(client) =>
+                      setEditOrder({
+                        clientId: client.id,
+                        clientName: client.name || '',
+                        address: client.address || '',
+                        location: client.location || client.mapLink || '',
+                        mapLink: client.mapLink || '',
+                        locationLat: normalizeCoordinate(client.locationLat),
+                        locationLng: normalizeCoordinate(client.locationLng),
+                        rate: Number(client.rate) || 0,
+                      })
+                    }
+                  />
+                  <DefaulterReminderSettings />
+                </div>
+              )}
+              {activeTab === 'tasks' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Tasks...</div>}>
+                  <TasksPage onOpenAiAssistant={() => setAiDrawerOpen(true)} />
+                </Suspense>
+              )}
+              {activeTab === 'intelligence' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Intelligence...</div>}>
+                  <IntelligenceDashboard />
+                </Suspense>
+              )}
+              {activeTab === 'celebrations' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Celebrations...</div>}>
+                  <CelebrationsTab />
+                </Suspense>
+              )}
+              {activeTab === 'expenses' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Expenses...</div>}>
+                  <ExpensesDashboard
+                    showAddForm={addExpenseOpen}
+                    onOpenAddForm={() => setAddExpenseOpen(true)}
+                    onCloseAddForm={() => setAddExpenseOpen(false)}
+                  />
+                </Suspense>
+              )}
+              {activeTab === 'leads' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Leads...</div>}>
+                  <LeadsDashboard
+                    pendingAction={pendingLeadAction}
+                    onPendingActionHandled={() => setPendingLeadAction(null)}
+                    incomingSharedLead={incomingSharedLead}
+                    onClearSharedLead={() => setIncomingSharedLead(null)}
+                  />
+                </Suspense>
+              )}
+              {activeTab === 'settings' && (
+                <Suspense fallback={<div className="p-6 text-center text-xs text-gray-400">Loading Settings...</div>}>
+                  <SettingsTab />
+                </Suspense>
+              )}
+              {activeTab === 'ai' && canAccessAi(userRole) && (
+                <div className="w-full flex-1 flex flex-col h-full overflow-hidden bg-white sm:h-[calc(100dvh-135px)] sm:max-w-2xl sm:mx-auto sm:rounded-2xl sm:border sm:border-gray-200 sm:shadow-xs">
+                  <AiAssistantDrawer
+                    isOpen={true}
+                    isPage={true}
+                    onClose={() => setActiveTab('orders')}
+                    initialMode={aiInitialMode}
+                    onNavigateTab={(tab) => setActiveTab(tab)}
+                    onOpenPaymentModal={(prefill) => handleAiOpenPaymentModal(prefill)}
+                    onOpenAddClient={(prefill) => {
+                      setClientPrefill(prefill || null)
+                      setAddClientOpen(true)
+                    }}
+                    onOpenEditClient={(client) => {
+                      setEditClient(client || null)
+                    }}
+                    onOpenOrderModal={(order) => {
+                      setEditOrder(order)
+                    }}
+                    onOpenModal={(target, payload) => handleAiOpenModal(target, payload)}
+                    onShareInvoice={handleOrderInvoiceWhatsApp}
+                  />
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1502,7 +1676,14 @@ function App() {
       {/* Slide-in Drawer (all screen sizes) */}
       {drawerOpen && (
         <div className="fixed inset-0 z-[1001]">
-          <div className="absolute inset-0 bg-black/20" onClick={() => setDrawerOpen(false)} />
+          <div
+            role="presentation"
+            className="absolute inset-0 bg-black/20"
+            onClick={() => setDrawerOpen(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setDrawerOpen(false)
+            }}
+          />
           <aside className="absolute left-0 top-0 h-full w-72 bg-white shadow-2xl flex flex-col">
             <div className="flex items-center justify-between p-5 border-b border-gray-100">
               <div>
@@ -1519,21 +1700,23 @@ function App() {
               </button>
             </div>
             <nav className="flex-1 p-4 space-y-6 overflow-y-auto">
-              <div className="space-y-1">
-                <p className="px-2 text-[11px] font-black tracking-[0.14em] text-gray-400 uppercase">
-                  Quick Actions
-                </p>
-                {drawerQuickActions.map((action) => (
-                  <button
-                    key={action.id}
-                    onClick={action.onClick}
-                    className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-bold text-gray-600 hover:bg-gray-50 transition-all"
-                  >
-                    <span className="text-[#ff9900]">{action.icon}</span>
-                    {action.label}
-                  </button>
-                ))}
-              </div>
+              {drawerQuickActions.length > 0 && (
+                <div className="space-y-1">
+                  <p className="px-2 text-[11px] font-black tracking-[0.14em] text-gray-400 uppercase">
+                    Quick Actions
+                  </p>
+                  {drawerQuickActions.map((action) => (
+                    <button
+                      key={action.id}
+                      onClick={action.onClick}
+                      className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-bold text-gray-600 hover:bg-gray-50 transition-all"
+                    >
+                      <span className="text-[#ff9900]">{action.icon}</span>
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="space-y-1">
                 {drawerNavItems.map((item) => (
                   <button
@@ -1588,7 +1771,9 @@ function App() {
                           const regs = await navigator.serviceWorker.getRegistrations()
                           await Promise.all(regs.map((r) => r.unregister()))
                         }
-                      } catch (_e) {}
+                      } catch (_e) {
+                        // Ignore cache/SW cleanup errors before reload
+                      }
                       window.location.reload()
                     }
                   }}
@@ -1605,14 +1790,20 @@ function App() {
       )}
 
       {/* Order Modal */}
-      {editOrder !== null && (
+      {isAdminRole(userRole) && editOrder !== null && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-end md:items-center justify-center p-4"
           onClick={() => setEditOrder(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setEditOrder(null)
+          }}
         >
           <div
+            role="presentation"
             className="relative bg-white rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 pt-12"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <button
               type="button"
@@ -1630,12 +1821,18 @@ function App() {
       {/* Edit Client Modal */}
       {editClient !== null && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-center justify-center p-3 sm:p-4"
           onClick={() => setEditClient(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setEditClient(null)
+          }}
         >
           <div
+            role="presentation"
             className="bg-white rounded-2xl w-full max-w-lg max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <AddClient client={editClient} onDone={() => setEditClient(null)} />
           </div>
@@ -1645,15 +1842,24 @@ function App() {
       {/* Add Client Modal */}
       {addClientOpen && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-center justify-center p-3 sm:p-4"
           onClick={() => {
             setAddClientOpen(false)
             setClientPrefill(null)
           }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setAddClientOpen(false)
+              setClientPrefill(null)
+            }
+          }}
         >
           <div
+            role="presentation"
             className="bg-white rounded-2xl w-full max-w-lg max-h-[92dvh] sm:max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <AddClient
               initialValues={clientPrefill || {}}
@@ -1669,15 +1875,24 @@ function App() {
       {/* Payment Modal */}
       {(payClient !== null || paymentPrefill !== null) && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-end md:items-center justify-center p-4"
           onClick={() => {
             setPayClient(null)
             setPaymentPrefill(null)
           }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setPayClient(null)
+              setPaymentPrefill(null)
+            }
+          }}
         >
           <div
+            role="presentation"
             className="relative bg-white rounded-2xl w-full max-w-lg max-h-[92vh] overflow-y-auto p-4 pt-10 md:p-5 md:pt-10"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <button
               type="button"
@@ -1703,21 +1918,31 @@ function App() {
       )}
 
       {/* Customer Ledger Statement Modal */}
-      <CustomerLedgerReportModal
-        isOpen={ledgerModalOpen}
-        onClose={() => setLedgerModalOpen(false)}
-        initialClientId={ledgerClientId}
-      />
+      {ledgerModalOpen && (
+        <Suspense fallback={null}>
+          <CustomerLedgerReportModal
+            isOpen={ledgerModalOpen}
+            onClose={() => setLedgerModalOpen(false)}
+            initialClientId={ledgerClientId}
+          />
+        </Suspense>
+      )}
 
       {/* Stock Statement Modal */}
       {stockModalOpen && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-end md:items-center justify-center p-4"
           onClick={() => setStockModalOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setStockModalOpen(false)
+          }}
         >
           <div
+            role="presentation"
             className="relative bg-white rounded-2xl w-full max-w-lg p-5"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <button
               type="button"
@@ -1767,37 +1992,43 @@ function App() {
       )}
 
       {/* Accounts & Cash Ledger Modal */}
-      <AccountsLedgerReportModal
-        isOpen={accountsLedgerModalOpen}
-        onClose={() => setAccountsLedgerModalOpen(false)}
-        initialAccountId="all"
-      />
+      {accountsLedgerModalOpen && (
+        <Suspense fallback={null}>
+          <AccountsLedgerReportModal
+            isOpen={accountsLedgerModalOpen}
+            onClose={() => setAccountsLedgerModalOpen(false)}
+            initialAccountId="all"
+          />
+        </Suspense>
+      )}
 
-      {/* Bottom Navigation (all screen sizes) */}
-      <nav
-        className="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 px-2 pt-1 flex justify-around items-center z-[999] shadow-[0_-10px_20px_rgba(0,0,0,0.08)] min-h-[64px]"
-        style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom, 16px))' }}
-      >
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            onClick={() => setActiveTab(item.id)}
-            className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all ${
-              activeTab === item.id
-                ? 'text-[#ff9900] bg-[#fff4e5] shadow-[0_4px_10px_rgba(255,153,0,0.15)]'
-                : 'text-gray-400 hover:text-gray-600'
-            }`}
-            aria-label={`Open ${item.label}`}
-          >
-            {item.icon}
-            <span
-              className={`text-[9px] mt-0 uppercase tracking-tight ${activeTab === item.id ? 'font-black' : 'font-bold'}`}
+      {/* Bottom Navigation (admin only; staff has view-only Orders access) */}
+      {navItems.length > 1 && (
+        <nav
+          className="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 px-2 pt-1 flex justify-around items-center z-[999] shadow-[0_-10px_20px_rgba(0,0,0,0.08)] min-h-[64px]"
+          style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom, 16px))' }}
+        >
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              onClick={() => setActiveTab(item.id)}
+              className={`flex flex-col items-center justify-center flex-1 py-1 rounded-xl transition-all ${
+                activeTab === item.id
+                  ? 'text-[#ff9900] bg-[#fff4e5] shadow-[0_4px_10px_rgba(255,153,0,0.15)]'
+                  : 'text-gray-400 hover:text-gray-600'
+              }`}
+              aria-label={`Open ${item.label}`}
             >
-              {item.label}
-            </span>
-          </button>
-        ))}
-      </nav>
+              {item.icon}
+              <span
+                className={`text-[9px] mt-0 uppercase tracking-tight ${activeTab === item.id ? 'font-black' : 'font-bold'}`}
+              >
+                {item.label}
+              </span>
+            </button>
+          ))}
+        </nav>
+      )}
 
       {/* FAB: New Order (Orders tab) */}
       {activeTab === 'orders' && userRole === 'admin' && (
@@ -1851,7 +2082,7 @@ function App() {
       )}
 
       {/* AI Assistant Drawer (when opened as overlay from floating button or shortcuts on non-AI tabs) */}
-      {activeTab !== 'ai' && (
+      {canAccessAi(userRole) && activeTab !== 'ai' && (
         <AiAssistantDrawer
           isOpen={aiDrawerOpen}
           onClose={handleCloseAiDrawer}
@@ -1907,6 +2138,7 @@ function App() {
           </button>
         </div>
       )}
+      <ConfirmDialogHost />
     </div>
   )
 }

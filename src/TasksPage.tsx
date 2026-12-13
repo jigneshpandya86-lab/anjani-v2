@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { showConfirmDialog } from './utils/confirmDialog'
 import {
   collection,
   query,
@@ -173,9 +174,14 @@ const TasksPage: React.FC<TasksPageProps> = ({ onOpenAiAssistant }) => {
       let forceOutsideDaytime = false
 
       if (newTaskForm.sendSmsNotification && !daytime.isDayTime) {
-        const confirmSend = window.confirm(
-          `⚠️ Outside Daytime (${daytime.istTimeStr})\nDaytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send assignment SMS anyway?`
-        )
+        const confirmSend = await showConfirmDialog({
+          title: `Outside Daytime (${daytime.istTimeStr})`,
+          message:
+            'Daytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send assignment SMS anyway?',
+          confirmText: 'Send SMS Anyway',
+          cancelText: 'Hold SMS',
+          variant: 'warning',
+        })
         if (!confirmSend) {
           toast('SMS notification held. Task created for daytime.', { icon: '🌙' })
         } else {
@@ -217,9 +223,13 @@ const TasksPage: React.FC<TasksPageProps> = ({ onOpenAiAssistant }) => {
     const daytime = checkIsDayTime()
     let force = false
     if (!daytime.isDayTime) {
-      const confirmSend = window.confirm(
-        `⚠️ Outside Daytime Hours (${daytime.istTimeStr})\n\nDaytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send follow-up SMS to ${staffName} anyway?`
-      )
+      const confirmSend = await showConfirmDialog({
+        title: `Outside Daytime Hours (${daytime.istTimeStr})`,
+        message: `Daytime working hours are 9:00 AM – 8:00 PM IST to avoid disturbing staff at night.\n\nDo you want to send follow-up SMS to ${staffName} anyway?`,
+        confirmText: 'Send SMS Anyway',
+        cancelText: 'Cancel',
+        variant: 'warning',
+      })
       if (!confirmSend) return
       force = true
     }

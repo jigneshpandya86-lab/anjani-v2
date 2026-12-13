@@ -67,7 +67,7 @@ export default function CustomerLedgerReportModal({
       const exists = clients.some((c) => c.id === selectedClientId)
       if (!exists) setSelectedClientId(clients[0].id)
     }
-  }, [initialClientId, clients])
+  }, [initialClientId, clients, selectedClientId])
 
   // Resolve current selected client object
   const selectedClient = useMemo(() => {
@@ -240,12 +240,18 @@ export default function CustomerLedgerReportModal({
 
   return (
     <div
+      role="presentation"
       className="fixed inset-0 bg-black/60 z-[1000] flex items-end sm:items-center justify-center p-2 sm:p-4 backdrop-blur-xs transition-opacity"
       onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose()
+      }}
     >
       <div
+        role="presentation"
         className="relative bg-white rounded-3xl w-full max-w-xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-gray-100 animate-in fade-in zoom-in-95 duration-200"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         {/* Header Bar */}
         <div className="bg-gradient-to-r from-[#0f224a] to-[#183974] text-white px-5 py-4 flex items-center justify-between shrink-0">
@@ -275,7 +281,10 @@ export default function CustomerLedgerReportModal({
           {/* Customer Selection */}
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5">
+              <label
+                htmlFor="customer-ledger-select"
+                className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center gap-1.5"
+              >
                 <Users size={13} className="text-[#ff9900]" /> Select Customer
               </label>
               {selectedClient && selectedClient.id !== 'all' && (
@@ -306,6 +315,7 @@ export default function CustomerLedgerReportModal({
             )}
 
             <select
+              id="customer-ledger-select"
               value={selectedClientId}
               onChange={(e) => setSelectedClientId(e.target.value)}
               className="w-full rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#ff9900]"
@@ -322,9 +332,9 @@ export default function CustomerLedgerReportModal({
 
           {/* Date Range Selection */}
           <div>
-            <label className="text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
+            <span className="text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5 flex items-center gap-1.5">
               <Calendar size={13} className="text-[#ff9900]" /> Statement Period
-            </label>
+            </span>
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 mb-2.5">
               {[
                 { id: 'today', label: 'Today' },

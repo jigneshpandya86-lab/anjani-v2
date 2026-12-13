@@ -4,8 +4,14 @@ import { db, app } from '../firebase-config'
 import { doc, setDoc, deleteDoc, getDoc, serverTimestamp } from 'firebase/firestore'
 
 let messaging = null
+let fcmInitInFlight = null
+let foregroundListenerAttached = false
+const LAST_FCM_TOKEN_KEY = 'anjani_last_fcm_token_v1'
 
 export async function initializeFcm(userId, userEmail = null) {
+  if (!userId) return { success: false, reason: 'missing-user' }
+  if (fcmInitInFlight) return fcmInitInFlight
+  fcmInitInFlight = (async () => {
   try {
     const supported = await isSupported()
     if (!supported) {
@@ -43,6 +49,17 @@ export async function initializeFcm(userId, userEmail = null) {
       return { success: false, reason: 'token-missing' }
     }
 
+    // Remove previous rotated token for this browser to avoid duplicate/dead tokens
+    try {
+      const prevToken = window.localStorage?.getItem(LAST_FCM_TOKEN_KEY)
+      if (prevToken && prevToken !== token) {
+        await deleteDoc(doc(db, 'userDevices', userId, 'tokens', prevToken)).catch(() => {})
+      }
+      window.localStorage?.setItem(LAST_FCM_TOKEN_KEY, token)
+    } catch (_e) {
+      // Ignore storage errors
+    }
+
     // Store token in Firestore (legacy collection)
     const tokenDocRef = doc(db, 'userDevices', userId, 'tokens', token)
 
@@ -50,9 +67,10 @@ export async function initializeFcm(userId, userEmail = null) {
       token: token,
       loginId: userEmail || userId,
       platform: 'web',
+      status: 'active',
       createdAt: serverTimestamp(),
       lastActive: serverTimestamp(),
-    })
+    }, { merge: true })
 
     // Call Cloud Function for logging/registration
     try {
@@ -69,9 +87,12 @@ export async function initializeFcm(userId, userEmail = null) {
 
     const tokenSnapshot = await getDoc(tokenDocRef)
 
-    onMessage(messaging, (payload) => {
-      handleForegroundMessage(payload)
-    })
+    if (!foregroundListenerAttached) {
+      foregroundListenerAttached = true
+      onMessage(messaging, (payload) => {
+        handleForegroundMessage(payload)
+      })
+    }
 
     return {
       success: true,
@@ -83,7 +104,11 @@ export async function initializeFcm(userId, userEmail = null) {
   } catch (error) {
     console.error('Error initializing FCM:', error)
     return { success: false, reason: 'unknown-error', error: error.message }
+  } finally {
+    fcmInitInFlight = null
   }
+  })()
+  return fcmInitInFlight
 }
 
 export async function sendLocalTestNotification(existingRegistration = null) {
@@ -137,16 +162,18 @@ function handleForegroundMessage(payload) {
 
   // Create and show notification programmatically
   if ('serviceWorker' in navigator && messaging) {
-    navigator.serviceWorker.ready.then((registration) => {
-      registration.showNotification(title, {
-        body: body,
-        icon: '/favicon.svg',
-        badge: '/favicon.svg',
-        tag: 'foreground-notification',
-        renotify: true,
-        data: data || {},
-      })
-    })
+    navigator.serviceWorker.ready
+      .then((registration) =>
+        registration.showNotification(title, {
+          body: body,
+          icon: '/favicon.svg',
+          badge: '/favicon.svg',
+          tag: data?.orderId || data?.tag || 'foreground-notification',
+          renotify: true,
+          data: data || {},
+        }),
+      )
+      .catch(() => {})
   }
 }
 

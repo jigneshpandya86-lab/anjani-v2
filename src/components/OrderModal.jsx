@@ -341,14 +341,22 @@ export default function OrderModal({ orderToEdit, onClose }) {
 
       const linkedDraftId = orderToEdit?._aiDraftMsgId || draftMsgId
       if (existingOrderId) {
-        await updateOrder(existingOrderId, payload)
-        toast.success('Order updated successfully')
+        const updated = await updateOrder(existingOrderId, payload)
+        toast.success(
+          updated?.offlineQueued || (typeof navigator !== 'undefined' && navigator.onLine === false)
+            ? 'Order updated locally (will sync when online)'
+            : 'Order updated successfully',
+        )
       } else {
         const created = await addOrder(payload)
         if (linkedDraftId && created && typeof markAiDraftPlaced === 'function') {
           markAiDraftPlaced(linkedDraftId, created)
         }
-        toast.success('Order created successfully')
+        toast.success(
+          created?.offlineQueued || (typeof navigator !== 'undefined' && navigator.onLine === false)
+            ? 'Order saved locally (will sync when online)'
+            : 'Order created successfully',
+        )
       }
       onClose()
     } catch (err) {

@@ -362,7 +362,8 @@ function reconcileVisionClassification({
           transactionDirection: 'outgoing',
           staffName: matchedStaff.name || matchedStaff.id || candidateCounterparty,
           payeeName: matchedStaff.name || candidateCounterparty,
-          sourceAccountId: parsedData.paymentMode === 'cash' ? 'counter' : 'bank',
+          mobile: parsedData.mobile || matchedStaff.mobile || '',
+          sourceAccountId: parsedData.sourceAccountId || (parsedData.paymentMode === 'cash' ? 'counter' : 'bank'),
         },
         reconciledBy: 'staff_directory',
       }

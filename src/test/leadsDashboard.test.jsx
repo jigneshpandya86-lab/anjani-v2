@@ -20,6 +20,7 @@ vi.mock('firebase/firestore', () => ({
 }))
 
 const mockFetchLeads = vi.fn(() => vi.fn())
+const mockPurgeOldLeads = vi.fn().mockResolvedValue(5)
 
 let currentMockLeads = [
   { id: 'l1', name: 'Ravi', mobile: '9925997750', Tag: null },
@@ -34,6 +35,7 @@ vi.mock('../store/clientStore', () => ({
       updateLead: vi.fn(),
       addLead: vi.fn(),
       deleteLead: vi.fn(),
+      purgeOldLeads: mockPurgeOldLeads,
     }
     return selector(state)
   },
@@ -179,5 +181,32 @@ describe('LeadsDashboard Component', () => {
     expect(screen.getByText(/add shared lead/i)).toBeInTheDocument()
     expect(screen.getByDisplayValue('9825012345')).toBeInTheDocument()
     expect(screen.getByDisplayValue('Sunil Store')).toBeInTheDocument()
+  })
+
+  it('renders tiny Purge button beside Leads count and keeps latest 50 leads after confirmation', async () => {
+    currentMockLeads = Array.from({ length: 55 }, (_, i) => ({
+      id: `l-${i}`,
+      name: `Lead ${i}`,
+      mobile: `98000000${String(i).padStart(2, '0')}`,
+      Tag: null,
+    }))
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    render(<LeadsDashboard />)
+
+    const purgeBtn = screen.getByRole('button', { name: /purge older leads and keep latest 50/i })
+    expect(purgeBtn).toBeInTheDocument()
+    expect(purgeBtn).not.toBeDisabled()
+
+    // Cancelling confirmation should NOT purge
+    fireEvent.click(purgeBtn)
+    expect(mockPurgeOldLeads).not.toHaveBeenCalled()
+
+    // Confirming should keep latest 50 leads
+    fireEvent.click(purgeBtn)
+    await waitFor(() => {
+      expect(mockPurgeOldLeads).toHaveBeenCalledWith(50)
+    })
+
+    confirmSpy.mockRestore()
   })
 })

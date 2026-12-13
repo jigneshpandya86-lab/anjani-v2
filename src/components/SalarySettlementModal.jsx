@@ -165,10 +165,14 @@ export default function SalarySettlementModal({
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
           {/* Month Selection */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <label
+              htmlFor="salary-month"
+              className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+            >
               Salary Month (YYYY-MM) *
             </label>
             <input
+              id="salary-month"
               type="month"
               required
               value={month}
@@ -188,10 +192,14 @@ export default function SalarySettlementModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div>
-                <label className="block text-[10px] font-bold text-gray-500 uppercase mb-1">
+                <label
+                  htmlFor="salary-base"
+                  className="block text-[10px] font-bold text-gray-500 uppercase mb-1"
+                >
                   Base Salary (₹)
                 </label>
                 <input
+                  id="salary-base"
                   type="number"
                   required
                   min="0"
@@ -203,10 +211,14 @@ export default function SalarySettlementModal({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-gray-500 uppercase mb-1">
+                <label
+                  htmlFor="salary-incentives"
+                  className="block text-[10px] font-bold text-gray-500 uppercase mb-1"
+                >
                   Incentives / Bonus (₹)
                 </label>
                 <input
+                  id="salary-incentives"
                   type="number"
                   min="0"
                   step="any"
@@ -218,10 +230,14 @@ export default function SalarySettlementModal({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-gray-500 uppercase mb-1">
+                <label
+                  htmlFor="salary-overtime"
+                  className="block text-[10px] font-bold text-gray-500 uppercase mb-1"
+                >
                   Overtime (₹)
                 </label>
                 <input
+                  id="salary-overtime"
                   type="number"
                   min="0"
                   step="any"
@@ -246,7 +262,10 @@ export default function SalarySettlementModal({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[10px] font-bold text-rose-700 uppercase">
+                  <label
+                    htmlFor="salary-advances-deducted"
+                    className="text-[10px] font-bold text-rose-700 uppercase"
+                  >
                     Advance Deducted (₹)
                   </label>
                   <span className="text-[9px] text-gray-500">
@@ -254,6 +273,7 @@ export default function SalarySettlementModal({
                   </span>
                 </div>
                 <input
+                  id="salary-advances-deducted"
                   type="number"
                   min="0"
                   max={grossEarnings}
@@ -265,10 +285,14 @@ export default function SalarySettlementModal({
               </div>
 
               <div>
-                <label className="block text-[10px] font-bold text-rose-700 uppercase mb-1">
+                <label
+                  htmlFor="salary-other-deductions"
+                  className="block text-[10px] font-bold text-rose-700 uppercase mb-1"
+                >
                   Leave / Other Deductions (₹)
                 </label>
                 <input
+                  id="salary-other-deductions"
                   type="number"
                   min="0"
                   step="any"
@@ -339,9 +363,9 @@ export default function SalarySettlementModal({
 
           {/* Payout Source Account */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+            <span className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
               Disburse Net Salary From *
-            </label>
+            </span>
             <div className="grid grid-cols-2 gap-2">
               <label
                 className={`flex items-center justify-between p-2.5 rounded-xl border cursor-pointer transition-all ${
@@ -396,10 +420,14 @@ export default function SalarySettlementModal({
           {/* Payout Date & Note */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+              <label
+                htmlFor="salary-payout-date"
+                className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+              >
                 Payout Date
               </label>
               <input
+                id="salary-payout-date"
                 type="date"
                 value={payoutDate}
                 onChange={(e) => setPayoutDate(e.target.value)}
@@ -407,10 +435,14 @@ export default function SalarySettlementModal({
               />
             </div>
             <div>
-              <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+              <label
+                htmlFor="salary-payout-note"
+                className="block text-xs font-bold uppercase tracking-wider text-gray-600 mb-1.5"
+              >
                 Note (Optional)
               </label>
               <input
+                id="salary-payout-note"
                 type="text"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}

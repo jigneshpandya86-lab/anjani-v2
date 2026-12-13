@@ -205,4 +205,36 @@ describe('OrderModal - Natural Time Population (Strictly NO REGEX)', () => {
 
     mockHasMoreClients = false
   })
+
+  it('closes cleanly after editing rate when offlineQueued is returned', async () => {
+    mockUpdateOrder.mockResolvedValueOnce({ id: 'ord-offline-1', offlineQueued: true })
+    const onClose = vi.fn()
+
+    render(
+      <OrderModal
+        orderToEdit={{
+          id: 'ord-offline-1',
+          clientId: 'c1',
+          clientName: 'Maruti Caterers',
+          qty: 10,
+          rate: 120,
+          sku: 'Anjani 200ml',
+          status: 'Pending',
+        }}
+        onClose={onClose}
+      />,
+    )
+
+    const rateInput = screen.getByLabelText('Rate (₹)')
+    fireEvent.change(rateInput, { target: { value: '135' } })
+    fireEvent.submit(rateInput.closest('form'))
+
+    await waitFor(() => {
+      expect(mockUpdateOrder).toHaveBeenCalledWith(
+        'ord-offline-1',
+        expect.objectContaining({ rate: 135 }),
+      )
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
 })

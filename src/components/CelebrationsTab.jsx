@@ -3,6 +3,8 @@ import { collection, query, orderBy, onSnapshot, doc, addDoc, updateDoc, deleteD
 import { db } from '../firebase-config';
 import { Gift, Calendar, Trash2, Edit2, User, Phone, BookOpen, Search, UserPlus } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { showConfirmDialog } from '../utils/confirmDialog';
+import { usePersistedState } from '../utils/persistedState';
 
 const RELATIONS = ['Friend', 'Relative', 'Client', 'Other'];
 
@@ -37,7 +39,7 @@ export default function CelebrationsTab() {
   const [loading, setLoading] = useState(true);
   const [savingContact, setSavingContact] = useState(false);
   const [contacts, setContacts] = useState([]);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = usePersistedState('anjani_celebrations_search_v1', '', (v) => typeof v === 'string');
 
   const todayMD = getTodayMD();
 
@@ -199,7 +201,13 @@ export default function CelebrationsTab() {
   };
 
   const handleDelete = async (id) => {
-    if (window.confirm('Are you sure you want to delete this contact?')) {
+    const confirmed = await showConfirmDialog({
+      title: 'Delete Contact',
+      message: 'Are you sure you want to delete this contact?',
+      confirmText: 'Delete',
+      variant: 'danger',
+    });
+    if (confirmed) {
       try {
         await deleteDoc(doc(db, 'celebrations', id));
         toast.success('Contact deleted successfully');

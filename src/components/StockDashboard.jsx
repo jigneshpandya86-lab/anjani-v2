@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { useClientStore } from '../store/clientStore'
 import toast from 'react-hot-toast'
+import { showConfirmDialog } from '../utils/confirmDialog'
 import {
   Plus,
   History,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import { WATER_SKUS, DEFAULT_SKU, getSkuMeta } from '../constants/skus'
 import AddStockModal from './AddStockModal'
+import { usePersistedState } from '../utils/persistedState'
 
 export default function StockDashboard({ onOpenReport }) {
   const {
@@ -33,8 +35,8 @@ export default function StockDashboard({ onOpenReport }) {
     loadingMoreStock,
   } = useClientStore()
   const [showAdd, setShowAdd] = useState(false)
-  const [skuFilter, setSkuFilter] = useState('All')
-  const [movementFilter, setMovementFilter] = useState('all')
+  const [skuFilter, setSkuFilter] = usePersistedState('anjani_stock_sku_filter_v1', 'All', (v) => typeof v === 'string')
+  const [movementFilter, setMovementFilter] = usePersistedState('anjani_stock_movement_filter_v1', 'all', (v) => typeof v === 'string')
   const [isSyncing, setIsSyncing] = useState(false)
 
   const handleRecalculate = async () => {
@@ -67,8 +69,8 @@ export default function StockDashboard({ onOpenReport }) {
     }
   }
 
-  const [startDate, setStartDate] = useState(() => getDefaultDateRange().start)
-  const [endDate, setEndDate] = useState(() => getDefaultDateRange().end)
+  const [startDate, setStartDate] = usePersistedState('anjani_stock_start_date_v1', () => getDefaultDateRange().start, (v) => typeof v === 'string')
+  const [endDate, setEndDate] = usePersistedState('anjani_stock_end_date_v1', () => getDefaultDateRange().end, (v) => typeof v === 'string')
   const [showSkuBreakup, setShowSkuBreakup] = useState(() => {
     try {
       const saved = localStorage.getItem('anjani_show_sku_breakup')
@@ -181,7 +183,12 @@ export default function StockDashboard({ onOpenReport }) {
 
   const handleDelete = async (entry) => {
     const label = entry.narration || entry.note || 'this entry'
-    const confirmed = window.confirm(`Delete "${label}"? This will update live stock total.`)
+    const confirmed = await showConfirmDialog({
+      title: 'Delete Stock Entry',
+      message: `Delete "${label}"? This will update live stock total.`,
+      confirmText: 'Delete',
+      variant: 'danger',
+    })
     if (!confirmed) return
 
     try {
@@ -540,12 +547,18 @@ export default function StockDashboard({ onOpenReport }) {
       {/* Add Stock Modal */}
       {showAdd && (
         <div
+          role="presentation"
           className="fixed inset-0 bg-black/50 z-[1000] flex items-end md:items-center justify-center p-4"
           onClick={() => setShowAdd(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setShowAdd(false)
+          }}
         >
           <div
+            role="presentation"
             className="relative bg-white rounded-2xl w-full max-w-lg p-5 max-h-[90vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <AddStockModal onClose={() => setShowAdd(false)} />
           </div>

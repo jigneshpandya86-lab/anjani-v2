@@ -166,11 +166,22 @@ export function isValidCoordinate(lat, lng) {
   )
 }
 
+export function isShareGoogleUrl(url) {
+  if (!url || typeof url !== 'string') return false
+  const trimmed = url.trim().toLowerCase()
+  return trimmed.startsWith('https://share.google/') || trimmed.startsWith('http://share.google/') || trimmed.includes('google.com/share.google')
+}
+
 export function isValidMapLink(url) {
   if (!url || typeof url !== 'string') return false
   const trimmed = url.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === 'null' || lower === 'undefined' || lower === 'about:blank') return false
   if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return false
-  // Reject dummy/invalid links like query=0,0 or q=0,0 or query=0.0,0.0
+  // Reject dummy/invalid links like query=0,0, q=0,0, or query=null
+  if (/[\?&](?:query|q)=(?:null|undefined)(?:&|$)/i.test(trimmed)) {
+    return false
+  }
   if (/[\?&](?:query|q)=0(?:\.0+)?(?:%2C|,|\+)0(?:\.0+)?(?:&|$)/i.test(trimmed)) {
     return false
   }
@@ -189,7 +200,8 @@ export function buildGoogleMapsUrl(lat, lng, address) {
     return `https://www.google.com/maps?q=${Number(lat)},${Number(lng)}`
   }
   const cleanAddr = String(address || '').trim()
-  if (cleanAddr) {
+  const lowerAddr = cleanAddr.toLowerCase()
+  if (cleanAddr && lowerAddr !== 'null' && lowerAddr !== 'undefined') {
     if (cleanAddr.startsWith('http://') || cleanAddr.startsWith('https://')) {
       if (isValidMapLink(cleanAddr)) {
         return cleanAddr

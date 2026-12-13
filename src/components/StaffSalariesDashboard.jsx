@@ -18,7 +18,9 @@ import {
   RotateCcw,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { showConfirmDialog, showPromptDialog } from '../utils/confirmDialog'
 import { useClientStore } from '../store/clientStore'
+import { usePersistedState } from '../utils/persistedState'
 import GiveAdvanceModal from './GiveAdvanceModal'
 import SalarySettlementModal from './SalarySettlementModal'
 import StaffStatementReportModal from './StaffStatementReportModal'
@@ -45,12 +47,12 @@ export default function StaffSalariesDashboard() {
   } = useClientStore()
 
   // Selected employee (defaults to 'nilesh')
-  const [selectedEmployeeId, setSelectedEmployeeId] = useState('nilesh')
+  const [selectedEmployeeId, setSelectedEmployeeId] = usePersistedState('anjani_staff_selected_employee_v1', 'nilesh', (v) => typeof v === 'string')
 
   // Click-to-expand accordion states
-  const [isAdvancesOpen, setIsAdvancesOpen] = useState(false)
-  const [isSettlementsOpen, setIsSettlementsOpen] = useState(false)
-  const [advanceFilter, setAdvanceFilter] = useState('active') // 'active' | 'all'
+  const [isAdvancesOpen, setIsAdvancesOpen] = usePersistedState('anjani_staff_advances_open_v1', false, (v) => typeof v === 'boolean')
+  const [isSettlementsOpen, setIsSettlementsOpen] = usePersistedState('anjani_staff_settlements_open_v1', false, (v) => typeof v === 'boolean')
+  const [advanceFilter, setAdvanceFilter] = usePersistedState('anjani_staff_advance_filter_v1', 'active', (v) => v === 'active' || v === 'all') // 'active' | 'all'
   const [expandedAdvanceId, setExpandedAdvanceId] = useState(null)
   const [expandedSettlementId, setExpandedSettlementId] = useState(null)
 
@@ -213,13 +215,15 @@ export default function StaffSalariesDashboard() {
   // Delete / Undo a settlement slip
   const handleDeleteSettlement = async (sal) => {
     const monthLabel = formatSalaryMonth(sal.month)
-    if (
-      !window.confirm(
-        `Delete salary settlement slip for ${currentEmployee.name} (${monthLabel})?\n\nThis will:\n1. Restore settled advances back to Active\n2. Refund ₹${Number(
-          sal.netPaid || 0,
-        ).toLocaleString('en-IN')} to ${sal.payoutAccountId || 'counter'}\n3. Remove salary expense from P&L`,
-      )
-    ) {
+    const confirmed = await showConfirmDialog({
+      title: 'Delete Salary Settlement Slip?',
+      message: `Delete salary settlement slip for ${currentEmployee.name} (${monthLabel})?\n\nThis will:\n1. Restore settled advances back to Active\n2. Refund ₹${Number(
+        sal.netPaid || 0,
+      ).toLocaleString('en-IN')} to ${sal.payoutAccountId || 'counter'}\n3. Remove salary expense from P&L`,
+      confirmText: 'Delete Settlement',
+      variant: 'danger',
+    })
+    if (!confirmed) {
       return
     }
 
@@ -535,6 +539,7 @@ export default function StaffSalariesDashboard() {
         <button
           type="button"
           onClick={() => setIsAdvancesOpen((prev) => !prev)}
+          aria-label="Toggle Advances & Repayments"
           className={`w-full p-3.5 sm:p-4 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer select-none ${
             isAdvancesOpen ? 'bg-rose-50/30 border-b border-gray-150' : 'hover:bg-gray-50/60'
           }`}
@@ -623,11 +628,14 @@ export default function StaffSalariesDashboard() {
                 {activeAdvances.length === 0 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      const amtStr = window.prompt(
-                        `Enter unrecorded advance balance to restore for ${currentEmployee.name} (₹):`,
-                        '1600',
-                      )
+                    onClick={async () => {
+                      const amtStr = await showPromptDialog({
+                        title: 'Restore Unclaimed Advance',
+                        message: `Enter unrecorded advance balance to restore for ${currentEmployee.name} (₹):`,
+                        defaultValue: '1600',
+                        inputType: 'number',
+                        confirmText: 'Restore Advance',
+                      })
                       if (amtStr) {
                         const num = Number(amtStr)
                         if (num > 0) handleRestoreExcessAdvance(num)
@@ -813,19 +821,21 @@ export default function StaffSalariesDashboard() {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  if (
-                                    window.confirm(
-                                      `Delete this advance of ₹${Number(
-                                        tx.amount || 0,
-                                      ).toLocaleString('en-IN')} and refund ${
-                                        tx.sourceAccountId === 'bank'
-                                          ? 'Bank / UPI'
-                                          : tx.sourceAccountId === 'custody_deduction'
-                                          ? 'Route Custody'
-                                          : 'Counter Cash'
-                                      }?`,
-                                    )
-                                  ) {
+                                  const confirmed = await showConfirmDialog({
+                                    title: 'Delete Staff Advance?',
+                                    message: `Delete this advance of ₹${Number(
+                                      tx.amount || 0,
+                                    ).toLocaleString('en-IN')} and refund ${
+                                      tx.sourceAccountId === 'bank'
+                                        ? 'Bank / UPI'
+                                        : tx.sourceAccountId === 'custody_deduction'
+                                        ? 'Route Custody'
+                                        : 'Counter Cash'
+                                    }?`,
+                                    confirmText: 'Delete Advance',
+                                    variant: 'danger',
+                                  })
+                                  if (confirmed) {
                                     try {
                                       await deleteStaffTransaction(tx.id)
                                       toast.success('Advance removed and balance refunded')
@@ -857,6 +867,7 @@ export default function StaffSalariesDashboard() {
         <button
           type="button"
           onClick={() => setIsSettlementsOpen((prev) => !prev)}
+          aria-label="Settled Salary Slips"
           className={`w-full p-3.5 sm:p-4 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer select-none ${
             isSettlementsOpen ? 'bg-emerald-50/30 border-b border-gray-150' : 'hover:bg-gray-50/60'
           }`}
