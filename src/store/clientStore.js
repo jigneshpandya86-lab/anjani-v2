@@ -335,7 +335,7 @@ export const useClientStore = create((set, get) => ({
   aiPrefillFile: null,
   aiSettings: {
     activeModel: 'gemini-4-hydrogen',
-    fallbackModel: 'gemini-3.6-flash',
+    fallbackModel: 'gemini-4-hydrogen',
     maxOutputTokens: 1200,
   },
   aiMemories: [],
@@ -1197,7 +1197,7 @@ export const useClientStore = create((set, get) => ({
         set({
           aiSettings: {
             activeModel: data.activeModel || 'gemini-4-hydrogen',
-            fallbackModel: data.fallbackModel || 'gemini-3.6-flash',
+            fallbackModel: 'gemini-4-hydrogen',
             maxOutputTokens: data.maxOutputTokens || 1200,
           },
         })

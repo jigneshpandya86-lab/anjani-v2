@@ -18,14 +18,11 @@ const {
   executeServerReadTool,
 } = require('./aiReadTools')
 const {
-  CLIENT_CONTEXT_DOMAINS,
   compactToolDeclarations,
-  selectScopedDeclarations,
-  filterRelevantClientNames,
+  buildStaticCacheKey,
+  createStaticContextCacheManager,
   extractUsageStats,
   mergeUsageStats,
-  classifyIntentMicroRouter,
-  executeFastReadDomain,
   normalizeDeliveryTime,
   normalizeOrderCreateArgs,
   resolveGeminiEndpointLocation,
@@ -66,11 +63,12 @@ admin.initializeApp()
 const project = process.env.GCLOUD_PROJECT || 'anjaniappnew'
 const genAIRegional = new GoogleGenAI({ vertexai: true, project, location: 'asia-south1' })
 const genAIGlobal = new GoogleGenAI({ vertexai: true, project, location: 'global' })
+const staticContextCache = createStaticContextCacheManager()
 
 /**
  * Invokes Vertex AI Gemini via the unified @google/genai SDK.
- * Routes Gemini 4 models to Vertex AI global endpoint with LOW thinking by default,
- * while regional 3.x/2.5 fallback models execute in asia-south1.
+ * Routes Gemini 4 Hydrogen to the Vertex AI global endpoint with LOW thinking by default,
+ * reusing explicit cached static context when warm and retrying inline cleanly on cache miss.
  */
 async function generateWithGemini({
   model = 'gemini-4-hydrogen',
@@ -78,9 +76,45 @@ async function generateWithGemini({
   systemInstruction,
   tools,
   generationConfig = {},
+  useStaticCache = false,
 }) {
   const client = resolveGeminiEndpointLocation(model) === 'global' ? genAIGlobal : genAIRegional
   const config = normalizeGenerationConfigForModel(model, generationConfig)
+  const cacheKey =
+    useStaticCache && systemInstruction && Array.isArray(tools) && tools.length > 0
+      ? buildStaticCacheKey({ modelName: model, systemInstruction, tools })
+      : ''
+  const readyCacheName = cacheKey ? staticContextCache.getReadyCacheName(cacheKey) : ''
+
+  if (readyCacheName) {
+    try {
+      return await client.models.generateContent({
+        model,
+        contents,
+        config: {
+          ...config,
+          cachedContent: readyCacheName,
+        },
+      })
+    } catch (cacheErr) {
+      const msg = String(cacheErr?.message || cacheErr || '')
+      if (/cache|not_found|failed_precondition|invalid_argument|404|400/i.test(msg)) {
+        staticContextCache.invalidate(cacheKey)
+      } else {
+        throw cacheErr
+      }
+    }
+  } else if (cacheKey) {
+    staticContextCache.warmInBackground({
+      client,
+      key: cacheKey,
+      model,
+      systemInstruction,
+      tools,
+      logger,
+    })
+  }
+
   if (systemInstruction) config.systemInstruction = systemInstruction
   if (tools) config.tools = tools
   return client.models.generateContent({
@@ -1636,7 +1670,7 @@ exports.registerDevice = onCall(async (request) => {
 /**
  * Callable Cloud Function: askAnjaniAi
  * Handles multimodal vendor bill OCR and general assistant queries with strict token caps.
- * Supports hot-swappable models configured in Firestore `config/aiSettings`.
+ * Uses Gemini 4 Hydrogen for inference; Firestore `config/aiSettings` controls output limits.
  */
 let cachedAiSettings = null
 let cachedAiSettingsTime = 0
@@ -1649,11 +1683,15 @@ async function getAiSettings() {
   try {
     const doc = await admin.firestore().collection('config').doc('aiSettings').get()
     if (doc.exists) {
-      cachedAiSettings = doc.data()
+      cachedAiSettings = {
+        ...doc.data(),
+        activeModel: 'gemini-4-hydrogen',
+        fallbackModel: 'gemini-4-hydrogen',
+      }
     } else {
       cachedAiSettings = {
         activeModel: 'gemini-4-hydrogen',
-        fallbackModel: 'gemini-3.6-flash',
+        fallbackModel: 'gemini-4-hydrogen',
         maxOutputTokens: 1200,
         temperature: 0.15,
       }
@@ -1662,7 +1700,7 @@ async function getAiSettings() {
     logger.warn('Failed to read config/aiSettings, using default:', e.message)
     cachedAiSettings = {
       activeModel: 'gemini-4-hydrogen',
-      fallbackModel: 'gemini-3.6-flash',
+      fallbackModel: 'gemini-4-hydrogen',
       maxOutputTokens: 1200,
       temperature: 0.15,
     }
@@ -1955,38 +1993,45 @@ function formatKnownClientsForPrompt(clientNames = []) {
   return block
 }
 
-exports.askAnjaniAi = onCall(async (request) => {
+let cachedStaticAgentConfig = null
+function getStaticHydrogenAgentConfig(rawDeclarations = []) {
+  const skillInstructions = getTextAgentSkillRules()
+  if (
+    cachedStaticAgentConfig &&
+    cachedStaticAgentConfig.skillInstructions === skillInstructions
+  ) {
+    return cachedStaticAgentConfig
+  }
+  const compactTools = compactToolDeclarations([
+    ...READ_AGENT_TOOL_DECLARATIONS,
+    ...rawDeclarations,
+  ])
+  const staticSystemInstruction = `${buildStaticSystemInstruction(skillInstructions)}
+
+## Turn Continuity & Completion
+- Treat the latest user message together with the recent conversation as one continuing task. When the user corrects, repeats, or says a request is unfinished, resume the original task and complete the supported action; do not only acknowledge the complaint or ask them to repeat details already in context.
+- Use registered tools to complete the request in this turn. Batch independent reads, avoid unnecessary model/tool round trips, and return the resulting answer or a complete actionable draft instead of a progress-only response.
+- For consequential writes, preserve the app's confirmation and idempotency safeguards. Never claim a payment or other ledger write is committed until the user confirms and the write succeeds.
+- If a user says an outstanding balance was received but omits the amount, use live dues data only when the wording clearly means the full balance; prepare the amount as a draft for confirmation. Ask only for information that remains ambiguous.`
+  cachedStaticAgentConfig = {
+    skillInstructions,
+    enrichedDeclarations: compactTools,
+    staticSystemInstruction,
+  }
+  return cachedStaticAgentConfig
+}
+
+exports.askAnjaniAi = onCall(
+  {
+    minInstances: 1,
+    memory: '512MiB',
+    timeoutSeconds: 60,
+  },
+  async (request) => {
+  const callableStartedAt = Date.now()
   const uid = request.auth?.uid
   if (!uid) {
     throw new HttpsError('unauthenticated', 'Authentication required to access Anjani AI.')
-  }
-
-  const authEmail = String(request.auth?.token?.email || '').toLowerCase()
-  const knownStaffUids = new Set(['7JhyNPnmLBUCH5f6YhZtMCeL0BA3'])
-  const knownAdminUids = new Set([
-    'kb2RgmI7Iafjd8iSpJFE84kUwuJ2',
-    '99sjK9Fgn4Y6jv4tZiIsTOoGVLm1',
-    'zmlSrAFLycN1Z4qpQaylggm9VCy1',
-  ])
-  const userSnap = await admin.firestore().collection('users').doc(uid).get()
-  const docRole = userSnap.exists ? String(userSnap.data()?.role || '').toLowerCase() : ''
-  const isExplicitStaff =
-    docRole === 'staff' ||
-    knownStaffUids.has(uid) ||
-    authEmail === 'nilesh@gmail.com' ||
-    authEmail.includes('nilesh')
-  const isAdminCaller =
-    !isExplicitStaff &&
-    (docRole === 'admin' ||
-      knownAdminUids.has(uid) ||
-      authEmail.includes('admin') ||
-      authEmail.includes('owner') ||
-      authEmail.includes('jignesh'))
-  if (!isAdminCaller) {
-    throw new HttpsError(
-      'permission-denied',
-      'Anjani AI access is restricted to administrators. Staff accounts only have view access to Orders.',
-    )
   }
 
   const {
@@ -2031,17 +2076,19 @@ exports.askAnjaniAi = onCall(async (request) => {
     throw new Error('Image too large. Please upload images under 2MB each.')
   }
 
-  // Parallel pre-AI context cache warmups (zero sequential Firestore round-trips)
+  // Parallel auth + context warmups (zero sequential Firestore round-trips)
   const hasClientNamesFromClient = Array.isArray(knownClients) && knownClients.length > 0
   const shouldLoadServerDirectory = knownClientsMode === 'delta' || !hasClientNamesFromClient || hasMediaAttachment
   const hasExpenseCatsFromClient = Array.isArray(knownExpenseCategories) && knownExpenseCategories.length > 0
   const [
+    userSnap,
     aiSettings,
     serverMemories,
     serverClientDirectory,
     activeTasks,
     serverExpenseCategories,
   ] = await Promise.all([
+    admin.firestore().collection('users').doc(uid).get(),
     getAiSettings(),
     getAiMemories(),
     shouldLoadServerDirectory
@@ -2052,6 +2099,33 @@ exports.askAnjaniAi = onCall(async (request) => {
       ? Promise.resolve(knownExpenseCategories)
       : getKnownExpenseCategories(),
   ])
+
+  const authEmail = String(request.auth?.token?.email || '').toLowerCase()
+  const knownStaffUids = new Set(['7JhyNPnmLBUCH5f6YhZtMCeL0BA3'])
+  const knownAdminUids = new Set([
+    'kb2RgmI7Iafjd8iSpJFE84kUwuJ2',
+    '99sjK9Fgn4Y6jv4tZiIsTOoGVLm1',
+    'zmlSrAFLycN1Z4qpQaylggm9VCy1',
+  ])
+  const docRole = userSnap.exists ? String(userSnap.data()?.role || '').toLowerCase() : ''
+  const isExplicitStaff =
+    docRole === 'staff' ||
+    knownStaffUids.has(uid) ||
+    authEmail === 'nilesh@gmail.com' ||
+    authEmail.includes('nilesh')
+  const isAdminCaller =
+    !isExplicitStaff &&
+    (docRole === 'admin' ||
+      knownAdminUids.has(uid) ||
+      authEmail.includes('admin') ||
+      authEmail.includes('owner') ||
+      authEmail.includes('jignesh'))
+  if (!isAdminCaller) {
+    throw new HttpsError(
+      'permission-denied',
+      'Anjani AI access is restricted to administrators. Staff accounts only have view access to Orders.',
+    )
+  }
 
   // Strict token & voice budget guard (dynamic capping in IST, zero hardwiring)
   const todayDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
@@ -2170,8 +2244,9 @@ exports.askAnjaniAi = onCall(async (request) => {
     : '\n- Recent User-Uploaded Images in This Chat: None'
   const contextInjectionsNoSku = `${memoriesBlock}${knownClientsBlock}`
   const contextInjectionsWithSku = `${memoriesBlock}${knownClientsBlock}${skuSlangBlock}`
-  const primaryModelName = aiSettings.activeModel || 'gemini-4-hydrogen'
-  const fallbackModelName = aiSettings.fallbackModel || 'gemini-3.6-flash'
+  // Keep all Anjani AI inference on one model. Separate router/fallback models
+  // add serial latency and can produce inconsistent decisions across a turn.
+  const primaryModelName = 'gemini-4-hydrogen'
   const rawMaxOut = Number(aiSettings.maxOutputTokens) || 1200
   const configuredMaxOutputTokens = Math.min(2000, Math.max(/gemini-4/i.test(primaryModelName) ? 800 : 400, rawMaxOut))
   const chatMaxTokens = configuredMaxOutputTokens
@@ -3807,7 +3882,7 @@ ${rawText.slice(0, 3000)}`
               changes: {
                 type: 'STRING',
                 description:
-                  'Specific modification requested, e.g. "change quantity to 50 boxes and time to 4 PM", "change location to PG Party Plot", "cancel order"',
+                  'Specific modification requested, e.g. "change quantity to 50 boxes and time to 4 PM", "change location to <Venue>", "cancel order"',
               },
               fieldToUpdate: {
                 type: 'STRING',
@@ -3835,7 +3910,7 @@ ${rawText.slice(0, 3000)}`
               updates: {
                 type: 'OBJECT',
                 description:
-                  'Dictionary of fields to update simultaneously for multi-field modifications (e.g. { qty: 50, time: "16:00", location: "PG Party Plot", mapLink: "https://..." })',
+                  'Dictionary of fields to update simultaneously for multi-field modifications (e.g. { qty: 50, time: "16:00", location: "<Venue>", mapLink: "https://..." })',
                 properties: {
                   qty: { type: 'INTEGER', description: 'Updated quantity of boxes' },
                   rate: { type: 'NUMBER', description: 'Updated rate or price per box' },
@@ -4271,7 +4346,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'record_expense',
           description:
-            'Records an OUTGOING operating expense or supplier/vendor/inward bill payment made BY the business/owner (e.g. "Record bill payment of 125000 towards Dievera beverages", "Paid 7200 to Ankush Namdev", "Shree Sai Petroleum 2000", "Record Expense of 500 Rs for Loader", "Petrol kharch 300", "Diesel 1200 paid from bank"). NEVER create an order or receive_payment when the user is paying money towards a supplier, vendor, or expense, and NEVER use record_expense for staff salary advances (e.g. "6000 <staff> advance", "salary advance") — ALWAYS use record_staff_advance instead!',
+            'Records an OUTGOING operating expense or supplier/vendor/inward bill payment made BY the business/owner (e.g. "Record bill payment towards <Supplier>", "Paid <Amount> to <Payee>", "<Fuel Vendor> <Amount>", "Record Expense of 500 Rs for Loader", "Petrol kharch 300", "Diesel 1200 paid from bank"). NEVER create an order or receive_payment when paying a supplier, vendor, or expense, and NEVER use record_expense for staff salary advances — ALWAYS use record_staff_advance instead!',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -4285,7 +4360,7 @@ ${rawText.slice(0, 3000)}`
               },
               note: {
                 type: 'STRING',
-                description: 'Details, vendor/supplier name, or reason for payment/expense (e.g. "Bill payment towards Dievera Beverages", "Loader", "Tempo diesel", "Chai pani")',
+                description: 'Details, vendor/supplier name, or reason for payment/expense (e.g. "Bill payment towards <Supplier>", "Loader", "Tempo diesel", "Tea/snacks")',
               },
               accountId: {
                 type: 'STRING',
@@ -4474,7 +4549,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'convert_lead',
           description:
-            'Converts a prospective B2B lead into an active customer client (e.g. "Convert lead Shreeji Dining to customer with rate 130", "Convert Maruti Caterers from leads to client", "Onboard lead into client").',
+            'Converts a prospective B2B lead into an active customer client (e.g. "Convert lead <Business> to customer with rate 130", "Onboard lead into client").',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -4848,7 +4923,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'update_lead',
           description:
-            'Updates a prospective B2B lead status/phone/area/notes, deletes a dead/invalid lead, or prepares WhatsApp/SMS outreach for a lead (e.g. "Mark Krishna Hotel lead not interested", "Send WhatsApp to lead X", "Send SMS to lead X", "Delete lead XYZ").',
+            'Updates a prospective B2B lead status/phone/area/notes, deletes a dead/invalid lead, or prepares WhatsApp/SMS outreach for a lead (e.g. "Mark <Lead> not interested", "Send WhatsApp to lead", "Delete lead").',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -4870,7 +4945,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'record_vendor_bill',
           description:
-            'Records an inward factory/supplier purchase bill from text (creating the stock inward entries and bill summary card), e.g. "Purchase bill from Dievera: 200 boxes Anjani 200ml @ 100, bill #45".',
+            'Records an inward factory/supplier purchase bill from text (creating the stock inward entries and bill summary card), e.g. "Purchase bill from <Vendor>: 200 boxes <SKU> @ <rate>, bill #45".',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -4950,7 +5025,7 @@ ${rawText.slice(0, 3000)}`
         {
           name: 'update_draft',
           description:
-            'Updates fields on the latest unconfirmed draft card in the chat (retail_sales batch, order_draft, create_client, receive_payment, accounts_cash, or staff_advance) when the user corrects a spelling, customer name, mobile, qty, rate, date, time, address, category, or amount BEFORE confirming/saving to Firestore (e.g. "I made spell error it\'s Utsavbhai Patel", "change qty to 50", "make it 4 PM").',
+            'Updates fields on the latest unconfirmed draft card in chat (retail_sales batch, order_draft, create_client, receive_payment, accounts_cash, or staff_advance) when correcting spelling, customer name, mobile, qty, rate, date, time, address, category, or amount BEFORE saving to Firestore (e.g. "fix name to <Customer>", "change qty to 50", "make it 4 PM").',
           parameters: {
             type: 'OBJECT',
             properties: {
@@ -5007,82 +5082,24 @@ ${rawText.slice(0, 3000)}`
             }))
         : []
 
-      // Stage 1: Ultra-lean ~220-token LLM Micro-Router (zero regex, pure Gemini intent routing)
+      // Use one Hydrogen 4 tool-capable turn for both intent understanding and
+      // tool selection. Static systemInstruction + compacted tool declarations
+      // are warmed in Vertex AI explicit context cache across requests.
       let totalUsage = { promptTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 }
-      let route = null
-      try {
-        route = await classifyIntentMicroRouter({
-          generateWithGemini,
-          modelName,
-          rawText,
-          safeHistory,
-          istToday,
-          hasRecentImages: recentImagesList.length > 0,
-          parseStructuredJson,
-        })
-        if (route?.usage) {
-          totalUsage = mergeUsageStats(totalUsage, route.usage)
-        }
-      } catch (routeErr) {
-        logger.warn('Micro-router fallback to full agent:', routeErr.message)
-      }
-
-      // Fast-Path Direct Read Execution (~250-350 total tokens for the whole turn)
-      if (route?.directCard) {
-        try {
-          const fastResult = await executeFastReadDomain({
-            route,
-            db,
-            staffDirectory: resolvedStaffList,
-            istToday,
-            modelName,
-          })
-          if (fastResult) {
-            const finalUsage = { ...totalUsage, routeMode: 'fast_read', domain: route.domain }
-            recordUsageTelemetry(finalUsage, 'fast_read', route.domain)
-            return {
-              ...fastResult,
-              followUps: sanitizeFollowUps(fastResult.followUps || []),
-              tokenUsage: finalUsage,
-            }
-          }
-        } catch (fastErr) {
-          logger.warn('Fast-read execution fallback to scoped agent:', fastErr.message)
-        }
-      }
-
-      // Stage 2: Domain-Scoped Tool Agent (only 2-7 tools + top 12 matched clients + 100% static cacheable prefix)
-      const skillInstructions = getTextAgentSkillRules()
-      const allToolDeclarations = [...READ_AGENT_TOOL_DECLARATIONS, ...ANJANI_FUNCTION_DECLARATIONS]
-      const scopedRawDeclarations = route?.domain
-        ? selectScopedDeclarations(allToolDeclarations, route.domain)
-        : allToolDeclarations
-      const enrichedDeclarations = compactToolDeclarations(scopedRawDeclarations)
-
-      const needsClients = !route?.domain || CLIENT_CONTEXT_DOMAINS.has(route.domain)
-      const scopedClientNames = needsClients
-        ? (route?.domain
-            ? filterRelevantClientNames(clientNames, route.entity, rawText, 12)
-            : clientNames.slice(0, 25))
-        : []
-      const scopedClientsBlock = formatKnownClientsForPrompt(scopedClientNames)
-      const includeSkuContext = !route?.domain || ['READ_ORDERS', 'WRITE_ORDER', 'READ_STOCK', 'WRITE_STOCK', 'WRITE_CLIENT', 'WRITE_PAYMENT', 'COMPOUND'].includes(route.domain)
-      const includeExpenseCatsContext = !route?.domain || ['READ_EXPENSES', 'WRITE_EXPENSE', 'READ_ANALYTICS', 'COMPOUND'].includes(route.domain)
-      const includeTasksContext = !route?.domain || ['READ_STAFF', 'WRITE_STAFF', 'READ_ORDERS', 'WRITE_ORDER'].includes(route.domain)
-      const includeRecentImages = recentImagesList.length > 0 && (!route?.domain || ['PRIOR_IMAGE', 'WRITE_ORDER', 'WRITE_PAYMENT', 'WRITE_EXPENSE', 'COMPOUND'].includes(route.domain))
-      const stage2OpsContextBlock = `${includeSkuContext ? activeSkuCatalogBlock : ''}\n- Active Staff Directory: ${staffSummaryText}\n- Active Custody & Cash Accounts: ${accountsSummaryText}${includeExpenseCatsContext ? `\n- Active Expense Categories: ${expenseCategoriesText}` : ''}`
+      const route = null
+      const { enrichedDeclarations, staticSystemInstruction } =
+        getStaticHydrogenAgentConfig(ANJANI_FUNCTION_DECLARATIONS)
+      const scopedClientsBlock = formatKnownClientsForPrompt(clientNames.slice(0, 25))
+      const stage2OpsContextBlock = `${activeSkuCatalogBlock}\n- Active Staff Directory: ${staffSummaryText}\n- Active Custody & Cash Accounts: ${accountsSummaryText}\n- Active Expense Categories: ${expenseCategoriesText}`
       const boundedTurnContext = buildBoundedRuntimeContext({
         baseHeader: `[RUNTIME CONTEXT]\n- Current Date: ${istToday} (Today), Current Time: ${istTimeNow} (IST). Tomorrow: ${istTomorrow}. Day after: ${istDayAfter}.${stage2OpsContextBlock}`,
-        recentImagesBlock: includeRecentImages ? recentImagesBlock : '',
+        recentImagesBlock: recentImagesList.length > 0 ? recentImagesBlock : '',
         memoriesBlock,
         clientsBlock: scopedClientsBlock,
-        tasksBlock: includeTasksContext ? tasksBlock : '',
+        tasksBlock,
         maxChars: 4200,
       })
-      const dynamicRuntimeTurnContext = `${boundedTurnContext}${includeSkuContext ? skuSlangBlock : ''}`
-
-      // Keep systemInstruction 100% static across turns (cache-friendly; dynamic SKU slang stays in turn context)
-      const staticSystemInstruction = buildStaticSystemInstruction(skillInstructions)
+      const dynamicRuntimeTurnContext = `${boundedTurnContext}${skuSlangBlock}`
 
       const rawTurns = [
         { role: 'user', parts: [{ text: dynamicRuntimeTurnContext }] },
@@ -5106,8 +5123,27 @@ ${rawText.slice(0, 3000)}`
       let candidateParts = []
       let funcCallParts = []
       let textPart = null
-      let lastFinishReason = ''
       let stage2OutputTokens = 0
+      const executeMeasuredServerRead = async (toolName, args, context) => {
+        const toolStartedAt = Date.now()
+        try {
+          const output = await executeServerReadTool(toolName, args, context)
+          logger.info('Anjani AI server read tool completed', {
+            tool: toolName,
+            latencyMs: Date.now() - toolStartedAt,
+            success: true,
+          })
+          return output
+        } catch (error) {
+          logger.warn('Anjani AI server read tool failed', {
+            tool: toolName,
+            latencyMs: Date.now() - toolStartedAt,
+            success: false,
+            error: error.message,
+          })
+          throw error
+        }
+      }
 
       const MAX_REACT_TURNS = 4
       for (let turnIdx = 0; turnIdx < MAX_REACT_TURNS; turnIdx++) {
@@ -5123,22 +5159,29 @@ ${rawText.slice(0, 3000)}`
         if (turnThinkingLevel) {
           lastThinkingLevel = turnThinkingLevel
         }
+        const generationStartedAt = Date.now()
         const res = await generateWithGemini({
           model: activeTurnModel,
           contents: loopContents,
           systemInstruction: staticSystemInstruction,
           ...(hasTools ? { tools: [{ functionDeclarations: enrichedDeclarations }] } : {}),
+          useStaticCache: hasTools,
           generationConfig: {
             maxOutputTokens: Math.min(remainingOutputBudget, hasTools ? chatMaxTokens : Math.min(chatMaxTokens, 600)),
             temperature: 0.1,
             ...(turnThinkingLevel ? { thinkingConfig: { thinkingLevel: turnThinkingLevel } } : {}),
           },
         })
+        logger.info('Anjani AI agent generation completed', {
+          model: activeTurnModel,
+          latencyMs: Date.now() - generationStartedAt,
+          turn: turnIdx + 1,
+          domain: route?.domain || 'ALL',
+        })
         const stepUsage = extractUsageStats(res)
         stage2OutputTokens += Number(stepUsage.outputTokens || 0)
         totalUsage = mergeUsageStats(totalUsage, stepUsage)
 
-        lastFinishReason = res.candidates?.[0]?.finishReason || ''
         candidate = res.candidates?.[0]?.content
         candidateParts = candidate?.parts || []
         funcCallParts = candidateParts.filter((p) => Boolean(p && p.functionCall))
@@ -5157,16 +5200,13 @@ ${rawText.slice(0, 3000)}`
                 fc.name === 'search_entities'
                   ? (fullReconcileDirectory.length > 0 ? fullReconcileDirectory : await getKnownCustomerDirectory())
                   : fullReconcileDirectory
-              const output = await executeServerReadTool(fc.name, fc.args || {}, {
+              const output = await executeMeasuredServerRead(fc.name, fc.args || {}, {
                 db,
                 staffDirectory: resolvedStaffList,
                 knownAccounts: resolvedAccountsList,
                 clientDirectory: activeDir,
                 istToday,
               })
-              if (output?.ambiguous && fallbackModelName && activeTurnModel !== fallbackModelName) {
-                activeTurnModel = fallbackModelName
-              }
               return {
                 functionResponse: {
                   ...(fc.id ? { id: fc.id } : {}),
@@ -5188,7 +5228,7 @@ ${rawText.slice(0, 3000)}`
           fc.name === 'search_entities'
             ? (fullReconcileDirectory.length > 0 ? fullReconcileDirectory : await getKnownCustomerDirectory())
             : fullReconcileDirectory
-        const output = await executeServerReadTool(fc.name, fc.args || {}, {
+        const output = await executeMeasuredServerRead(fc.name, fc.args || {}, {
           db,
           staffDirectory: resolvedStaffList,
           knownAccounts: resolvedAccountsList,
@@ -5230,7 +5270,7 @@ ${rawText.slice(0, 3000)}`
               amount: m.outstanding !== undefined ? `₹${Number(m.outstanding || 0).toLocaleString('en-IN')}` : '',
               tone: Number(m.outstanding || 0) > 0 ? 'negative' : 'positive',
             }))
-        const routeModeTag = route?.domain ? 'scoped_domain' : 'full_agent'
+        const routeModeTag = 'hydrogen_agent'
         const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL' }
         recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL')
         return {
@@ -6294,7 +6334,7 @@ ${rawText.slice(0, 3000)}`
           const { followUps: _dropFollowUps, ...cleanData } = toolResult.data
           toolResult.data = cleanData
         }
-        const routeModeTag = toolResult?.type === 'batch_actions' ? 'compound_batch' : (route?.domain ? 'scoped_domain' : 'full_agent')
+        const routeModeTag = toolResult?.type === 'batch_actions' ? 'compound_batch' : 'hydrogen_agent'
         const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'ALL', thinkingLevel: lastThinkingLevel, modelUsed: activeTurnModel }
         recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'ALL', { modelUsed: activeTurnModel, thinkingLevel: lastThinkingLevel })
         return {
@@ -6306,26 +6346,11 @@ ${rawText.slice(0, 3000)}`
       } else {
         const parsedChatMeta = extractTextAndFollowUps(textPart?.text || '')
         if (!parsedChatMeta.text) {
-          if (activeTurnModel === primaryModelName && primaryModelName !== fallbackModelName) {
-            throw new Error('Empty model response (no tool call and no text)')
-          }
-          const routeModeTag = route?.domain === 'CHAT' ? 'micro_chat' : (route?.domain ? 'scoped_domain' : 'full_agent')
-          const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'CHAT' }
-          recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'CHAT')
-          return {
-            type: 'beyond_capabilities',
-            modelUsed: activeTurnModel,
-            text: '',
-            data: {
-              reason: `Empty response (${activeTurnModel}, domain: ${route?.domain || 'ALL'}, finishReason: ${lastFinishReason || 'UNKNOWN'})`,
-              problemStatement: rawText,
-            },
-            tokenUsage: finalUsage,
-          }
+          throw new Error('Empty model response (no tool call and no text)')
         }
-        const routeModeTag = route?.domain === 'CHAT' ? 'micro_chat' : (route?.domain ? 'scoped_domain' : 'full_agent')
-        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: route?.domain || 'CHAT' }
-        recordUsageTelemetry(finalUsage, routeModeTag, route?.domain || 'CHAT')
+        const routeModeTag = 'hydrogen_agent'
+        const finalUsage = { ...totalUsage, routeMode: routeModeTag, domain: 'ALL' }
+        recordUsageTelemetry(finalUsage, routeModeTag, 'ALL')
         return {
           type: 'chat_reply',
           modelUsed: activeTurnModel,
@@ -6339,15 +6364,22 @@ ${rawText.slice(0, 3000)}`
   }
 
   try {
-    return await tryGenerate(primaryModelName)
-  } catch (primaryError) {
-    logger.warn(`Primary model ${primaryModelName} failed: ${primaryError.message}. Retrying fallback ${fallbackModelName}...`)
-    try {
-      return await tryGenerate(fallbackModelName)
-    } catch (fallbackError) {
-      logger.error('Both AI models failed:', fallbackError)
-      throw new Error(`AI processing failed: ${fallbackError.message}`)
-    }
+    const result = await tryGenerate(primaryModelName)
+    logger.info('Anjani AI request completed', {
+      model: primaryModelName,
+      latencyMs: Date.now() - callableStartedAt,
+      mode,
+      hasMediaAttachment,
+      resultType: result?.type || 'unknown',
+    })
+    return result
+  } catch (error) {
+    logger.error(`Anjani AI request failed on ${primaryModelName}: ${error.message}`, {
+      latencyMs: Date.now() - callableStartedAt,
+      mode,
+      hasMediaAttachment,
+    })
+    throw new Error(`AI processing failed: ${error.message}`)
   }
 })
 
@@ -8152,7 +8184,7 @@ You MUST respond ONLY with a valid JSON object (enclosed in \`\`\`json ... \`\`\
   let parsed = null
   try {
     const res = await generateWithGemini({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-4-hydrogen',
       contents: [{ role: 'user', parts }],
       generationConfig: {
         maxOutputTokens: 4000,
@@ -8304,7 +8336,7 @@ You MUST respond ONLY with a valid JSON object (enclosed in \`\`\`json ... \`\`\
     appliedRuleId: appliedRuleId || null,
     codeBlueprint: parsed.codeBlueprint || null,
     processedAt: admin.firestore.FieldValue.serverTimestamp(),
-    processedBy: 'gemini-2.5-flash-autonomous',
+    processedBy: 'gemini-4-hydrogen-autonomous',
   }
   await db.collection('ai_feedbacks').doc(docId).update(updatePayload)
   logger.info(`Autonomous AI: Marked feedback ${docId} as ${finalStatus}.`)

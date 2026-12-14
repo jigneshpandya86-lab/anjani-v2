@@ -10,6 +10,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "preview": "vite preview",
+    "map": "node scripts/generate-app-map.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

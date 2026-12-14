@@ -5,6 +5,8 @@ const require = createRequire(import.meta.url)
 const {
   DOMAIN_TOOL_MAP,
   compactToolDeclarations,
+  buildStaticCacheKey,
+  createStaticContextCacheManager,
   selectScopedDeclarations,
   filterRelevantClientNames,
   extractUsageStats,
@@ -15,6 +17,8 @@ const {
   normalizeOrderCreateArgs,
   CLIENT_CONTEXT_DOMAINS,
   resolveGeminiEndpointLocation,
+  resolveRouterModelName,
+  resolveAgentModelName,
   resolveAdaptiveThinkingLevel,
   normalizeGenerationConfigForModel,
   capPromptSegment,
@@ -69,6 +73,42 @@ describe('functions/aiRouter (Token-Reduction Micro-Router)', () => {
     expect(compacted[0].parameters.properties.followUps.description.length).toBeLessThan(50)
   })
 
+  it('uses the configured router model, then the fallback model, before the primary model', () => {
+    expect(resolveRouterModelName({
+      configuredModel: 'gemini-router-custom',
+      fallbackModelName: 'gemini-3.6-flash',
+      primaryModelName: 'gemini-4-hydrogen',
+    })).toBe('gemini-router-custom')
+    expect(resolveRouterModelName({
+      fallbackModelName: 'gemini-3.6-flash',
+      primaryModelName: 'gemini-4-hydrogen',
+    })).toBe('gemini-3.6-flash')
+    expect(resolveRouterModelName({ primaryModelName: 'gemini-4-hydrogen' })).toBe('gemini-4-hydrogen')
+  })
+
+  it('uses the faster fallback agent for ordinary domains and the primary agent for complex work', () => {
+    expect(resolveAgentModelName({
+      domain: 'WRITE_ORDER',
+      primaryModelName: 'gemini-4-hydrogen',
+      fallbackModelName: 'gemini-3.6-flash',
+    })).toBe('gemini-3.6-flash')
+    expect(resolveAgentModelName({
+      domain: 'COMPOUND',
+      primaryModelName: 'gemini-4-hydrogen',
+      fallbackModelName: 'gemini-3.6-flash',
+    })).toBe('gemini-4-hydrogen')
+    expect(resolveAgentModelName({
+      domain: 'READ_LEDGER',
+      primaryModelName: 'gemini-4-hydrogen',
+      fallbackModelName: 'gemini-3.6-flash',
+    })).toBe('gemini-4-hydrogen')
+    expect(resolveAgentModelName({
+      domain: 'CHAT',
+      primaryModelName: 'gemini-4-hydrogen',
+      fallbackModelName: 'gemini-3.6-flash',
+    })).toBe('gemini-3.6-flash')
+  })
+
   it('filterRelevantClientNames narrows 300 clients down to top matching candidates', () => {
     const list = Array.from({ length: 200 }, (_, i) => `Client ${i}`)
     list.push('Vedant Shah - Tirth Anand', 'Palm360 - Vedant Shah', 'Maruti Caterers')
@@ -114,6 +154,28 @@ describe('functions/aiRouter (Token-Reduction Micro-Router)', () => {
 
     const merged = mergeUsageStats(route.usage, extractUsageStats({ usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } }))
     expect(merged.totalTokens).toBe(398)
+  })
+
+  it('returns a direct concise reply when the micro-router classifies a chat message', async () => {
+    const route = await classifyIntentMicroRouter({
+      generateWithGemini: async () => ({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({
+          domain: 'CHAT',
+          entity: '',
+          directCard: false,
+          chatReply: 'Hello! How can I help with Anjani today?',
+          readPlan: {},
+        }) }] } }],
+      }),
+      modelName: 'gemini-4-hydrogen',
+      rawText: 'Hi',
+      safeHistory: [],
+      istToday: '2026-12-13',
+      parseStructuredJson: JSON.parse,
+    })
+
+    expect(route.domain).toBe('CHAT')
+    expect(route.chatReply).toBe('Hello! How can I help with Anjani today?')
   })
 
   it('executeFastReadDomain resolves READ_LEDGER directly into records_view with disambiguation followUps', async () => {
@@ -343,7 +405,8 @@ Please confirm price, stock and delivery availability.`,
 
   it('routes gemini-4-hydrogen to global with LOW thinking and strips legacy temperature', () => {
     expect(resolveGeminiEndpointLocation('gemini-4-hydrogen')).toBe('global')
-    expect(resolveGeminiEndpointLocation('gemini-3.6-flash')).toBe('asia-south1')
+    expect(resolveGeminiEndpointLocation('gemini-3.6-flash')).toBe('global')
+    expect(resolveGeminiEndpointLocation('gemini-3.8-flash')).toBe('global')
     expect(resolveGeminiEndpointLocation('gemini-3.5-flash-lite')).toBe('asia-south1')
 
     const hConfig = normalizeGenerationConfigForModel('gemini-4-hydrogen', {
@@ -362,6 +425,13 @@ Please confirm price, stock and delivery availability.`,
     })
     expect(g3Config.temperature).toBe(0.15)
     expect(g3Config.thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' })
+
+    const g38Config = normalizeGenerationConfigForModel('gemini-3.8-flash', {
+      maxOutputTokens: 450,
+      responseMimeType: 'application/json',
+    })
+    expect(g38Config.thinkingConfig).toEqual({ thinkingLevel: 'LOW' })
+    expect(g38Config.responseMimeType).toBe('application/json')
   })
 
   it('enforces reasonable input token caps via capPromptSegment, client gating, and buildBoundedRuntimeContext', () => {
@@ -415,5 +485,76 @@ Please confirm price, stock and delivery availability.`,
     expect(
       resolveAdaptiveThinkingLevel({ domain: 'COMPOUND', modelName: 'gemini-3.6-flash' }),
     ).toBeUndefined()
+  })
+
+  it('manages Vertex AI explicit static context caches non-blockingly with safe invalidation & cooldown', async () => {
+    const keyA = buildStaticCacheKey({
+      modelName: 'gemini-4-hydrogen',
+      systemInstruction: 'Rules v1',
+      tools: [{ functionDeclarations: [{ name: 'create_order' }] }],
+    })
+    const keyB = buildStaticCacheKey({
+      modelName: 'gemini-4-hydrogen',
+      systemInstruction: 'Rules v2',
+      tools: [{ functionDeclarations: [{ name: 'create_order' }] }],
+    })
+    expect(keyA).toHaveLength(64)
+    expect(keyA).not.toBe(keyB)
+
+    let fakeNow = 1_000_000
+    const createdCalls = []
+    const mgr = createStaticContextCacheManager({ now: () => fakeNow })
+    const fakeClient = {
+      caches: {
+        create: async (payload) => {
+          createdCalls.push(payload)
+          return {
+            name: 'projects/anjaniappnew/locations/global/cachedContents/c-123',
+            expireTime: new Date(fakeNow + 3600_000).toISOString(),
+          }
+        },
+      },
+    }
+
+    expect(mgr.getReadyCacheName(keyA)).toBe('')
+    await mgr.warmInBackground({
+      client: fakeClient,
+      key: keyA,
+      model: 'gemini-4-hydrogen',
+      systemInstruction: 'Rules v1',
+      tools: [{ functionDeclarations: [{ name: 'create_order' }] }],
+    })
+    expect(createdCalls).toHaveLength(1)
+    expect(mgr.getReadyCacheName(keyA)).toBe('projects/anjaniappnew/locations/global/cachedContents/c-123')
+
+    // Invalidating clears stale cache handle cleanly
+    mgr.invalidate(keyA)
+    expect(mgr.getReadyCacheName(keyA)).toBe('')
+
+    // Failures enter a 15-minute cooldown instead of failing requests
+    const failingClient = {
+      caches: {
+        create: async () => {
+          throw new Error('UNIMPLEMENTED')
+        },
+      },
+    }
+    const res = await mgr.warmInBackground({
+      client: failingClient,
+      key: keyB,
+      model: 'gemini-4-hydrogen',
+      systemInstruction: 'Rules v2',
+      tools: [{ functionDeclarations: [{ name: 'create_order' }] }],
+    })
+    expect(res).toBe('')
+    expect(
+      mgr.warmInBackground({
+        client: fakeClient,
+        key: keyB,
+        model: 'gemini-4-hydrogen',
+        systemInstruction: 'Rules v2',
+        tools: [{ functionDeclarations: [{ name: 'create_order' }] }],
+      }),
+    ).toBeNull()
   })
 })

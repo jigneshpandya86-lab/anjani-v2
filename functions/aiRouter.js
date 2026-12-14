@@ -1,13 +1,12 @@
 /**
- * Two-stage LLM Micro-Router & Token-Reduction Optimizer for askAnjaniAi.
+ * Shared AI routing and prompt utilities.
  *
- * Stage 1 classifies domain + entity + optional readPlan using a ~220-token zero-schema prompt.
- * - Straightforward reads execute directly in Node.js via aiReadTools (~250-350 total tokens).
- * - Writes & complex analytical queries load ONLY the 2-7 domain-scoped tool schemas and top
- *   matched client names (~1,000-1,600 tokens instead of ~20,000+).
- * - Purely LLM-driven intent classification (zero client/server regex NLU).
+ * Production askAnjaniAi uses Gemini 4 Hydrogen directly with the shared tool catalog;
+ * it does not call the legacy micro-router or domain-to-tool map in this module.
+ * Keep generic prompt normalization, endpoint, thinking, and context helpers here.
  */
 
+const crypto = require('node:crypto')
 const {
   executeSearchEntities,
   executeQueryRecords,
@@ -55,9 +54,16 @@ const DOMAIN_TOOL_MAP = {
   CHAT: [],
 }
 
+function compactDescriptionText(text = '') {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function compactToolDeclarations(declarations = []) {
   return declarations.map((decl) => ({
     ...decl,
+    ...(decl.description ? { description: compactDescriptionText(decl.description) } : {}),
     parameters: {
       type: 'OBJECT',
       ...(decl.parameters || {}),
@@ -66,11 +72,120 @@ function compactToolDeclarations(declarations = []) {
         followUps: {
           type: 'ARRAY',
           items: { type: 'STRING' },
-          description: '2-3 short next-step prompts (2-5 words)',
+          description: '2-3 short next actions',
         },
       },
     },
   }))
+}
+
+/**
+ * Computes a deterministic cache key for static model + system instruction + tool schemas
+ * so Vertex AI explicit context caching reuses pre-tokenized prefixes without hardwiring.
+ */
+function buildStaticCacheKey({ modelName = '', systemInstruction = '', tools = [] } = {}) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([String(modelName || ''), String(systemInstruction || ''), tools || []]))
+    .digest('hex')
+}
+
+/**
+ * Non-blocking in-memory manager for Vertex AI explicit Context Caching (`cachedContents`).
+ * Turn 1 never waits for cache creation; subsequent warm turns reuse the cached prefix
+ * and automatically fall back inline if a cache handle is missing or evicted.
+ */
+function createStaticContextCacheManager({ now = () => Date.now() } = {}) {
+  const handles = new Map()
+  const inFlight = new Map()
+  let disabledUntilMs = 0
+
+  const getReadyCacheName = (key) => {
+    if (!key) return ''
+    const entry = handles.get(key)
+    if (!entry) return ''
+    if (entry.expiresAtMs - now() <= 120_000) {
+      handles.delete(key)
+      return ''
+    }
+    return entry.name || ''
+  }
+
+  const invalidate = (key) => {
+    if (key) handles.delete(key)
+  }
+
+  const warmInBackground = ({
+    client,
+    key,
+    model,
+    systemInstruction,
+    tools,
+    ttlSeconds = 3600,
+    logger = null,
+  } = {}) => {
+    if (
+      !key ||
+      !client?.caches?.create ||
+      !model ||
+      !systemInstruction ||
+      !Array.isArray(tools) ||
+      tools.length === 0
+    ) {
+      return null
+    }
+    if (getReadyCacheName(key) || inFlight.has(key) || disabledUntilMs > now()) {
+      return null
+    }
+
+    const promise = Promise.resolve()
+      .then(() =>
+        client.caches.create({
+          model,
+          config: {
+            systemInstruction,
+            tools,
+            ttl: `${ttlSeconds}s`,
+            displayName: `anjani-${key.slice(0, 12)}`,
+          },
+        }),
+      )
+      .then((created) => {
+        if (created?.name) {
+          const parsedExpire = created.expireTime ? Date.parse(created.expireTime) : NaN
+          const expiresAtMs = Number.isFinite(parsedExpire)
+            ? parsedExpire
+            : now() + ttlSeconds * 1000
+          handles.set(key, { key, name: created.name, expiresAtMs })
+          logger?.info?.('Anjani AI static context cache warmed', {
+            model,
+            cacheKeyPrefix: key.slice(0, 12),
+          })
+        }
+        return created?.name || ''
+      })
+      .catch((err) => {
+        disabledUntilMs = now() + 15 * 60 * 1000
+        logger?.warn?.('Anjani AI explicit context cache unavailable; falling back inline', {
+          model,
+          error: err?.message || String(err),
+        })
+        return ''
+      })
+      .finally(() => {
+        inFlight.delete(key)
+      })
+
+    inFlight.set(key, promise)
+    return promise
+  }
+
+  return {
+    getReadyCacheName,
+    warmInBackground,
+    invalidate,
+    _handles: handles,
+  }
 }
 
 function selectScopedDeclarations(allDeclarations = [], domain = '') {
@@ -214,7 +329,8 @@ Rules:
 - For READ_STOCK: keep "movementType":"" and "limit":0 for balance checks (e.g. "Check stock"); set "movementType":"inward"|"outward"|"all" ONLY if user explicitly asks for movements/entries/history.
 - Never guess or swap a customer/staff name; copy the entity phrase verbatim.
 - For unpaid-box/bill breakdowns (e.g. "Related to outstanding?", "For how many boxes?", "How many boxes pending?"), ALWAYS use domain READ_LEDGER with directCard:false so full tool runs.
-JSON: {"domain":string,"entity":string,"directCard":boolean,"readPlan":{"intent":"transactions"|"dues"|"orders"|"stock"|"expenses"|"accounts"|"pnl"|"intelligence"|"segments"|"recurring_expenses"|"sms_schedules"|"expense_categories","movementType":""|"inward"|"outward"|"all","limit":number,"status":"open"|"delivered"|"all","type":"invoice"|"payment"|"reversal"|"all","dateRange":"today"|"tomorrow"|"yesterday"|"this-month"|"last-month"|"all"}}
+CHAT DIRECT RESPONSE: When domain is CHAT, answer the greeting/general question directly in chatReply, in the user's language, under 60 words. For unsupported capabilities, state "This is beyond my current AI capabilities" and suggest submitting feedback. For every other domain set chatReply to an empty string.
+JSON: {"domain":string,"entity":string,"directCard":boolean,"chatReply":string,"readPlan":{"intent":"transactions"|"dues"|"orders"|"stock"|"expenses"|"accounts"|"pnl"|"intelligence"|"segments"|"recurring_expenses"|"sms_schedules"|"expense_categories","movementType":""|"inward"|"outward"|"all","limit":number,"status":"open"|"delivered"|"all","type":"invoice"|"payment"|"reversal"|"all","dateRange":"today"|"tomorrow"|"yesterday"|"this-month"|"last-month"|"all"}}
 ${lastTurnHint ? `Context:\n${lastTurnHint}\n` : ''}Query: ${String(rawText || '').slice(0, 400)}`
 
   const genConfig = normalizeGenerationConfigForModel(modelName, {
@@ -236,6 +352,7 @@ ${lastTurnHint ? `Context:\n${lastTurnHint}\n` : ''}Query: ${String(rawText || '
     domain: parsed?.domain && DOMAIN_TOOL_MAP[parsed.domain] ? parsed.domain : '',
     entity: String(parsed?.entity || '').trim(),
     directCard: Boolean(parsed?.directCard),
+    chatReply: String(parsed?.chatReply || '').trim(),
     readPlan: parsed?.readPlan && typeof parsed.readPlan === 'object' ? parsed.readPlan : {},
     usage,
   }
@@ -556,7 +673,24 @@ const CLIENT_CONTEXT_DOMAINS = new Set([
 ])
 
 function resolveGeminiEndpointLocation(model = '') {
-  return /gemini-4/i.test(String(model || '')) ? 'global' : 'asia-south1'
+  return /gemini-4/i.test(String(model || '')) || /gemini-3\.(?:6|8)-flash/i.test(String(model || ''))
+    ? 'global'
+    : 'asia-south1'
+}
+
+function resolveRouterModelName({ configuredModel = '', fallbackModelName = '', primaryModelName = '' } = {}) {
+  return [configuredModel, fallbackModelName, primaryModelName]
+    .map((name) => String(name || '').trim())
+    .find(Boolean) || ''
+}
+
+function resolveAgentModelName({ domain = '', primaryModelName = '', fallbackModelName = '' } = {}) {
+  const normalizedDomain = String(domain || '').trim().toUpperCase()
+  const primaryOnlyDomains = new Set(['COMPOUND', 'READ_ANALYTICS', 'READ_LEDGER'])
+  if (primaryOnlyDomains.has(normalizedDomain) || !normalizedDomain) {
+    return primaryModelName || fallbackModelName || ''
+  }
+  return fallbackModelName || primaryModelName || ''
 }
 
 /**
@@ -601,6 +735,10 @@ function normalizeGenerationConfigForModel(model = '', generationConfig = {}) {
     }
     if (typeof config.maxOutputTokens === 'number') {
       config.maxOutputTokens = Math.max(450, config.maxOutputTokens)
+    }
+  } else if (/gemini-3\.8/i.test(m)) {
+    if (!config.thinkingConfig) {
+      config.thinkingConfig = { thinkingLevel: 'LOW' }
     }
   } else if (/gemini-3/i.test(m)) {
     if (!config.thinkingConfig) {
@@ -656,6 +794,8 @@ module.exports = {
   DOMAIN_TOOL_MAP,
   CLIENT_CONTEXT_DOMAINS,
   compactToolDeclarations,
+  buildStaticCacheKey,
+  createStaticContextCacheManager,
   selectScopedDeclarations,
   filterRelevantClientNames,
   resolveDateRangeWindow,
@@ -666,6 +806,8 @@ module.exports = {
   normalizeDeliveryTime,
   normalizeOrderCreateArgs,
   resolveGeminiEndpointLocation,
+  resolveRouterModelName,
+  resolveAgentModelName,
   resolveAdaptiveThinkingLevel,
   normalizeGenerationConfigForModel,
   capPromptSegment,

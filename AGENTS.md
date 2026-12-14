@@ -1,5 +1,10 @@
 # Anjani V2 - Project & Agent Memory
 
+## Step 0: Fast Navigation & Modular Code Hygiene
+- **Check [docs/APP_MAP.md](./docs/APP_MAP.md) first** before grepping across the codebase, then check [docs/APP_INDEX.md](./docs/APP_INDEX.md) for current symbol `@line` offsets.
+- **Regenerate Symbol Index:** Whenever adding, removing, or restructuring source files or exports, run `npm run map` to refresh `docs/APP_INDEX.md` and update `docs/APP_MAP.md` if domain routing changes (`src/test/appMap.test.js` enforces sync).
+- **Split When Touched (Boy-Scout Rule):** Do not split untouched legacy files blindly; instead, whenever adding a new card/section or materially editing a large file (`>600` lines such as `SettingsTab.jsx`, `AiAssistantDrawer.jsx`, `functions/index.js`, or `clientStore.js`), extract that touched slice into a focused sub-module when practical and run `npm run map`.
+
 ## Business Profile
 - **Business Entity:** Annapurna Foods (Shop No. 21, VR One Commercial Business Center, Between Ajwa & Waghodia Chokadi, Opp. L&T Knowledge City, Vadodara, Gujarat 390019).
 - **Domain:** Authorized Distributorship for **Anjani Packaged Drinking Water** & **Bailey Packaged Drinking Water** in Vadodara.
@@ -118,11 +123,11 @@ All 9 canonical water products are defined centrally in `src/constants/skus.js`:
   - `importantFields` includes `sku` and `product`.
   - Notification SMS and push alert format includes `SKU: ${resolved.sku || 'Anjani 200ml'}` and `${sQty} ${sSku} for ${sName}`.
 - `sendOrderReminder`: Daily reminder SMS includes SKU.
-- `askAnjaniAi`: OnCall callable function in region `asia-south1`. Uses Gemini 4 (`gemini-4-hydrogen` via Vertex AI `global` primary) with regional fallback (`gemini-3.6-flash` / `gemini-3.5-flash-lite` in `asia-south1`), hot-swappable via `config/aiSettings`.
-  - Two-Stage Token Optimizer (`functions/aiRouter.js`) + Composable ReAct Read Engine (`functions/aiReadTools.js`) + Slicing/Prompt Cache (`functions/aiSkillPrompt.js`) + Zero-Token Vision Reconciliation (`functions/visionReconcile.js`):
-    - Compact runtime `SKILL.md` (~6.8 KB) sliced cleanly for zero-tool JSON extractors (`getCoreSkillRules()`), 100% static cacheable Stage 2 text turns (`getTextAgentSkillRules()`), and multimodal Vision OCR (`getVisionSkillRules()`).
+- `askAnjaniAi`: OnCall callable function in region `asia-south1`. Uses Gemini 4 Hydrogen (`gemini-4-hydrogen`) via Vertex AI `global` for chat, tool selection, and OCR. Do not add a second model router or alternate-model fallback.
+  - Single-Model Tool Agent (`functions/index.js`) + Composable ReAct Read Engine (`functions/aiReadTools.js`) + Slicing/Prompt Cache (`functions/aiSkillPrompt.js`) + Zero-Token Vision Reconciliation (`functions/visionReconcile.js`):
+    - Compact runtime `SKILL.md` sliced cleanly for zero-tool JSON extractors (`getCoreSkillRules()`), static cacheable tool-agent turns (`getTextAgentSkillRules()`), and multimodal Vision OCR (`getVisionSkillRules()`).
     - Dynamic 9-SKU `formatSkuSlangForPrompt()` injected outside `staticSystemInstruction` and outside `buildBoundedRuntimeContext`'s 4,200-char client/memory budget.
-    - Daily IST per-user rate/voice caps (default 300 requests/day), `maxOutputTokens: 1200` default (`2500+` for JSON extraction), and `meta/aiUsage_*` cached-token telemetry (benchmarked via `functions/aiEvalBenchmark.js` & `scripts/evalAiBenchmark.cjs`).
+    - Daily IST per-user rate/voice caps (default 300 requests/day), `maxOutputTokens: 1200` default (`2500+` for JSON extraction), and `meta/aiUsage_*` cached-token telemetry. Keep end-to-end evaluations aligned with the production single-model tool agent; legacy router-only benchmark results are not production latency evidence.
   - Multimodal Vision & OCR: Payment receipts (`receive_payment`, `accounts_cash`, `staff_advance`), retail sales / WhatsApp chat screenshots (`retail_sales`), vendor bills (`vendor_bill`), visiting cards (`create_client`), and compound actions (`compound_action`).
 - Deploy command: `firebase deploy --only functions:askAnjaniAi` or `firebase deploy --only functions`.
 
@@ -133,7 +138,7 @@ All 9 canonical water products are defined centrally in `src/constants/skus.js`:
    - All conversational text typed by the user (English, Gujarati, Hindi, Hinglish) flows DIRECTLY to `askAnjaniAi` (Gemini Tool Calling Agent).
    - NEVER add natural language regex patterns, regex keyword interceptors, or manual grammar parsers in client-side code.
    - When new natural language features or commands are added:
-     1. Add the tool schema in `functions/index.js` (`ANJANI_FUNCTION_DECLARATIONS` or `READ_AGENT_TOOL_DECLARATIONS`) and map it in `functions/aiRouter.js` (`DOMAIN_TOOL_MAP`).
+     1. Add the tool schema in `functions/index.js` (`ANJANI_FUNCTION_DECLARATIONS` or `READ_AGENT_TOOL_DECLARATIONS`). Let Gemini 4 Hydrogen select tools from their reusable descriptions; do not add phrase-to-action maps or a separate generative router.
      2. Add concise, zero-hardwiring behavioral/routing rules in `src/skills/anjani-operations/SKILL.md` and keep `functions/skills/anjani-operations/SKILL.md` byte-for-byte identical (`<= 7200` bytes).
      3. Add the structured intent handler in `src/components/AiAssistantDrawer.jsx` (`resData.type === 'your_new_intent'`).
 2. **Deterministic Client-Side Actions (0ms Latency, 0 Tokens):**
@@ -148,10 +153,9 @@ All 9 canonical water products are defined centrally in `src/constants/skus.js`:
    - Multimodal OCR maps across all 9 canonical warehouse SKUs (`Anjani 200ml`, `Bailey 250ml`, `Bailey 500ml`, `Bailey 1 Liter`, `Bailey 2 Liter`, `Bisleri 200ml`, `Bisleri 1 Liter`, `Rushi 500ml`, `Rushi 1 Liter`).
    - Renders an interactive confirmation card with quantity steppers (`+` / `-`).
    - "Confirm & Inward to Stock" invokes `addStockBatch()` to record a batch inward transaction in Firestore `collection('stock')` and update `meta/stockSummary`.
-5. **Dynamic Model Upgrades (`SettingsTab.jsx` & Firestore `config/aiSettings`):**
-   - Configurable in `SettingsTab` under the "AI & Models" sub-tab.
-   - Primary model defaults to `gemini-4-hydrogen` (`global`), with regional fallback to `gemini-3.6-flash` (`asia-south1`) and budget option `gemini-3.5-flash-lite`.
-   - Supports custom model names and token caps without redeploying code.
+5. **AI Model & Token Settings (`SettingsTab.jsx` & Firestore `config/aiSettings`):**
+   - `gemini-4-hydrogen` (`global`) is the single model for chat, tool selection, and OCR.
+   - `SettingsTab` may configure output-token limits; model changes require an intentional code/config update and measured deployment. Never add a hidden model fallback or separate generative router.
 
 ---
 
@@ -193,7 +197,7 @@ All 9 canonical water products are defined centrally in `src/constants/skus.js`:
 
 1. **Zero Client-Side Regex for Natural Language:**
    - Never add regex matchers in `AiAssistantDrawer.jsx` or client code to interpret user queries.
-   - 100% of natural language queries (English, Gujarati, Hinglish) route directly to the backend Cloud Function `askAnjaniAi` (Gemini 4 / 3.x Tool Calling Agent).
+   - 100% of natural language queries (English, Gujarati, Hinglish) route directly to the backend Cloud Function `askAnjaniAi` (Gemini 4 Hydrogen Tool Calling Agent).
 
 2. **Strict Date Isolation for Order Inquiries (`orders_query`):**
    - When the user asks for tomorrow's or today's orders (*"tomorrow's order"*, *"kale ketla order chhe"*, *"today orders"*), Gemini calls `query_orders({ dateFilter: "tomorrow" | "today", targetDate: "YYYY-MM-DD" })`.
@@ -236,6 +240,7 @@ All 9 canonical water products are defined centrally in `src/constants/skus.js`:
 ---
 
 ## Commands & Verification Workflow
+- **App Symbol Index:** `npm run map` (regenerates `docs/APP_INDEX.md`; verified by `npx vitest run src/test/appMap.test.js`)
 - **Unit Tests:** `npm test` (`vitest run`)
 - **PWA Refresh & Config Contract Gate:** Whenever modifying `vite.config.js`, `firebase.json`, service workers, or app-shell refresh wiring (`src/utils/pwaUpdate.js`, `src/main.jsx`, `src/App.jsx`), verify `npx vitest run src/test/pwaUpdate.test.js`, full `npm test`, `npm run lint`, and `npm run build` before deploying (see `docs/Anjani-AI-URS.md` Section 11).
 - **Lint Check:** `npm run lint` (`eslint .`)

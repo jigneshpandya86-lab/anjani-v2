@@ -1,11 +1,11 @@
 # Anjani AI — User Requirement Specification (Anjani-AI-URS)
-Last Updated: 2026-12-12
+Last Updated: 2026-12-14
 
 Purpose: Living, module-wise functional specification for Anjani AI (Cloud Functions
 `askAnjaniAi`, `aiRouter.js`, `aiReadTools.js`, `aiSkillPrompt.js`,
 `aiEvalBenchmark.js`, `hourlySmsScheduler`, and UI `AiAssistantDrawer.jsx`),
 maintained separately from runtime `SKILL.md` so production token usage stays
-compact (~6.8 KB).
+compact.
 
 Post-Feedback Completion Workflow (Living URS Rule):
 - Whenever pending `ai_feedbacks` entries in Firestore are fixed, verified, deployed,
@@ -47,7 +47,7 @@ Post-Feedback Completion Workflow (Living URS Rule):
 - Persist user-taught operational rules dynamically via `manage_ai_memory` (`add`,
   `list`, `delete`) in `ai_memories`.
 
-1.3 Response Clarity, Prompt Caching, Telemetry & Clickable Follow-Ups
+1.3 Response Clarity, Single-Model Tool Orchestration, Telemetry & Follow-Ups
 - Keep two-layer UI harmony: never echo card details or action button labels in
   duplicate prose, and suppress redundant chips alongside self-contained cards.
 - Protect every AI confirm/save button against accidental double-taps using
@@ -58,17 +58,46 @@ Post-Feedback Completion Workflow (Living URS Rule):
 - Parse and strip trailing follow-up markers (`---NEXT---`, `DEFAULT-NEXT`, `NEXT`,
   `NEXT STEPS`, etc.) from plain-text replies and render them exclusively as
   clickable follow-up pills grounded in the current turn's active entity/date.
-- Keep `SKILL.md` compact (~6.8 KB) and cleanly sliced (`aiSkillPrompt.js`):
+- Keep `SKILL.md` compact and cleanly sliced (`aiSkillPrompt.js`):
   `getCoreSkillRules()` (`## 1.` only) for zero-tool JSON extractors,
-  `getTextAgentSkillRules()` (`## 1.–3.`) for Stage 2 text turns as a 100% static
+  `getTextAgentSkillRules()` (`## 1.–3.`) for the text tool agent as a 100% static
   `staticSystemInstruction` (maximizing Vertex AI prompt cache hits), and
   `getVisionSkillRules()` (`## 1. + ## 4.`) for Vision OCR; inject dynamic 9-SKU
   `formatSkuSlangForPrompt()` outside `staticSystemInstruction` and outside
   `buildBoundedRuntimeContext`'s 4,200-char client/memory budget.
+- Use one configured model for request understanding, tool selection, chat, and
+  OCR. Current production model: `gemini-4-hydrogen`. Do not add a separate
+  generative intent-router call or hidden alternate-model fallback; model choice
+  must not change mid-request. A model change requires measurement and an
+  intentional configuration update.
+- Eliminate cold-start and sequential pre-call overhead within the single-model
+  pipeline: keep `askAnjaniAi` warm (`minInstances: 1`, `512MiB`), parallelize
+  user authorization and Firestore context warmups in one `Promise.all`, hoist
+  compacted tool schemas at module load without hardcoded business/customer/vendor
+  examples, and warm explicit Vertex AI context caching (`cachedContents`)
+  asynchronously with automatic inline fallback.
+- Give the model the recent user/assistant context and registered tool catalog in
+  the same request. Do not add phrase-by-phrase intent mappings. The model selects
+  tools from their reusable descriptions; code remains responsible for schema and
+  business validation, authorization, and idempotent writes.
+- Treat corrections, repetitions, and “not completed” messages as continuation of
+  the current task. Resume from conversation context and complete the supported
+  action in the current turn, or ask only for information genuinely missing.
+  Batch independent reads and make additional model turns only when a tool result
+  is needed to proceed; keep the ReAct loop bounded.
+- For payments, use live ledger data to resolve an explicitly stated full-balance
+  receipt when its amount is omitted, prepare it as a draft, and retain the normal
+  confirmation/idempotency checks. Never claim the ledger write succeeded before
+  confirmation and successful persistence.
+- Record total callable latency, each model-call latency, and server-tool latency
+  without logging user prompt contents. Review p50/p95 and outliers after AI or
+  skill changes so routing, model, tool, and client delays can be distinguished.
 - Respect the configurable per-chat output token budget (`aiSettings.maxOutputTokens`,
-  default 1200 tokens; `2500+` for JSON extraction) across Stage 1 and Stage 2, log
-  prompt/output/`cachedTokens` per model in `meta/aiUsage_{YYYY-MM-DD}` across both
-  text and Vision turns, and verify via `aiEvalBenchmark.js` / `evalAiBenchmark.cjs`.
+  default 1200 tokens; `2500+` for JSON extraction), log prompt/output/`cachedTokens`
+  per request in `meta/aiUsage_{YYYY-MM-DD}` across text and Vision turns. Validate
+  tool contracts and business invariants with regression tests; measure end-to-end
+  model, tool, and callable latency in production. Router-only benchmark results do
+  not represent the production single-model agent.
 - Ensure ReAct read loops (`search_entities`, `query_records` across `orders`,
   `payments`, `expenses`, `account_transfers`, `stock`, `staff_transactions`,
   `salary_settlements`, `staff`, `recurringExpenses`, `intelligence_reports`,

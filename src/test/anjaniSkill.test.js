@@ -23,11 +23,19 @@ describe('Anjani Operations Skill Contract', () => {
   const srcSkillPath = path.join(repoRoot, 'src/skills/anjani-operations/SKILL.md')
   const fnSkillPath = path.join(repoRoot, 'functions/skills/anjani-operations/SKILL.md')
 
-  it('keeps client and Cloud Functions SKILL.md copies byte-for-byte synchronized and compact (~6.8 KB)', () => {
+  it('keeps client and Cloud Functions SKILL.md copies byte-for-byte synchronized and within the v5.8 size budget', () => {
     const srcSkill = fs.readFileSync(srcSkillPath, 'utf8')
     const fnSkill = fs.readFileSync(fnSkillPath, 'utf8')
     expect(srcSkill).toBe(fnSkill)
     expect(Buffer.byteLength(fnSkill, 'utf8')).toBeLessThanOrEqual(7200)
+  })
+
+  it('documents single-model Hydrogen 4 orchestration, explicit context caching, and production latency measurement', () => {
+    const urs = fs.readFileSync(path.join(repoRoot, 'docs/Anjani-AI-URS.md'), 'utf8')
+    expect(urs).toContain('Do not add a separate')
+    expect(urs).toContain('generative intent-router call')
+    expect(urs).toContain('measure end-to-end')
+    expect(urs).toContain('explicit Vertex AI context caching')
   })
 
   it('enforces best-practice operational rules including two-layer UI harmony, draft mutability, WhatsApp ownership, prior image references, surname conflict guard, deliveryContactPerson, and zero hardwiring', () => {
@@ -44,6 +52,11 @@ describe('Anjani Operations Skill Contract', () => {
     expect(skill).toContain('toParty')
     expect(skill.toLowerCase()).not.toContain('shree sai petroleum')
     expect(skill.toLowerCase()).not.toContain('petroleum')
+    const fnIndex = fs.readFileSync(path.join(repoRoot, 'functions/index.js'), 'utf8')
+    expect(fnIndex).not.toContain('Shree Sai Petroleum')
+    expect(fnIndex).not.toContain('Dievera')
+    expect(fnIndex).not.toContain('Ankush Namdev')
+    expect(fnIndex).not.toContain('Utsavbhai Patel')
     expect(skill).toContain('\n## 2.')
     expect(skill).toContain('\n## 3.')
     expect(skill).toContain('\n## 4.')
@@ -87,6 +100,8 @@ describe('Anjani Operations Skill Contract', () => {
     expect(skill).toContain('amountCollected')
     expect(skill).toContain('sourceAccountId:"bank"|"counter"|"<staffId>"')
     expect(skill).toContain('staffName,payeeName,mobile,amount')
+    expect(skill).toContain('This is beyond my current AI capabilities')
+    expect(skill).toContain('intelligence_reports')
     expect(skill).not.toContain('supplierName')
     expect(skill).not.toContain('invoiceNumber')
     expect(skill).not.toContain('Bailey 1 Liter')

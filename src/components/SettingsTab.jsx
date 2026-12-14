@@ -20,8 +20,6 @@ import {
   CheckCircle2,
   CreditCard,
   RefreshCw,
-  Bot,
-  Cpu,
   Zap,
   ShieldCheck,
   Target,
@@ -69,27 +67,11 @@ const DEFAULT_LEAD_CATEGORIES = [
 const AI_MODEL_PRESETS = [
   {
     id: 'gemini-4-hydrogen',
-    badge: 'Quality First • Global',
+    badge: 'Single Model • Global',
     badgeClass: 'bg-emerald-100 text-emerald-800',
     icon: Sparkles,
     iconClass: 'text-[#ff9900]',
-    desc: 'Gemini 4 generation via Vertex global endpoint with LOW thinking enabled for maximum Gujlish, OCR, and tool-calling accuracy.',
-  },
-  {
-    id: 'gemini-3.6-flash',
-    badge: 'Mumbai Balanced',
-    badgeClass: 'bg-blue-100 text-blue-800',
-    icon: Bot,
-    iconClass: 'text-blue-600',
-    desc: 'Runs natively in Mumbai (asia-south1) with strong multi-step tool calling, OCR accuracy, and regional fallback reliability.',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    badge: 'Lowest Cost • Lite',
-    badgeClass: 'bg-gray-100 text-gray-700',
-    icon: Cpu,
-    iconClass: 'text-gray-600',
-    desc: 'Ultra-low-latency Mumbai (asia-south1) lite tier optimized for lowest per-token budget.',
+    desc: 'Gemini 4 Hydrogen handles request understanding, tool selection, chat, and OCR through one consistent model.',
   },
 ]
 
@@ -263,9 +245,6 @@ export default function SettingsTab() {
   const fetchAiSettings = useClientStore((state) => state.fetchAiSettings)
   const saveAiSettings = useClientStore((state) => state.saveAiSettings)
   const setAiDrawerOpen = useClientStore((state) => state.setAiDrawerOpen)
-  const [aiActiveModel, setAiActiveModel] = useState('gemini-4-hydrogen')
-  const [aiCustomModel, setAiCustomModel] = useState('')
-  const [aiFallbackModel, setAiFallbackModel] = useState('gemini-3.6-flash')
   const [aiMaxTokens, setAiMaxTokens] = useState(1200)
   const [savingAi, setSavingAi] = useState(false)
 
@@ -503,15 +482,6 @@ export default function SettingsTab() {
 
   useEffect(() => {
     if (aiSettings) {
-      const known = AI_MODEL_PRESETS.map((p) => p.id)
-      if (known.includes(aiSettings.activeModel)) {
-        setAiActiveModel(aiSettings.activeModel)
-        setAiCustomModel('')
-      } else if (aiSettings.activeModel) {
-        setAiActiveModel('custom')
-        setAiCustomModel(aiSettings.activeModel)
-      }
-      if (aiSettings.fallbackModel) setAiFallbackModel(aiSettings.fallbackModel)
       if (aiSettings.maxOutputTokens) setAiMaxTokens(aiSettings.maxOutputTokens)
     }
   }, [aiSettings])
@@ -520,11 +490,10 @@ export default function SettingsTab() {
     if (e?.preventDefault) e.preventDefault()
     setSavingAi(true)
     try {
-      const chosenModel =
-        aiActiveModel === 'custom' ? aiCustomModel.trim() || 'gemini-4-hydrogen' : aiActiveModel
+      const chosenModel = 'gemini-4-hydrogen'
       await saveAiSettings({
         activeModel: chosenModel,
-        fallbackModel: aiFallbackModel.trim() || 'gemini-3.6-flash',
+        fallbackModel: chosenModel,
         maxOutputTokens: Number(aiMaxTokens) || 1200,
       })
       toast.success(`AI settings saved! Active Model: ${chosenModel}`)
@@ -1736,16 +1705,16 @@ export default function SettingsTab() {
               </div>
               <div>
                 <h2 className="text-sm md:text-base font-black">
-                  AI Assistant & Vision Model Settings
+                  AI Assistant & Vision Settings
                 </h2>
                 <p className="text-[10px] text-gray-400 font-medium">
-                  Dynamic multimodal model selection, token limiter & cost control
+                  Gemini 4 Hydrogen model, token limit & image processing
                 </p>
               </div>
             </div>
             <span className="hidden sm:flex text-[10px] bg-emerald-500/20 text-emerald-300 font-extrabold uppercase px-2.5 py-1 rounded-full border border-emerald-500/30 items-center gap-1">
               <CheckCircle2 size={12} /> Active:{' '}
-              {aiActiveModel === 'custom' ? aiCustomModel || 'Custom' : aiActiveModel}
+              gemini-4-hydrogen
             </span>
           </div>
 
@@ -1754,28 +1723,21 @@ export default function SettingsTab() {
             <div className="space-y-3">
               <div>
                 <span className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1">
-                  Active Vision & Chat Model
+                  Active Model
                 </span>
                 <p className="text-[11px] text-gray-500 mb-3">
-                  Select which Google Gemini multimodal model powers vendor bill OCR and the AI chat
-                  assistant.
+                  Gemini 4 Hydrogen powers chat, tool selection, and OCR.
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 gap-3">
                 {AI_MODEL_PRESETS.map((preset) => {
                   const IconComp = preset.icon
-                  const isSelected = aiActiveModel === preset.id
+                  const isSelected = true
                   return (
                     <div
                       key={preset.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setAiActiveModel(preset.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') setAiActiveModel(preset.id)
-                      }}
-                      className={`relative flex flex-col p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
+                      className={`relative flex flex-col p-3.5 rounded-xl border-2 ${
                         isSelected
                           ? 'border-[#ff9900] bg-orange-50/50 shadow-sm'
                           : 'border-gray-200 bg-white hover:border-gray-300'
@@ -1796,48 +1758,6 @@ export default function SettingsTab() {
                 })}
               </div>
 
-              {/* Custom Model Option */}
-              <div className="pt-2">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setAiActiveModel('custom')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') setAiActiveModel('custom')
-                  }}
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
-                    aiActiveModel === 'custom'
-                      ? 'border-[#ff9900] bg-orange-50/30'
-                      : 'border-gray-200 hover:border-gray-300 bg-gray-50/50'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="activeModelOption"
-                    checked={aiActiveModel === 'custom'}
-                    onChange={() => setAiActiveModel('custom')}
-                    className="mt-1 accent-[#ff9900]"
-                  />
-                  <div className="flex-1">
-                    <span className="text-xs font-bold text-gray-900 block">
-                      Custom or Future Model (Dynamic Upgrade)
-                    </span>
-                    <span className="text-[11px] text-gray-500">
-                      Specify an updated Vertex AI model name without redeploying code (e.g.{' '}
-                      <code>gemini-3.0-flash</code>).
-                    </span>
-                    {aiActiveModel === 'custom' && (
-                      <input
-                        type="text"
-                        placeholder="e.g. gemini-2.5-pro or gemini-3.0-flash"
-                        value={aiCustomModel}
-                        onChange={(e) => setAiCustomModel(e.target.value)}
-                        className="mt-2 w-full max-w-md px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-xs font-semibold outline-none focus:ring-2 focus:ring-[#ff9900]"
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
             </div>
 
             {/* Click to Open: Advanced Token & Quota Settings */}
@@ -1855,10 +1775,10 @@ export default function SettingsTab() {
                   <Sliders className="w-4 h-4 text-orange-500" />
                   <div>
                     <h4 className="text-xs font-bold text-gray-800">
-                      Advanced Token & Fallback Settings
+                      Hydrogen 4 Settings
                     </h4>
                     <p className="text-[10px] text-gray-500 font-medium">
-                      Limit: {aiMaxTokens} tokens • Fallback: {aiFallbackModel}
+                      Limit: {aiMaxTokens} tokens • Model: gemini-4-hydrogen
                     </p>
                   </div>
                 </div>
@@ -1872,7 +1792,7 @@ export default function SettingsTab() {
 
               {showAiAdvanced && (
                 <div className="p-3.5 bg-white space-y-3.5 animate-in fade-in">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 gap-4">
                     <div>
                       <label
                         htmlFor="ai-max-tokens"
@@ -1899,27 +1819,6 @@ export default function SettingsTab() {
                         Includes thinking + reply tokens on Gemini 4. Default is 1200 tokens.
                       </p>
                     </div>
-
-                    <div>
-                      <label
-                        htmlFor="ai-fallback-model"
-                        className="block text-xs font-black text-gray-700 uppercase tracking-wider mb-1"
-                      >
-                        Automatic Fallback Model
-                      </label>
-                      <input
-                        id="ai-fallback-model"
-                        type="text"
-                        value={aiFallbackModel}
-                        onChange={(e) => setAiFallbackModel(e.target.value)}
-                        placeholder="gemini-3.6-flash"
-                        className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-800 outline-none focus:ring-2 focus:ring-[#ff9900] focus:bg-white"
-                      />
-                      <p className="text-[10px] text-gray-500 mt-1">
-                        If the active model experiences rate limits or temporary downtime, this
-                        model is called automatically.
-                      </p>
-                    </div>
                   </div>
                 </div>
               )}
@@ -1940,10 +1839,10 @@ export default function SettingsTab() {
                   <ShieldCheck className="h-4 w-4 text-emerald-600" />
                   <div>
                     <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider">
-                      Cost & Zero-Token Optimizer Specs
+                      AI Runtime & Image Handling
                     </h4>
                     <p className="text-[10px] text-gray-500 font-medium">
-                      Zero-token router, canvas downsampler & strict SKU validation
+                      Hydrogen 4 tool calling, canvas downsampler & strict SKU validation
                     </p>
                   </div>
                 </div>
@@ -1959,10 +1858,10 @@ export default function SettingsTab() {
                 <div className="p-4 bg-gradient-to-br from-amber-50/70 to-orange-50/40 space-y-2.5 animate-in fade-in">
                   <ul className="text-[11px] text-gray-700 space-y-1.5 list-disc pl-4">
                     <li>
-                      <strong>Zero-Token Local Intent Router:</strong> 80% of routine questions
-                      (stock balance, today&apos;s open deliveries, customer outstanding balances)
-                      are resolved directly in client memory at{' '}
-                      <strong>0 tokens (100% free)</strong>.
+                      <strong>Single-Model Tool Agent:</strong> Gemini 4 Hydrogen understands the
+                      full request and conversation, selects from the registered tool catalog, and
+                      continues only when a tool result is needed. No separate generative router
+                      call or phrase-by-phrase intent map is used.
                     </li>
                     <li>
                       <strong>Client-Side Canvas Downsampler:</strong> High-res 12MP camera photos
