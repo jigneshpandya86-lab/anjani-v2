@@ -70,9 +70,9 @@ Post-Feedback Completion Workflow (Living URS Rule):
   generative intent-router call or hidden alternate-model fallback; model choice
   must not change mid-request. A model change requires measurement and an
   intentional configuration update.
-- Eliminate cold-start and sequential pre-call overhead within the single-model
-  pipeline: keep `askAnjaniAi` warm (`minInstances: 1`, `512MiB`), parallelize
-  user authorization and Firestore context warmups in one `Promise.all`, hoist
+- Eliminate sequential pre-call overhead within the single-model pipeline at $0
+  idle cost: keep `askAnjaniAi` scaled to zero when idle (`minInstances: 0`,
+  `512MiB`), parallelize user authorization and Firestore context warmups in one `Promise.all`, hoist
   compacted tool schemas at module load without hardcoded business/customer/vendor
   examples, and warm explicit Vertex AI context caching (`cachedContents`)
   asynchronously with automatic inline fallback.

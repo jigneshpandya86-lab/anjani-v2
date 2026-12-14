@@ -2023,7 +2023,7 @@ function getStaticHydrogenAgentConfig(rawDeclarations = []) {
 
 exports.askAnjaniAi = onCall(
   {
-    minInstances: 1,
+    minInstances: 0,
     memory: '512MiB',
     timeoutSeconds: 60,
   },
